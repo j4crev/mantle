@@ -14,6 +14,11 @@ pub struct QemuResult {
 
 /// Builds the QEMU command-line arguments for the given board profile and ELF image.
 pub fn qemu_args(board: &BoardProfile, elf: &Path) -> Vec<String> {
+    qemu_args_with_gdb(board, elf, false)
+}
+
+/// Builds QEMU arguments, optionally enabling the GDB server stub (`-s -S`, listening on `tcp::1234`).
+pub fn qemu_args_with_gdb(board: &BoardProfile, elf: &Path, gdb: bool) -> Vec<String> {
     let mut args = vec!["-machine".to_owned(), board.qemu_machine.to_owned()];
     if let Some(cpu) = board.qemu_cpu {
         args.push("-cpu".to_owned());
@@ -29,16 +34,24 @@ pub fn qemu_args(board: &BoardProfile, elf: &Path) -> Vec<String> {
         "stdio".to_owned(),
         "-monitor".to_owned(),
         "none".to_owned(),
-        "-kernel".to_owned(),
-        elf.display().to_string(),
     ]);
+    if gdb {
+        args.push("-s".to_owned());
+        args.push("-S".to_owned());
+    }
+    args.extend(["-kernel".to_owned(), elf.display().to_string()]);
     args
 }
 
 /// Runs the compiled ELF interactively in QEMU, streaming UART directly to stdout.
 pub fn run_interactive(board: &BoardProfile, elf: &Path) -> Result<i32, String> {
+    run_interactive_gdb(board, elf, false)
+}
+
+/// Runs the compiled ELF interactively in QEMU, optionally paused for GDB on `tcp::1234`.
+pub fn run_interactive_gdb(board: &BoardProfile, elf: &Path, gdb: bool) -> Result<i32, String> {
     let status = Command::new(board.qemu_bin)
-        .args(qemu_args(board, elf))
+        .args(qemu_args_with_gdb(board, elf, gdb))
         .status()
         .map_err(|e| {
             format!(

@@ -191,6 +191,16 @@ impl FileMap {
         }
         None
     }
+
+    pub fn resolve_line_col(&self, span: Span) -> Option<(&str, usize, usize)> {
+        let (name, src, local) = self.resolve(span)?;
+        let (line, col, _, _) = line_col(src, local.start as usize);
+        Some((name, line, col))
+    }
+
+    pub fn primary_filename(&self) -> Option<&str> {
+        self.files.first().map(|f| f.name.as_str())
+    }
 }
 
 impl fmt::Display for Span {

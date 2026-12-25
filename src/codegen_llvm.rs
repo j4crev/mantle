@@ -1,21 +1,205 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
+use std::path::Path;
 
 use crate::ast::{BinaryOp, RegWidth, UnaryOp};
+use crate::diag::{FileMap, Span};
 use crate::mir::*;
 use crate::sema::{AtomicKind, AtomicMethod, Ty};
+
+struct DebugMetadata<'a> {
+    files: &'a FileMap,
+    next_id: u32,
+    cu_id: u32,
+    subr_type_id: u32,
+    file_ids: HashMap<String, u32>,
+    loc_ids: HashMap<(u32, usize, usize), u32>,
+    defs: Vec<String>,
+}
+
+impl<'a> DebugMetadata<'a> {
+    fn new(files: &'a FileMap) -> Self {
+        let mut d = Self {
+            files,
+            next_id: 3, // !0 = CU, !1 = Dwarf Version, !2 = Debug Info Version
+            cu_id: 0,
+            subr_type_id: 0,
+            file_ids: HashMap::new(),
+            loc_ids: HashMap::new(),
+            defs: Vec::new(),
+        };
+        let primary = files.primary_filename().unwrap_or("main.mantle").to_owned();
+        let primary_file_id = d.intern_file(&primary);
+        let empty_types = d.alloc_id();
+        d.defs.push(format!("!{empty_types} = !{{}}"));
+        let subr = d.alloc_id();
+        d.defs.push(format!(
+            "!{subr} = !DISubroutineType(types: !{empty_types})"
+        ));
+        d.subr_type_id = subr;
+        d.defs.insert(
+            0,
+            format!(
+                "!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !{primary_file_id}, producer: \"mantle\", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)"
+            ),
+        );
+        d.defs
+            .insert(1, "!1 = !{i32 7, !\"Dwarf Version\", i32 4}".to_owned());
+        d.defs.insert(
+            2,
+            "!2 = !{i32 2, !\"Debug Info Version\", i32 3}".to_owned(),
+        );
+        d
+    }
+
+    fn alloc_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn intern_file(&mut self, full_path: &str) -> u32 {
+        if let Some(&id) = self.file_ids.get(full_path) {
+            return id;
+        }
+        let p = Path::new(full_path);
+        let filename = p.file_name().and_then(|s| s.to_str()).unwrap_or(full_path);
+        let directory = p
+            .parent()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(".");
+        let id = self.alloc_id();
+        self.defs.push(format!(
+            "!{id} = !DIFile(filename: \"{}\", directory: \"{}\")",
+            escape_di_string(filename),
+            escape_di_string(directory),
+        ));
+        self.file_ids.insert(full_path.to_owned(), id);
+        id
+    }
+
+    fn subprogram(&mut self, name: &str, span: Span) -> u32 {
+        let (path, line, _col) = self
+            .files
+            .resolve_line_col(span)
+            .map(|(f, l, c)| (f.to_owned(), l, c))
+            .unwrap_or_else(|| ("main.mantle".to_owned(), 1, 1));
+        let file_id = self.intern_file(&path);
+        let sp_id = self.alloc_id();
+        let subr = self.subr_type_id;
+        let cu = self.cu_id;
+        self.defs.push(format!(
+            "!{sp_id} = distinct !DISubprogram(name: \"{}\", scope: !{file_id}, file: !{file_id}, line: {line}, type: !{subr}, scopeLine: {line}, spFlags: DISPFlagDefinition, unit: !{cu})",
+            escape_di_string(name),
+        ));
+        sp_id
+    }
+
+    fn location(&mut self, sp_id: u32, span: Span) -> u32 {
+        let (line, col) = self
+            .files
+            .resolve_line_col(span)
+            .map(|(_, l, c)| (l, c))
+            .unwrap_or((1, 1));
+        if let Some(&id) = self.loc_ids.get(&(sp_id, line, col)) {
+            return id;
+        }
+        let id = self.alloc_id();
+        self.defs.push(format!(
+            "!{id} = !DILocation(line: {line}, column: {col}, scope: !{sp_id})"
+        ));
+        self.loc_ids.insert((sp_id, line, col), id);
+        id
+    }
+
+    fn emit_footer(&self, out: &mut String) {
+        writeln!(out).unwrap();
+        writeln!(out, "!llvm.dbg.cu = !{{!0}}").unwrap();
+        writeln!(out, "!llvm.module.flags = !{{!1, !2}}").unwrap();
+        for def in &self.defs {
+            writeln!(out, "{def}").unwrap();
+        }
+    }
+}
+
+fn escape_di_string(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn annotate_ir_with_dbg(buf: &mut String, start_len: usize, loc_id: u32) {
+    let suffix = format!(", !dbg !{loc_id}");
+    let slice = buf[start_len..].to_owned();
+    buf.truncate(start_len);
+    for line in slice.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches('\n');
+        let is_inst = trimmed.starts_with("  ")
+            && !trimmed.trim_start().starts_with(';')
+            && !trimmed.trim_start().starts_with(']')
+            && !trimmed.ends_with('[')
+            && !trimmed.contains("!dbg !");
+        if is_inst {
+            buf.push_str(trimmed);
+            buf.push_str(&suffix);
+            if line.ends_with('\n') {
+                buf.push('\n');
+            }
+        } else {
+            buf.push_str(line);
+        }
+    }
+}
 
 pub fn emit_llvm_ir(
     program: &MirProgram,
     target_triple: &str,
     ptr_bits: u8,
     has_flash: bool,
+    debug_files: Option<&FileMap>,
+) -> String {
+    emit_llvm_ir_inner(
+        program,
+        target_triple,
+        ptr_bits,
+        has_flash,
+        debug_files,
+        None,
+    )
+}
+
+pub fn emit_test_llvm_ir(
+    program: &MirProgram,
+    target_triple: &str,
+    ptr_bits: u8,
+    has_flash: bool,
+    debug_files: Option<&FileMap>,
+    test_files: &FileMap,
+) -> String {
+    emit_llvm_ir_inner(
+        program,
+        target_triple,
+        ptr_bits,
+        has_flash,
+        debug_files,
+        Some(test_files),
+    )
+}
+
+fn emit_llvm_ir_inner(
+    program: &MirProgram,
+    target_triple: &str,
+    ptr_bits: u8,
+    has_flash: bool,
+    debug_files: Option<&FileMap>,
+    test_files: Option<&FileMap>,
 ) -> String {
     let mut out = String::with_capacity(4096);
     let ptr_int = if ptr_bits == 32 { "i32" } else { "i64" };
     let is_riscv = target_triple.starts_with("riscv");
     let is_thumb = target_triple.starts_with("thumb");
-    let auto_reset = program.uses_auto_reset();
+    let test_mode = test_files.is_some();
+    let auto_reset = test_mode || program.uses_auto_reset();
+    let mut dbg = debug_files.map(DebugMetadata::new);
     writeln!(
         out,
         "; Generated by Mantle compiler (pure-Rust MIR -> LLVM IR)"
@@ -93,12 +277,34 @@ pub fn emit_llvm_ir(
     let mut uses_trap = false;
     let mut overflow_intrinsics: BTreeSet<(String, String)> = BTreeSet::new(); // (name, llvm_ty)
     let mut sat_intrinsics: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut test_assert_msgs: HashMap<(u32, u32), (usize, usize)> = HashMap::new();
+    let mut test_assert_defs: Vec<(usize, Vec<u8>)> = Vec::new();
 
     for f in &program.functions {
         for b in &f.blocks {
             for s in &b.stmts {
                 match s {
                     MirStmt::Trap => uses_trap = true,
+                    MirStmt::AssertFail { span } => {
+                        if let Some(files) = test_files {
+                            let key = (span.start, span.end);
+                            test_assert_msgs.entry(key).or_insert_with(|| {
+                                let id = test_assert_defs.len();
+                                let msg =
+                                    if let Some((fname, line, _)) = files.resolve_line_col(*span) {
+                                        format!("[mantle-test] ASSERT {fname}:{line}\n")
+                                    } else {
+                                        "[mantle-test] ASSERT <unknown>:0\n".to_owned()
+                                    };
+                                let bytes = msg.into_bytes();
+                                let len = bytes.len();
+                                test_assert_defs.push((id, bytes));
+                                (id, len)
+                            });
+                        } else {
+                            uses_trap = true;
+                        }
+                    }
                     MirStmt::CheckedArith { op, ty, .. } => {
                         let lt = llvm_ty(ty, program, ptr_bits);
                         let name = overflow_intrinsic_name(*op, ty.is_signed(), &lt);
@@ -146,12 +352,40 @@ pub fn emit_llvm_ir(
         writeln!(out).unwrap();
     }
 
-    for func in &program.functions {
-        emit_function(&mut out, program, func, target_triple, ptr_bits, is_riscv);
+    for (id, bytes) in &test_assert_defs {
+        let escaped = escape_llvm_bytes(bytes);
+        writeln!(
+            out,
+            "@.test.assert.{id} = private unnamed_addr constant [{} x i8] c\"{escaped}\", align 1",
+            bytes.len()
+        )
+        .unwrap();
+    }
+    if !test_assert_defs.is_empty() {
         writeln!(out).unwrap();
     }
 
-    if auto_reset && let Some(entry_name) = &program.entry_fn {
+    for func in &program.functions {
+        emit_function(
+            &mut out,
+            program,
+            func,
+            target_triple,
+            ptr_bits,
+            is_riscv,
+            test_mode,
+            &test_assert_msgs,
+            dbg.as_mut(),
+        );
+        writeln!(out).unwrap();
+    }
+
+    if test_mode {
+        emit_test_harness(&mut out, program, target_triple, ptr_bits);
+        writeln!(out).unwrap();
+        emit_auto_reset(&mut out, "__mantle_test_runner", target_triple, has_flash);
+        writeln!(out).unwrap();
+    } else if auto_reset && let Some(entry_name) = &program.entry_fn {
         emit_auto_reset(&mut out, entry_name, target_triple, has_flash);
         writeln!(out).unwrap();
     }
@@ -160,14 +394,11 @@ pub fn emit_llvm_ir(
         .statics
         .iter()
         .any(|s| s.section.as_deref() == Some(".vectors"));
-    if is_thumb
-        && !has_custom_vectors
-        && let Some(entry_name) = &program.entry_fn
-    {
+    if is_thumb && !has_custom_vectors && (test_mode || program.entry_fn.is_some()) {
         let reset_sym = if auto_reset {
             "__mantle_reset"
         } else {
-            entry_name.as_str()
+            program.entry_fn.as_deref().unwrap_or("_start")
         };
         emit_cortex_m_vectors(&mut out, program, reset_sym);
         writeln!(out).unwrap();
@@ -205,9 +436,14 @@ pub fn emit_llvm_ir(
         writeln!(out, "attributes #6 = {{ nocallback nofree nosync nounwind speculatable willreturn memory(none) }}").unwrap();
     }
 
+    if let Some(d) = &dbg {
+        d.emit_footer(&mut out);
+    }
+
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_function(
     out: &mut String,
     program: &MirProgram,
@@ -215,6 +451,9 @@ fn emit_function(
     target_triple: &str,
     ptr_bits: u8,
     is_riscv: bool,
+    test_mode: bool,
+    test_assert_msgs: &HashMap<(u32, u32), (usize, usize)>,
+    mut dbg: Option<&mut DebugMetadata<'_>>,
 ) {
     let ret = llvm_ty(&func.ret_ty, program, ptr_bits);
     let mut params_str = String::new();
@@ -233,7 +472,7 @@ fn emit_function(
 
     let section = if let Some(sec) = &func.meta.section {
         format!(" section \"{sec}\"")
-    } else if func.meta.is_entry && func.meta.is_naked {
+    } else if !test_mode && func.meta.is_entry && func.meta.is_naked {
         " section \".text.entry\"".to_string()
     } else if func.meta.is_irq {
         " section \".text.irq\"".to_string()
@@ -255,9 +494,20 @@ fn emit_function(
         "#0"
     };
 
+    let sp_id = if !func.meta.is_naked {
+        dbg.as_deref_mut()
+            .map(|d| d.subprogram(&func.name, func.span))
+    } else {
+        None
+    };
+    let dbg_header = match sp_id {
+        Some(id) => format!(" !dbg !{id}"),
+        None => String::new(),
+    };
+
     writeln!(
         out,
-        "define dso_local {ret} @{}({params_str}) {attr_group}{section}{align} {{",
+        "define dso_local {ret} @{}({params_str}) {attr_group}{section}{align}{dbg_header} {{",
         func.name
     )
     .unwrap();
@@ -269,22 +519,30 @@ fn emit_function(
         target_triple,
         ptr_bits,
         tmp_counter: 0,
+        test_mode,
+        test_assert_msgs,
+        sp_id,
+        dbg,
     };
     emitter.emit();
 
     writeln!(out, "}}").unwrap();
 }
 
-struct FnEmitter<'a> {
+struct FnEmitter<'a, 'd> {
     out: &'a mut String,
     program: &'a MirProgram,
     func: &'a MirFunction,
     target_triple: &'a str,
     ptr_bits: u8,
     tmp_counter: u32,
+    test_mode: bool,
+    test_assert_msgs: &'a HashMap<(u32, u32), (usize, usize)>,
+    sp_id: Option<u32>,
+    dbg: Option<&'a mut DebugMetadata<'d>>,
 }
 
-impl<'a> FnEmitter<'a> {
+impl<'a, 'd> FnEmitter<'a, 'd> {
     fn ptr_int(&self) -> &'static str {
         if self.ptr_bits == 32 { "i32" } else { "i64" }
     }
@@ -345,10 +603,28 @@ impl<'a> FnEmitter<'a> {
                 }
             }
 
-            for stmt in &bb.stmts {
+            for (stmt_idx, stmt) in bb.stmts.iter().enumerate() {
+                let start_len = self.out.len();
                 self.emit_stmt(stmt);
+                if let (Some(sp), Some(d)) = (self.sp_id, self.dbg.as_deref_mut()) {
+                    let span = bb
+                        .stmt_spans
+                        .get(stmt_idx)
+                        .copied()
+                        .unwrap_or(self.func.span);
+                    let loc = d.location(sp, span);
+                    annotate_ir_with_dbg(self.out, start_len, loc);
+                }
             }
+            let term_start = self.out.len();
             self.emit_term(&bb.term);
+            if !matches!(bb.term, Terminator::Switch { .. })
+                && let (Some(sp), Some(d)) = (self.sp_id, self.dbg.as_deref_mut())
+            {
+                let span = bb.stmt_spans.last().copied().unwrap_or(self.func.span);
+                let loc = d.location(sp, span);
+                annotate_ir_with_dbg(self.out, term_start, loc);
+            }
         }
     }
 
@@ -627,6 +903,20 @@ impl<'a> FnEmitter<'a> {
             }
             MirStmt::Trap => {
                 writeln!(self.out, "  call void @llvm.trap()").unwrap();
+            }
+            MirStmt::AssertFail { span } => {
+                if self.test_mode
+                    && let Some(&(id, len)) = self.test_assert_msgs.get(&(span.start, span.end))
+                {
+                    let p_int = self.ptr_int();
+                    writeln!(
+                        self.out,
+                        "  call void @__mantle_test_fail(ptr @.test.assert.{id}, {p_int} {len})"
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(self.out, "  call void @llvm.trap()").unwrap();
+                }
             }
             MirStmt::CriticalEnter { saved } => {
                 let p_int = self.ptr_int();
@@ -1518,6 +1808,300 @@ fn escape_llvm_bytes(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+fn emit_test_harness(out: &mut String, program: &MirProgram, target_triple: &str, ptr_bits: u8) {
+    let p_int = if ptr_bits == 32 { "i32" } else { "i64" };
+    let tests: Vec<&str> = program
+        .functions
+        .iter()
+        .filter(|f| f.meta.is_test)
+        .map(|f| f.name.as_str())
+        .collect();
+
+    // Emit test runner string constants
+    let mut str_defs: Vec<(String, Vec<u8>)> = Vec::new();
+    for (i, name) in tests.iter().enumerate() {
+        str_defs.push((
+            format!("@.test.run.{i}"),
+            format!("[mantle-test] RUN {name}\n").into_bytes(),
+        ));
+        str_defs.push((
+            format!("@.test.pass.{i}"),
+            format!("[mantle-test] PASS {name}\n").into_bytes(),
+        ));
+        str_defs.push((
+            format!("@.test.fail.{i}"),
+            format!("[mantle-test] FAIL {name}\n").into_bytes(),
+        ));
+    }
+    let trap_msg = b"[mantle-test] TRAP\n";
+    let done_msg = b"[mantle-test] DONE\n";
+    str_defs.push(("@.test.trap_msg".to_owned(), trap_msg.to_vec()));
+    str_defs.push(("@.test.done_msg".to_owned(), done_msg.to_vec()));
+
+    for (sym, bytes) in &str_defs {
+        let esc = escape_llvm_bytes(bytes);
+        writeln!(
+            out,
+            "{sym} = private unnamed_addr constant [{} x i8] c\"{esc}\", align 1",
+            bytes.len()
+        )
+        .unwrap();
+    }
+
+    writeln!(
+        out,
+        "@__mantle_test_jmpbuf = dso_local global [2 x {p_int}] zeroinitializer, align 8"
+    )
+    .unwrap();
+
+    // Board UART puts helper (QEMU virt 16550A @ 0x1000_0000 on RISC-V, PL011 @ 0x0900_0000 on AArch64, CMSDK @ 0x4000_4000 on Cortex-M4)
+    writeln!(
+        out,
+        "define dso_local void @__mantle_test_puts(ptr %s, {p_int} %len) #0 {{"
+    )
+    .unwrap();
+    writeln!(out, "entry:").unwrap();
+    writeln!(out, "  br label %loop").unwrap();
+    writeln!(out, "loop:").unwrap();
+    writeln!(out, "  %i = phi {p_int} [ 0, %entry ], [ %next, %emit ]").unwrap();
+    writeln!(out, "  %done = icmp uge {p_int} %i, %len").unwrap();
+    writeln!(out, "  br i1 %done, label %exit, label %wait_tx").unwrap();
+    writeln!(out, "wait_tx:").unwrap();
+    if target_triple.starts_with("riscv") {
+        writeln!(out, "  %lsr_p = inttoptr i64 268435461 to ptr").unwrap(); // 0x1000_0005
+        writeln!(out, "  %lsr = load volatile i8, ptr %lsr_p, align 1").unwrap();
+        writeln!(out, "  %bit = and i8 %lsr, 32").unwrap();
+        writeln!(out, "  %rdy = icmp ne i8 %bit, 0").unwrap();
+        writeln!(out, "  br i1 %rdy, label %emit, label %wait_tx").unwrap();
+        writeln!(out, "emit:").unwrap();
+        writeln!(out, "  %bp = getelementptr inbounds i8, ptr %s, i64 %i").unwrap();
+        writeln!(out, "  %ch = load i8, ptr %bp, align 1").unwrap();
+        writeln!(out, "  %thr_p = inttoptr i64 268435456 to ptr").unwrap(); // 0x1000_0000
+        writeln!(out, "  store volatile i8 %ch, ptr %thr_p, align 1").unwrap();
+    } else if target_triple.starts_with("aarch64") {
+        writeln!(out, "  %fr_p = inttoptr i64 150994968 to ptr").unwrap(); // 0x0900_0018
+        writeln!(out, "  %fr = load volatile i32, ptr %fr_p, align 4").unwrap();
+        writeln!(out, "  %bit = and i32 %fr, 32").unwrap();
+        writeln!(out, "  %rdy = icmp eq i32 %bit, 0").unwrap();
+        writeln!(out, "  br i1 %rdy, label %emit, label %wait_tx").unwrap();
+        writeln!(out, "emit:").unwrap();
+        writeln!(out, "  %bp = getelementptr inbounds i8, ptr %s, i64 %i").unwrap();
+        writeln!(out, "  %ch = load i8, ptr %bp, align 1").unwrap();
+        writeln!(out, "  %ch32 = zext i8 %ch to i32").unwrap();
+        writeln!(out, "  %dr_p = inttoptr i64 150994944 to ptr").unwrap(); // 0x0900_0000
+        writeln!(out, "  store volatile i32 %ch32, ptr %dr_p, align 4").unwrap();
+    } else {
+        writeln!(out, "  %st_p = inttoptr i32 1073758212 to ptr").unwrap(); // 0x4000_4004
+        writeln!(out, "  %st = load volatile i32, ptr %st_p, align 4").unwrap();
+        writeln!(out, "  %bit = and i32 %st, 1").unwrap();
+        writeln!(out, "  %rdy = icmp eq i32 %bit, 0").unwrap();
+        writeln!(out, "  br i1 %rdy, label %emit, label %wait_tx").unwrap();
+        writeln!(out, "emit:").unwrap();
+        writeln!(out, "  %bp = getelementptr inbounds i8, ptr %s, i32 %i").unwrap();
+        writeln!(out, "  %ch = load i8, ptr %bp, align 1").unwrap();
+        writeln!(out, "  %ch32 = zext i8 %ch to i32").unwrap();
+        writeln!(out, "  %dr_p = inttoptr i32 1073758208 to ptr").unwrap(); // 0x4000_4000
+        writeln!(out, "  store volatile i32 %ch32, ptr %dr_p, align 4").unwrap();
+    }
+    writeln!(out, "  %next = add {p_int} %i, 1").unwrap();
+    writeln!(out, "  br label %loop").unwrap();
+    writeln!(out, "exit:").unwrap();
+    writeln!(out, "  ret void").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    if target_triple.starts_with("riscv") {
+        // ABI-sound setjmp/longjmp wrapper for RISC-V emitted via module asm so LLVM treats
+        // `@__mantle_test_invoke` as a normal returning C-ABI function (never inferring noreturn).
+        let invoke_asm = escape_llvm_asm(
+            ".section .text.__mantle_test_invoke,\"ax\",@progbits\n\
+             .globl __mantle_test_invoke\n\
+             .type __mantle_test_invoke,@function\n\
+             .align 2\n\
+             __mantle_test_invoke:\n\
+             addi sp, sp, -112\n\
+             sd ra, 104(sp)\n\
+             sd s0, 96(sp)\n\
+             sd s1, 88(sp)\n\
+             sd s2, 80(sp)\n\
+             sd s3, 72(sp)\n\
+             sd s4, 64(sp)\n\
+             sd s5, 56(sp)\n\
+             sd s6, 48(sp)\n\
+             sd s7, 40(sp)\n\
+             sd s8, 32(sp)\n\
+             sd s9, 24(sp)\n\
+             sd s10, 16(sp)\n\
+             sd s11, 8(sp)\n\
+             la t0, __mantle_test_jmpbuf\n\
+             sd sp, 0(t0)\n\
+             la t1, 1f\n\
+             sd t1, 8(t0)\n\
+             jalr ra, a0, 0\n\
+             li a0, 0\n\
+             j 2f\n\
+             1:\n\
+             li a0, 1\n\
+             2:\n\
+             ld ra, 104(sp)\n\
+             ld s0, 96(sp)\n\
+             ld s1, 88(sp)\n\
+             ld s2, 80(sp)\n\
+             ld s3, 72(sp)\n\
+             ld s4, 64(sp)\n\
+             ld s5, 56(sp)\n\
+             ld s6, 48(sp)\n\
+             ld s7, 40(sp)\n\
+             ld s8, 32(sp)\n\
+             ld s9, 24(sp)\n\
+             ld s10, 16(sp)\n\
+             ld s11, 8(sp)\n\
+             addi sp, sp, 112\n\
+             ret\n\
+             .size __mantle_test_invoke, .-__mantle_test_invoke",
+        );
+        writeln!(out, "module asm \"{invoke_asm}\"").unwrap();
+        writeln!(out, "declare dso_local i32 @__mantle_test_invoke(ptr) #0").unwrap();
+
+        let abort_asm = escape_llvm_asm(
+            "la t0, __mantle_test_jmpbuf\n\
+             ld sp, 0(t0)\n\
+             ld t1, 8(t0)\n\
+             jr t1",
+        );
+        writeln!(out, "define dso_local void @__mantle_test_abort() #1 {{").unwrap();
+        writeln!(out, "entry:").unwrap();
+        writeln!(out, "  call void asm sideeffect \"{abort_asm}\", \"\"() #2").unwrap();
+        writeln!(out, "  unreachable").unwrap();
+        writeln!(out, "}}").unwrap();
+
+        writeln!(
+            out,
+            "define dso_local void @__mantle_test_trap() #0 align 4 {{"
+        )
+        .unwrap();
+        writeln!(out, "entry:").unwrap();
+        writeln!(
+            out,
+            "  call void @__mantle_test_puts(ptr @.test.trap_msg, {p_int} {})",
+            trap_msg.len()
+        )
+        .unwrap();
+        writeln!(out, "  call void @__mantle_test_abort()").unwrap();
+        writeln!(out, "  unreachable").unwrap();
+        writeln!(out, "}}").unwrap();
+
+        writeln!(
+            out,
+            "define dso_local void @__mantle_test_fail(ptr %msg, {p_int} %len) #0 {{"
+        )
+        .unwrap();
+        writeln!(out, "entry:").unwrap();
+        writeln!(
+            out,
+            "  call void @__mantle_test_puts(ptr %msg, {p_int} %len)"
+        )
+        .unwrap();
+        writeln!(out, "  call void @__mantle_test_abort()").unwrap();
+        writeln!(out, "  unreachable").unwrap();
+        writeln!(out, "}}").unwrap();
+    } else {
+        writeln!(
+            out,
+            "define dso_local i32 @__mantle_test_invoke(ptr %fn) #0 {{"
+        )
+        .unwrap();
+        writeln!(out, "entry:").unwrap();
+        writeln!(out, "  call void %fn()").unwrap();
+        writeln!(out, "  ret i32 0").unwrap();
+        writeln!(out, "}}").unwrap();
+
+        writeln!(
+            out,
+            "define dso_local void @__mantle_test_fail(ptr %msg, {p_int} %len) #0 {{"
+        )
+        .unwrap();
+        writeln!(out, "entry:").unwrap();
+        writeln!(
+            out,
+            "  call void @__mantle_test_puts(ptr %msg, {p_int} %len)"
+        )
+        .unwrap();
+        writeln!(out, "  br label %halt").unwrap();
+        writeln!(out, "halt:").unwrap();
+        writeln!(out, "  call void asm sideeffect \"wfi\", \"\"() #3").unwrap();
+        writeln!(out, "  br label %halt").unwrap();
+        writeln!(out, "}}").unwrap();
+    }
+
+    // Emit `@__mantle_test_runner() -> !`
+    writeln!(out, "define dso_local void @__mantle_test_runner() #0 {{").unwrap();
+    writeln!(out, "entry:").unwrap();
+    if target_triple.starts_with("riscv") {
+        writeln!(
+            out,
+            "  call void asm sideeffect \"la t0, __mantle_test_trap\\0Acsrw mtvec, t0\", \"~{{t0}}\"() #3"
+        )
+        .unwrap();
+    }
+    writeln!(out, "  %failed_slot = alloca i32").unwrap();
+    writeln!(out, "  store i32 0, ptr %failed_slot").unwrap();
+
+    for (i, name) in tests.iter().enumerate() {
+        let run_len = format!("[mantle-test] RUN {name}\n").len();
+        let pass_len = format!("[mantle-test] PASS {name}\n").len();
+        let fail_len = format!("[mantle-test] FAIL {name}\n").len();
+        writeln!(
+            out,
+            "  call void @__mantle_test_puts(ptr @.test.run.{i}, {p_int} {run_len})"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "  %rc.{i} = call i32 @__mantle_test_invoke(ptr @{name})"
+        )
+        .unwrap();
+        writeln!(out, "  %ok.{i} = icmp eq i32 %rc.{i}, 0").unwrap();
+        writeln!(out, "  br i1 %ok.{i}, label %pass.{i}, label %fail.{i}").unwrap();
+        writeln!(out, "pass.{i}:").unwrap();
+        writeln!(
+            out,
+            "  call void @__mantle_test_puts(ptr @.test.pass.{i}, {p_int} {pass_len})"
+        )
+        .unwrap();
+        writeln!(out, "  br label %next.{i}").unwrap();
+        writeln!(out, "fail.{i}:").unwrap();
+        writeln!(
+            out,
+            "  call void @__mantle_test_puts(ptr @.test.fail.{i}, {p_int} {fail_len})"
+        )
+        .unwrap();
+        writeln!(out, "  %fc.{i} = load i32, ptr %failed_slot").unwrap();
+        writeln!(out, "  %fc1.{i} = add i32 %fc.{i}, 1").unwrap();
+        writeln!(out, "  store i32 %fc1.{i}, ptr %failed_slot").unwrap();
+        writeln!(out, "  br label %next.{i}").unwrap();
+        writeln!(out, "next.{i}:").unwrap();
+    }
+
+    writeln!(
+        out,
+        "  call void @__mantle_test_puts(ptr @.test.done_msg, {p_int} {})",
+        done_msg.len()
+    )
+    .unwrap();
+    if target_triple.starts_with("riscv") {
+        writeln!(out, "  %total_fail = load i32, ptr %failed_slot").unwrap();
+        writeln!(out, "  %all_ok = icmp eq i32 %total_fail, 0").unwrap();
+        writeln!(out, "  %code = select i1 %all_ok, i32 21845, i32 13107").unwrap(); // 0x5555 or 0x3333
+        writeln!(out, "  %fin = inttoptr i64 1048576 to ptr").unwrap(); // 0x0010_0000
+        writeln!(out, "  store volatile i32 %code, ptr %fin, align 4").unwrap();
+    }
+    writeln!(out, "  br label %halt").unwrap();
+    writeln!(out, "halt:").unwrap();
+    writeln!(out, "  call void asm sideeffect \"wfi\", \"\"() #3").unwrap();
+    writeln!(out, "  br label %halt").unwrap();
+    writeln!(out, "}}").unwrap();
 }
 
 fn emit_auto_reset(out: &mut String, entry_name: &str, target_triple: &str, has_flash: bool) {

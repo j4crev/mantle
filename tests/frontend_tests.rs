@@ -1506,3 +1506,38 @@ stack = "8K"
     assert_eq!(m.board.stack_size, 8 * 1024);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_attr_assert_builtins_and_gdb_args() {
+    use mantle::qemu::qemu_args_with_gdb;
+    use std::path::Path;
+
+    let ir = check_ok(
+        r#"
+@test
+fn test_math() {
+    let x: u32 = 2 + 2;
+    assert(x == 4);
+    assert_eq(x, 4);
+}
+"#,
+    );
+    // In normal (non-test) builds, assert failure lowers to @llvm.trap()
+    assert!(ir.contains("call void @llvm.trap()"));
+
+    // Invalid @test signatures rejected (E0308)
+    check_err_code("@test\nfn bad_param(x: u32) {}\n", "E0308");
+    check_err_code("@test\nfn bad_ret() -> u32 { return 1; }\n", "E0308");
+    check_err_code("@test\n@irq\nfn bad_combo() {}\n", "E0308");
+
+    // Invalid assert / assert_eq rejected
+    check_err_code("fn f() { assert(123); }\n", "E0070");
+    check_err_code("fn f() { assert_eq(1 as u8, 1 as u32); }\n", "E0070");
+    check_err_code("fn f() { assert(); }\n", "E0053");
+
+    // GDB args include -s -S
+    let rv = BoardProfile::riscv64_qemu_virt();
+    let gdb_args = qemu_args_with_gdb(&rv, Path::new("/tmp/fw.elf"), true);
+    assert!(gdb_args.contains(&"-s".to_owned()));
+    assert!(gdb_args.contains(&"-S".to_owned()));
+}

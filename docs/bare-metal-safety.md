@@ -51,6 +51,7 @@ In Mantle, writing a bitfield on a `w1c` register (`Irq.status.tx_done = true;`)
   - An `@irq` or `@irq_safe` function may only call `@irq_safe` functions.
   - A `@no_fp` function may only call `@no_fp` functions.
 - **`E0305`–`E0307` (`@irq` & Cortex-M vector table):** Must take zero parameters and return `()` (`E0305`). On RISC-V targets, emits `"interrupt"="machine"` + `align 4` so LLVM saves/restores all caller-saved registers and returns with `mret`. On Cortex-M (`arm-cortex-m4` / `arm-cortex-m4-qemu`), Mantle automatically emits `.vectors` at Flash origin (`[__stack_top, <reset_handler>, ...]`) populated from `@irq(vector = ...)` (rejecting reserved slots `0`–`1` with `E0306` and duplicate slots with `E0307`, filling unused slots with `__mantle_default_irq`). Also registered as a call-graph root in `.stack_sizes` stack-budget verification.
+- **`E0308` (`@test` & `assert`/`assert_eq`):** `@test` functions must be `() -> ()` and cannot combine with `@entry`, `@irq`, or `@naked`. In normal builds, `assert(cond)` / `assert_eq(a, b)` lower to `@llvm.trap()` (zero runtime calls); under `mantle test`, failures and hardware traps report exact `file:line` diagnostics in QEMU and continue running remaining `@test` functions.
 
 ---
 

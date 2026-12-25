@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use crate::ast::*;
+use crate::diag::Span;
 use crate::intern::{Interner, SymbolId};
 use crate::sema::{
     AssignTarget, AtomicKind, AtomicMethod, CheckedProgram, ConstValue, ExprResolution, FnEffects,
@@ -146,6 +147,7 @@ pub struct MirAsm {
 #[derive(Debug, Clone)]
 pub struct MirFunction {
     pub name: String,
+    pub span: Span,
     pub params: Vec<(LocalId, Ty)>,
     pub ret_ty: Ty,
     pub meta: FnEffects,
@@ -163,6 +165,7 @@ pub struct MirLocal {
 pub struct BasicBlock {
     pub id: BlockId,
     pub stmts: Vec<MirStmt>,
+    pub stmt_spans: Vec<Span>,
     pub term: Terminator,
 }
 
@@ -307,6 +310,9 @@ pub enum MirStmt {
         value: Operand,
     },
     Trap,
+    AssertFail {
+        span: Span,
+    },
     CriticalEnter {
         saved: LocalId,
     },
@@ -469,6 +475,7 @@ struct FnBuilder<'a> {
     scopes: Vec<HashMap<SymbolId, (LocalId, Ty)>>,
     loops: Vec<LoopCtx>,
     critical_stack: Vec<LocalId>,
+    cur_span: Span,
 }
 
 impl<'a> FnBuilder<'a> {
@@ -497,6 +504,7 @@ impl<'a> FnBuilder<'a> {
             scopes: vec![HashMap::new()],
             loops: Vec::new(),
             critical_stack: Vec::new(),
+            cur_span: decl.span,
         };
         let entry = builder.new_block();
         builder.cur_bb = entry;
@@ -523,6 +531,7 @@ impl<'a> FnBuilder<'a> {
         self.blocks.push(BasicBlock {
             id,
             stmts: Vec::new(),
+            stmt_spans: Vec::new(),
             term: Terminator::Unreachable,
         });
         id
@@ -535,7 +544,9 @@ impl<'a> FnBuilder<'a> {
 
     fn push_stmt(&mut self, stmt: MirStmt) {
         if !self.cur_terminated {
-            self.blocks[self.cur_bb.0 as usize].stmts.push(stmt);
+            let bb = &mut self.blocks[self.cur_bb.0 as usize];
+            bb.stmts.push(stmt);
+            bb.stmt_spans.push(self.cur_span);
         }
     }
 
@@ -566,6 +577,7 @@ impl<'a> FnBuilder<'a> {
         }
         MirFunction {
             name: self.name,
+            span: self.decl.span,
             params: self.params,
             ret_ty: self.ret_ty,
             meta: self.meta,
@@ -584,6 +596,7 @@ impl<'a> FnBuilder<'a> {
     }
 
     fn lower_stmt(&mut self, stmt_id: StmtId) {
+        self.cur_span = self.ast.stmt(stmt_id).span;
         match &self.ast.stmt(stmt_id).kind {
             StmtKind::Let { name, init, .. } => {
                 // In-place aggregate initialization prevents large SSA values / stealth memcpy.
@@ -697,6 +710,8 @@ impl<'a> FnBuilder<'a> {
                 if !matches!(
                     self.checked.expr_res[e.0 as usize],
                     ExprResolution::AtomicOp { .. }
+                        | ExprResolution::Assert
+                        | ExprResolution::AssertEq
                 ) && let ExprKind::Call { args, .. } | ExprKind::NsCall { args, .. } =
                     &self.ast.expr(*e).kind
                 {
@@ -1303,7 +1318,9 @@ impl<'a> FnBuilder<'a> {
             | ExprResolution::EnumVariant { .. }
             | ExprResolution::AddrOf(_)
             | ExprResolution::Slice { .. }
-            | ExprResolution::AtomicOp { .. } => return None,
+            | ExprResolution::AtomicOp { .. }
+            | ExprResolution::Assert
+            | ExprResolution::AssertEq => return None,
             ExprResolution::None => {}
         }
 
@@ -1790,6 +1807,53 @@ impl<'a> FnBuilder<'a> {
                 let lid = self.alloc_local(ty.clone());
                 self.push_stmt(MirStmt::Assign(lid, Rvalue::AddrOf(mp)));
                 return Operand::Local(lid, ty);
+            }
+            ExprResolution::Assert => {
+                let span = self.ast.expr(id).span;
+                if let ExprKind::Call { args, .. } = &self.ast.expr(id).kind {
+                    let cond = self.lower_expr(args[0]);
+                    let ok_bb = self.new_block();
+                    let fail_bb = self.new_block();
+                    self.terminate(Terminator::Branch {
+                        cond,
+                        then_bb: ok_bb,
+                        else_bb: fail_bb,
+                    });
+                    self.switch_to(fail_bb);
+                    self.push_stmt(MirStmt::AssertFail { span });
+                    self.terminate(Terminator::Unreachable);
+                    self.switch_to(ok_bb);
+                }
+                return Operand::IntConst(0, Ty::Unit);
+            }
+            ExprResolution::AssertEq => {
+                let span = self.ast.expr(id).span;
+                if let ExprKind::Call { args, .. } = &self.ast.expr(id).kind {
+                    let lhs = self.lower_expr(args[0]);
+                    let rhs = self.lower_expr(args[1]);
+                    let eq_lid = self.alloc_local(Ty::Bool);
+                    self.push_stmt(MirStmt::Assign(
+                        eq_lid,
+                        Rvalue::Binary {
+                            op: BinaryOp::Eq,
+                            lhs,
+                            rhs,
+                            ty: Ty::Bool,
+                        },
+                    ));
+                    let ok_bb = self.new_block();
+                    let fail_bb = self.new_block();
+                    self.terminate(Terminator::Branch {
+                        cond: Operand::Local(eq_lid, Ty::Bool),
+                        then_bb: ok_bb,
+                        else_bb: fail_bb,
+                    });
+                    self.switch_to(fail_bb);
+                    self.push_stmt(MirStmt::AssertFail { span });
+                    self.terminate(Terminator::Unreachable);
+                    self.switch_to(ok_bb);
+                }
+                return Operand::IntConst(0, Ty::Unit);
             }
             ExprResolution::AtomicOp {
                 place,

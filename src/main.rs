@@ -3,12 +3,12 @@ use std::fs;
 use std::path::PathBuf;
 use std::process;
 
-use mantle::driver::{CompileOptions, OptLevel, build_file, check_file};
+use mantle::driver::{CompileOptions, OptLevel, build_file, check_file, test_file};
 use mantle::layout::BoardProfile;
 use mantle::objfmt::OutputFormat;
 use mantle::project::load_manifest;
 use mantle::qemu;
-use mantle::stack_audit::StackUsage;
+use mantle::stack_audit::{StackUsage, format_size_report};
 use mantle::svd::svd_to_mantle;
 
 fn print_usage() {
@@ -23,6 +23,8 @@ COMMANDS:
     check [target]      Lex, parse, typecheck, and run static bare-metal safety checks
     build [target]      Compile and link into a freestanding ELF/BIN/HEX binary
     run   [target]      Build and boot directly in QEMU with UART streamed to terminal
+    test  [target]      Build and run `@test` functions headlessly in QEMU
+    size  [target]      Show Flash/RAM section sizes and call-graph `.stack_sizes` tree
     svd   <file.svd>    Generate Mantle `mmio` blocks from a CMSIS-SVD XML file
 
     If [target] is omitted, Mantle looks for 'mantle.toml' in the current directory.
@@ -31,6 +33,8 @@ OPTIONS:
     --board <name>      Target board profile (riscv64-qemu-virt, aarch64-qemu-virt, arm-cortex-m4, arm-cortex-m4-qemu)
     --opt <0|2|z>       Optimization level (default: 2)
     --format <elf|bin|hex> Output image format for 'build' (default: elf)
+    -g, --debug         Emit DWARF debug info (.debug_info / .debug_line)
+    --gdb               For 'run': enable DWARF debug info and pause QEMU for GDB on tcp::1234 (-s -S)
     --emit-ll           Print generated LLVM IR (.ll)
     --emit-ld           Print generated linker script (.ld)
     --linker-script <p> Use a custom linker script instead of generating one
@@ -51,7 +55,7 @@ fn main() {
         run_svd_cmd(&args[1..]);
         return;
     }
-    if !matches!(cmd, "check" | "build" | "run") {
+    if !matches!(cmd, "check" | "build" | "run" | "test" | "size") {
         eprintln!("error: unknown command '{cmd}'\n");
         print_usage();
         process::exit(2);
@@ -63,6 +67,8 @@ fn main() {
     let mut cli_format: Option<OutputFormat> = None;
     let mut cli_emit_ll = false;
     let mut cli_emit_ld = false;
+    let mut cli_debug = false;
+    let mut cli_gdb = false;
     let mut cli_linker_script: Option<PathBuf> = None;
     let mut cli_output: Option<PathBuf> = None;
 
@@ -116,6 +122,11 @@ fn main() {
             }
             "--emit-ll" => cli_emit_ll = true,
             "--emit-ld" => cli_emit_ld = true,
+            "-g" | "--debug" => cli_debug = true,
+            "--gdb" => {
+                cli_gdb = true;
+                cli_debug = true;
+            }
             "--linker-script" => {
                 i += 1;
                 let Some(p) = args.get(i) else {
@@ -211,6 +222,7 @@ fn main() {
     }
     opts.emit_ll = cli_emit_ll;
     opts.emit_ld = cli_emit_ld;
+    opts.debug_info = cli_debug;
     if let Some(ls) = cli_linker_script {
         opts.linker_script = Some(ls);
     }
@@ -267,15 +279,59 @@ fn main() {
             }
         },
         "run" => match build_file(&file, &opts) {
-            Ok(out) => match qemu::run_interactive(&opts.board, &out.elf_path) {
-                Ok(code) => process::exit(code),
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    process::exit(1);
+            Ok(out) => {
+                if cli_gdb {
+                    eprintln!(
+                        "GDB stub listening on tcp::1234 — connect with:\n  gdb {} -ex 'target remote :1234'",
+                        out.elf_path.display()
+                    );
                 }
-            },
+                match qemu::run_interactive_gdb(&opts.board, &out.elf_path, cli_gdb) {
+                    Ok(code) => process::exit(code),
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        process::exit(1);
+                    }
+                }
+            }
             Err(err) => {
                 eprintln!("{err}");
+                process::exit(1);
+            }
+        },
+        "size" => match build_file(&file, &opts) {
+            Ok(out) => {
+                print!("{}", format_size_report(&opts.board, &out.audit));
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                process::exit(1);
+            }
+        },
+        "test" => match test_file(&file, &opts) {
+            Ok(report) => {
+                println!("running {} tests", report.cases.len());
+                for c in &report.cases {
+                    if c.passed {
+                        println!("test {} ... ok", c.name);
+                    } else if let Some(detail) = &c.detail {
+                        println!("test {} ... FAILED ({detail})", c.name);
+                    } else {
+                        println!("test {} ... FAILED", c.name);
+                    }
+                }
+                println!(
+                    "\ntest result: {}. {} passed; {} failed",
+                    if report.failed == 0 { "ok" } else { "FAILED" },
+                    report.passed,
+                    report.failed
+                );
+                if report.failed > 0 {
+                    process::exit(1);
+                }
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
                 process::exit(1);
             }
         },

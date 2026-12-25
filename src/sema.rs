@@ -217,6 +217,7 @@ pub struct Effects {
 pub struct FnEffects {
     pub is_entry: bool,
     pub is_naked: bool,
+    pub is_test: bool,
     pub is_irq: bool,
     pub irq_priority: u32,
     pub irq_vector: Option<u32>,
@@ -482,6 +483,8 @@ pub enum ExprResolution {
         kind: AtomicKind,
         method: AtomicMethod,
     },
+    Assert,
+    AssertEq,
 }
 
 #[derive(Debug, Clone)]
@@ -1823,6 +1826,7 @@ impl<'a> Checker<'a> {
         let mut meta = FnEffects {
             is_entry: false,
             is_naked: false,
+            is_test: false,
             is_irq: false,
             irq_priority: 0,
             irq_vector: None,
@@ -1842,6 +1846,7 @@ impl<'a> Checker<'a> {
             match &attr.kind {
                 AttrKind::Entry => meta.is_entry = true,
                 AttrKind::Naked => meta.is_naked = true,
+                AttrKind::Test => meta.is_test = true,
                 AttrKind::Irq { priority, vector } => {
                     meta.is_irq = true;
                     meta.irq_priority = *priority;
@@ -1902,6 +1907,30 @@ impl<'a> Checker<'a> {
             } else {
                 format!("m{}__{raw_name}", mod_id.0)
             };
+
+        if meta.is_test {
+            if !params.is_empty() {
+                self.diags.error(
+                    "E0308",
+                    f.name_span,
+                    "'@test' function cannot take parameters",
+                );
+            }
+            if ret_ty != Ty::Unit {
+                self.diags.error(
+                    "E0308",
+                    f.name_span,
+                    "'@test' function must return '()' (omit return type)",
+                );
+            }
+            if meta.is_entry || meta.is_irq || meta.is_naked {
+                self.diags.error(
+                    "E0308",
+                    f.name_span,
+                    "'@test' cannot be combined with '@entry', '@irq', or '@naked'",
+                );
+            }
+        }
 
         if meta.is_irq {
             if !params.is_empty() {
@@ -4115,6 +4144,83 @@ impl<'a> Checker<'a> {
                 callee_span,
                 args,
             } => {
+                if self.lookup_fn(None, *callee).is_none() {
+                    let cname = self.interner.resolve(*callee);
+                    if cname == "assert" {
+                        if args.len() != 1 {
+                            self.diags.error(
+                                "E0053",
+                                span,
+                                format!("'assert' expects 1 argument, found {}", args.len()),
+                            );
+                            for a in args {
+                                self.check_expr(*a, None);
+                            }
+                            return Ty::Error;
+                        }
+                        let cond_ty = self.check_expr(args[0], Some(&Ty::Bool));
+                        if cond_ty != Ty::Bool && cond_ty != Ty::Error {
+                            self.diags.error(
+                                "E0070",
+                                self.ast.expr(args[0]).span,
+                                format!(
+                                    "'assert' condition must be 'bool', found '{}'",
+                                    cond_ty.display()
+                                ),
+                            );
+                        }
+                        self.expr_res[id.0 as usize] = ExprResolution::Assert;
+                        return Ty::Unit;
+                    }
+                    if cname == "assert_eq" {
+                        if args.len() != 2 {
+                            self.diags.error(
+                                "E0053",
+                                span,
+                                format!("'assert_eq' expects 2 arguments, found {}", args.len()),
+                            );
+                            for a in args {
+                                self.check_expr(*a, None);
+                            }
+                            return Ty::Error;
+                        }
+                        let lhs_ty = self.check_expr(args[0], None);
+                        let rhs_hint = if lhs_ty != Ty::IntLit && lhs_ty != Ty::Error {
+                            Some(&lhs_ty)
+                        } else {
+                            None
+                        };
+                        let rhs_ty = self.check_expr(args[1], rhs_hint);
+                        let (lty, rty) = if lhs_ty == Ty::IntLit && rhs_ty.is_int() {
+                            (self.check_expr(args[0], Some(&rhs_ty)), rhs_ty)
+                        } else if lhs_ty == Ty::IntLit && rhs_ty == Ty::IntLit {
+                            let l = self.check_expr(args[0], Some(&Ty::U64));
+                            let r = self.check_expr(args[1], Some(&Ty::U64));
+                            (l, r)
+                        } else {
+                            (lhs_ty, rhs_ty)
+                        };
+                        if lty != Ty::Error && rty != Ty::Error {
+                            let comparable = lty == rty
+                                && (lty.is_int()
+                                    || lty == Ty::Bool
+                                    || matches!(lty, Ty::Enum(_) | Ty::Ptr { .. }));
+                            if !comparable {
+                                self.diags.error(
+                                    "E0070",
+                                    span,
+                                    format!(
+                                        "'assert_eq' requires matching scalar operands, found '{}' and '{}'",
+                                        lty.display(),
+                                        rty.display()
+                                    ),
+                                );
+                            }
+                        }
+                        self.expr_res[id.0 as usize] = ExprResolution::AssertEq;
+                        return Ty::Unit;
+                    }
+                }
                 let Some(fn_id) = self.lookup_fn(None, *callee) else {
                     self.diags.error(
                         "E0065",

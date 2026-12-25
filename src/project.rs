@@ -174,6 +174,7 @@ impl ProjectManifest {
             format: self.format,
             emit_ll: false,
             emit_ld: false,
+            debug_info: false,
             output: None,
             build_dir: self.root_dir.join(".mantle/build"),
             linker_script: self.linker_script.clone(),

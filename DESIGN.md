@@ -358,17 +358,12 @@ Diagnostics include file, line/column, underlined source snippet, and concrete f
 
 ## 8. Roadmap
 
-The core compiler, static safety passes, preemptive `.stack_sizes` (with `@irq(priority = N)` priority groups and Cortex-M4 hardware frame accounting) & zero-runtime-call audits, multi-file namespaced imports, `@irq` handlers, `.bin`/`.hex` output, multi-arch board profiles (`riscv64-qemu-virt`, `aarch64-qemu-virt`, `arm-cortex-m4`, `arm-cortex-m4-qemu`), turnkey multi-arch boot (`__mantle_reset` auto-startup for non-naked `@entry`, `.data`/`.bss` init, declarative Cortex-M `.vectors` via `@irq(vector = ...)`, `[memory].flash` overrides, and per-board QEMU flags), `mantle svd` importer, core firmware primitives (`static`/`static mut`, pointers + sub-slicing, exhaustive `match`, named `asm`, checked/wrapping/saturating math), compile-time main-vs-IRQ shared state safety (`AtomicBool`/`AtomicU8`–`AtomicU64`/`AtomicUsize`, `critical { ... }`, Policy 2 race analysis), and reusable drivers (parameterized `mmio` types with uniform `@` binding, register arrays with optional `stride` and `@llvm.trap()` bounds, and SVD `derivedFrom`/`<dim>` emission) are implemented. The next milestones focus on making Mantle a daily-driver firmware language for real hardware:
+The core compiler, static safety passes, preemptive `.stack_sizes` (with `@irq(priority = N)` priority groups and Cortex-M4 hardware frame accounting) & zero-runtime-call audits, multi-file namespaced imports, `@irq` handlers, `.bin`/`.hex` output, multi-arch board profiles (`riscv64-qemu-virt`, `aarch64-qemu-virt`, `arm-cortex-m4`, `arm-cortex-m4-qemu`), turnkey multi-arch boot (`__mantle_reset`, `.data`/`.bss` init, declarative Cortex-M `.vectors` via `@irq(vector = ...)`, `[memory].flash` overrides, per-board QEMU flags), bare-metal testing & diagnostics (`@test` + `assert`/`assert_eq` + headless QEMU `mantle test` with trap recovery, DWARF `-g`/`--debug` + `mantle run --gdb`, and `mantle size` section + call-graph stack tree), `mantle svd` importer, core firmware primitives (`static`/`static mut`, pointers + sub-slicing, exhaustive `match`, named `asm`, checked/wrapping/saturating math), compile-time main-vs-IRQ shared state safety (`AtomicBool`/`AtomicU8`–`AtomicU64`/`AtomicUsize`, `critical { ... }`, Policy 2 race analysis), and reusable drivers (parameterized `mmio` types with uniform `@` binding, register arrays with optional `stride` and `@llvm.trap()` bounds, and SVD `derivedFrom`/`<dim>` emission) are implemented. The next milestones focus on making Mantle a daily-driver firmware language for real hardware:
 
-### 1. Bare-Metal Testing & Diagnostics (`mantle test`, DWARF/GDB, and `mantle size`)
-- Add `mantle test` to compile and run `@test` functions headlessly in QEMU with per-test pass/fail reporting.
-- Emit DWARF debug metadata (`-g`) and support `mantle run --gdb` (launching QEMU with `-s -S`) for source-level debugging.
-- Add `mantle size` to display Flash/RAM section breakdowns alongside a call-graph stack-frame tree.
-
-### 2. DMA, Volatile Pointers, and Linker Symbol Access
+### 1. DMA, Volatile Pointers, and Linker Symbol Access
 - Provide typed access to linker-exported symbols (`__bss_start`, `__data_load`, `__stack_top`, etc.) directly from Mantle code.
 - Support explicit volatile pointer/slice operations for DMA descriptor rings and shared hardware buffers outside fixed `mmio` blocks.
 
-### 3. Editor Tooling (`mantle lsp`, `mantle fmt`) & Reference Firmware Examples
+### 2. Editor Tooling (`mantle lsp`, `mantle fmt`) & Reference Firmware Examples
 - Build a lightweight, zero-dependency LSP (`mantle lsp`) and formatter (`mantle fmt`) reusing Mantle's fast frontend for inline diagnostics, go-to-definition, and hardware-aware hover info (computed MMIO addresses, bitfield ranges, and stack frame sizes).
 - Expand `examples/` beyond `hello_uart.mantle` with real-world reference firmware—such as an interrupt-driven UART shell, a timer-IRQ cooperative scheduler, and turnkey AArch64 / Cortex-M4 boot demos.

@@ -269,6 +269,7 @@ impl<'a> Parser<'a> {
         let kind = match name {
             "entry" => AttrKind::Entry,
             "naked" => AttrKind::Naked,
+            "test" => AttrKind::Test,
             "irq" => {
                 if self.at(TokenKind::LParen) {
                     let (priority, vector, end_span) = self.parse_irq_args()?;

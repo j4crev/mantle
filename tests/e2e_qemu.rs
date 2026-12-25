@@ -1825,3 +1825,147 @@ fn kmain() -> ! {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_mantle_test_dwarf_debug_and_size_report() {
+    use mantle::driver::test_file;
+    use mantle::stack_audit::format_size_report;
+
+    let dir = temp_build_dir("test_dwarf_size");
+
+    // 1. Live `mantle test` in QEMU: verifies passing tests, failing assert_eq with file:line,
+    //    hardware trap recovery (overflow), AND continuation to subsequent tests in ONE boot!
+    let test_src = dir.join("unit.mantle");
+    fs::write(
+        &test_src,
+        r#"
+static mut COUNTER: u32 = 10;
+
+fn double(x: u32) -> u32 {
+    return x * 2;
+}
+
+@test
+fn test_passes_math() {
+    assert(double(21) == 42);
+    assert_eq(COUNTER, 10);
+    COUNTER += 5;
+    assert_eq(COUNTER, 15);
+}
+
+@test
+fn test_fails_assert_eq() {
+    assert_eq(double(3), 99);
+}
+
+@test
+fn test_catches_overflow_trap() {
+    let mut a: u8 = 250;
+    let b: u8 = 20;
+    let _ = a + b;
+}
+
+@test
+fn test_runs_after_failures() {
+    assert_eq(100 - 58, 42);
+}
+
+// Normal firmware @entry coexists with @test in the same file
+@entry
+fn kmain() -> ! {
+    loop {
+        asm("wfi");
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let report = test_file(
+        &test_src,
+        &CompileOptions {
+            board: BoardProfile::riscv64_qemu_virt(),
+            opt: OptLevel::O2,
+            build_dir: dir.join("build_test"),
+            ..CompileOptions::default()
+        },
+    )
+    .expect("mantle test execution failed");
+
+    assert_eq!(report.cases.len(), 4, "stdout:\n{}", report.raw_stdout);
+    assert_eq!(report.passed, 2, "stdout:\n{}", report.raw_stdout);
+    assert_eq!(report.failed, 2, "stdout:\n{}", report.raw_stdout);
+    assert_eq!(report.cases[0].name, "test_passes_math");
+    assert!(report.cases[0].passed);
+    assert_eq!(report.cases[1].name, "test_fails_assert_eq");
+    assert!(!report.cases[1].passed);
+    assert!(
+        report.cases[1]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("unit.mantle:18"),
+        "expected unit.mantle:18 in {:?}",
+        report.cases[1].detail
+    );
+    assert_eq!(report.cases[2].name, "test_catches_overflow_trap");
+    assert!(!report.cases[2].passed);
+    assert!(
+        report.cases[2]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("hardware trap"),
+        "expected hardware trap in {:?}",
+        report.cases[2].detail
+    );
+    assert_eq!(report.cases[3].name, "test_runs_after_failures");
+    assert!(report.cases[3].passed);
+
+    // 2. DWARF debug info (`--debug`) emits real .debug_info and .debug_line sections in ELF
+    let dbg_built = build_file(
+        &test_src,
+        &CompileOptions {
+            board: BoardProfile::riscv64_qemu_virt(),
+            opt: OptLevel::O0,
+            debug_info: true,
+            build_dir: dir.join("build_dbg"),
+            ..CompileOptions::default()
+        },
+    )
+    .expect("debug build failed");
+    let elf_bytes = fs::read(&dbg_built.elf_path).unwrap();
+    assert!(
+        elf_bytes
+            .windows(b".debug_info".len())
+            .any(|w| w == b".debug_info"),
+        "expected .debug_info section in ELF"
+    );
+    assert!(
+        elf_bytes
+            .windows(b".debug_line".len())
+            .any(|w| w == b".debug_line"),
+        "expected .debug_line section in ELF"
+    );
+
+    // 3. `mantle size` report contains Sections, Memory Regions (FLASH+RAM), and Stack Call-Graph Tree
+    let cm4_opts = CompileOptions {
+        board: BoardProfile::arm_cortex_m4(),
+        opt: OptLevel::Oz,
+        build_dir: dir.join("build_size_cm4"),
+        ..CompileOptions::default()
+    };
+    let cm4_built = build_file(&test_src, &cm4_opts).expect("cm4 size build failed");
+    let size_txt = format_size_report(&cm4_opts.board, &cm4_built.audit);
+    assert!(size_txt.contains("Sections:"), "{size_txt}");
+    assert!(size_txt.contains(".text"), "{size_txt}");
+    assert!(size_txt.contains("FLASH (0x08000000):"), "{size_txt}");
+    assert!(size_txt.contains("RAM   (0x20000000):"), "{size_txt}");
+    assert!(
+        size_txt.contains("Stack Call-Graph Tree (.stack_sizes):"),
+        "{size_txt}"
+    );
+    assert!(size_txt.contains("kmain ("), "{size_txt}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

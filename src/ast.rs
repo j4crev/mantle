@@ -244,6 +244,7 @@ pub enum AllowRule {
 pub enum AttrKind {
     Entry,
     Naked,
+    Test,
     Irq { priority: u32, vector: Option<u32> },
     NoFp,
     IrqSafe,

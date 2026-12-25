@@ -2,9 +2,10 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use crate::ast::{Ast, Item, ModuleId, ModuleImport};
-use crate::codegen_llvm::emit_llvm_ir;
+use crate::codegen_llvm::{emit_llvm_ir, emit_test_llvm_ir};
 use crate::diag::{Diagnostics, FileMap};
 use crate::intern::Interner;
 use crate::layout::BoardProfile;
@@ -12,6 +13,7 @@ use crate::lexer::{lex, lex_with_offset};
 use crate::mir::{MirProgram, lower};
 use crate::objfmt::{OutputFormat, elf_to_bin, elf_to_ihex};
 use crate::parser::{parse, parse_into};
+use crate::qemu;
 use crate::sema::check;
 use crate::stack_audit::{ElfAuditReport, audit_elf64};
 
@@ -48,6 +50,7 @@ pub struct CompileOptions {
     pub format: OutputFormat,
     pub emit_ll: bool,
     pub emit_ld: bool,
+    pub debug_info: bool,
     pub output: Option<PathBuf>,
     pub build_dir: PathBuf,
     pub linker_script: Option<PathBuf>,
@@ -61,6 +64,7 @@ impl Default for CompileOptions {
             format: OutputFormat::Elf,
             emit_ll: false,
             emit_ld: false,
+            debug_info: false,
             output: None,
             build_dir: PathBuf::from(".mantle/build"),
             linker_script: None,
@@ -111,12 +115,21 @@ pub fn check_source(
         board.target_triple,
         board.ptr_bits,
         board.flash_origin.is_some(),
+        None,
     );
     let _ = filename;
     Ok(CheckOutput { mir, llvm_ir })
 }
 
 pub fn check_file(path: &Path, board: &BoardProfile) -> Result<CheckOutput, String> {
+    check_file_with_debug(path, board, false)
+}
+
+pub fn check_file_with_debug(
+    path: &Path,
+    board: &BoardProfile,
+    debug_info: bool,
+) -> Result<CheckOutput, String> {
     let mut files = FileMap::new();
     let mut diags = Diagnostics::new();
     let mut interner = Interner::new();
@@ -148,6 +161,7 @@ pub fn check_file(path: &Path, board: &BoardProfile) -> Result<CheckOutput, Stri
         board.target_triple,
         board.ptr_bits,
         board.flash_origin.is_some(),
+        debug_info.then_some(&files),
     );
     Ok(CheckOutput { mir, llvm_ir })
 }
@@ -226,7 +240,7 @@ fn load_module_recursive(
 }
 
 pub fn build_file(path: &Path, opts: &CompileOptions) -> Result<BuildOutput, String> {
-    let checked = check_file(path, &opts.board)?;
+    let checked = check_file_with_debug(path, &opts.board, opts.debug_info)?;
 
     fs::create_dir_all(&opts.build_dir).map_err(|e| {
         format!(
@@ -393,5 +407,218 @@ pub fn build_file(path: &Path, opts: &CompileOptions) -> Result<BuildOutput, Str
         elf_bytes: elf_data.len(),
         entry_addr: audit.entry_addr,
         audit,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct TestCaseResult {
+    pub name: String,
+    pub passed: bool,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TestRunReport {
+    pub cases: Vec<TestCaseResult>,
+    pub passed: usize,
+    pub failed: usize,
+    pub raw_stdout: String,
+}
+
+/// Compiles all `@test` functions in `path` into a freestanding QEMU test runner, executes them
+/// headlessly, and returns per-test pass/fail results.
+pub fn test_file(path: &Path, opts: &CompileOptions) -> Result<TestRunReport, String> {
+    let mut files = FileMap::new();
+    let mut diags = Diagnostics::new();
+    let mut interner = Interner::new();
+    let mut ast = Ast::new();
+    let mut loaded: HashMap<PathBuf, ModuleId> = HashMap::new();
+
+    load_module_recursive(
+        path,
+        true,
+        &mut files,
+        &mut interner,
+        &mut ast,
+        &mut diags,
+        &mut loaded,
+    )?;
+
+    if diags.has_errors() {
+        return Err(diags.render_all_with_files(&files));
+    }
+
+    let checked = check(&ast, &interner, opts.board.ptr_bits, &mut diags);
+    if diags.has_errors() {
+        return Err(diags.render_all_with_files(&files));
+    }
+
+    let mir = lower(&ast, &checked, &interner);
+    let test_names: Vec<String> = mir
+        .functions
+        .iter()
+        .filter(|f| f.meta.is_test)
+        .map(|f| f.name.clone())
+        .collect();
+    if test_names.is_empty() {
+        return Err(format!(
+            "no '@test' functions found in '{}'",
+            path.display()
+        ));
+    }
+
+    let llvm_ir = emit_test_llvm_ir(
+        &mir,
+        opts.board.target_triple,
+        opts.board.ptr_bits,
+        opts.board.flash_origin.is_some(),
+        opts.debug_info.then_some(&files),
+        &files,
+    );
+
+    fs::create_dir_all(&opts.build_dir).map_err(|e| {
+        format!(
+            "failed to create build directory '{}': {e}",
+            opts.build_dir.display()
+        )
+    })?;
+
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mantle_test");
+    let ll_path = opts.build_dir.join(format!("{stem}_test.ll"));
+    let obj_path = opts.build_dir.join(format!("{stem}_test.o"));
+    let elf_path = opts.build_dir.join(format!("{stem}_test.elf"));
+    let ld_path = if let Some(custom) = &opts.linker_script {
+        custom.clone()
+    } else {
+        let ld_text = opts.board.generate_linker_script("__mantle_reset");
+        let p = opts.build_dir.join(format!("{stem}_test.ld"));
+        fs::write(&p, ld_text).map_err(|e| format!("failed to write '{}': {e}", p.display()))?;
+        p
+    };
+
+    fs::write(&ll_path, &llvm_ir)
+        .map_err(|e| format!("failed to write '{}': {e}", ll_path.display()))?;
+
+    if opts.emit_ll {
+        println!("--- {} ---\n{}", ll_path.display(), llvm_ir);
+    }
+    if opts.emit_ld
+        && let Ok(ld_text) = fs::read_to_string(&ld_path)
+    {
+        println!("--- {} ---\n{}", ld_path.display(), ld_text);
+    }
+
+    let mut clang_cmd = Command::new("clang");
+    clang_cmd.arg(format!("--target={}", opts.board.target_triple));
+    if let Some(march) = opts.board.march {
+        clang_cmd.arg(format!("-march={march}"));
+    }
+    if let Some(mcpu) = opts.board.mcpu {
+        clang_cmd.arg(format!("-mcpu={mcpu}"));
+    }
+    if let Some(mabi) = opts.board.mabi {
+        clang_cmd.arg(format!("-mabi={mabi}"));
+    }
+    if let Some(mcmodel) = opts.board.mcmodel {
+        clang_cmd.arg(format!("-mcmodel={mcmodel}"));
+    }
+    let clang_out = clang_cmd
+        .arg(opts.opt.flag())
+        .arg("-ffreestanding")
+        .arg("-fno-builtin")
+        .arg("-nostdlib")
+        .arg("-ffunction-sections")
+        .arg("-fdata-sections")
+        .arg("-fstack-size-section")
+        .arg("-Wno-override-module")
+        .arg("-c")
+        .arg(&ll_path)
+        .arg("-o")
+        .arg(&obj_path)
+        .output()
+        .map_err(|e| format!("failed to run 'clang' (is clang installed on PATH?): {e}"))?;
+    if !clang_out.status.success() {
+        let stderr = String::from_utf8_lossy(&clang_out.stderr);
+        return Err(format!("clang codegen failed:\n{stderr}"));
+    }
+
+    let lld_out = Command::new("ld.lld")
+        .arg("-T")
+        .arg(&ld_path)
+        .arg("--gc-sections")
+        .arg("-o")
+        .arg(&elf_path)
+        .arg(&obj_path)
+        .output()
+        .map_err(|e| format!("failed to run 'ld.lld' (is lld installed on PATH?): {e}"))?;
+    if !lld_out.status.success() {
+        let stderr = String::from_utf8_lossy(&lld_out.stderr);
+        return Err(format!("ld.lld linking failed:\n{stderr}"));
+    }
+
+    let elf_data = fs::read(&elf_path).map_err(|e| {
+        format!(
+            "failed to read linked test ELF '{}': {e}",
+            elf_path.display()
+        )
+    })?;
+    let _ = audit_elf64(
+        &elf_data,
+        &mir,
+        opts.board.stack_size,
+        opts.board.irq_hw_frame_bytes,
+    )?;
+
+    let res = qemu::run_captured(&opts.board, &elf_path, Duration::from_secs(10))?;
+
+    let mut cases: Vec<TestCaseResult> = Vec::new();
+    let mut cur_name: Option<String> = None;
+    let mut cur_detail: Option<String> = None;
+
+    for raw_line in res.stdout.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if let Some(name) = line.strip_prefix("[mantle-test] RUN ") {
+            cur_name = Some(name.to_owned());
+            cur_detail = None;
+        } else if let Some(loc) = line.strip_prefix("[mantle-test] ASSERT ") {
+            cur_detail = Some(format!("assertion failed at {loc}"));
+        } else if line == "[mantle-test] TRAP" {
+            cur_detail = Some("hardware trap (overflow, div-by-zero, or out-of-bounds)".to_owned());
+        } else if let Some(name) = line.strip_prefix("[mantle-test] PASS ") {
+            cases.push(TestCaseResult {
+                name: name.to_owned(),
+                passed: true,
+                detail: None,
+            });
+            cur_name = None;
+            cur_detail = None;
+        } else if let Some(name) = line.strip_prefix("[mantle-test] FAIL ") {
+            cases.push(TestCaseResult {
+                name: name.to_owned(),
+                passed: false,
+                detail: cur_detail.take(),
+            });
+            cur_name = None;
+        }
+    }
+
+    if let Some(unfinished) = cur_name {
+        cases.push(TestCaseResult {
+            name: unfinished,
+            passed: false,
+            detail: cur_detail.or_else(|| Some("test did not complete".to_owned())),
+        });
+    }
+
+    let passed = cases.iter().filter(|c| c.passed).count();
+    let failed = cases.len() - passed;
+    Ok(TestRunReport {
+        cases,
+        passed,
+        failed,
+        raw_stdout: res.stdout,
     })
 }

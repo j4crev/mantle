@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 
+use crate::layout::BoardProfile;
 use crate::mir::{MirProgram, MirStmt, Rvalue};
 
 const BANNED_RUNTIME_SYMBOLS: &[&str] = &[
@@ -43,11 +45,22 @@ pub enum StackUsage {
 }
 
 #[derive(Debug, Clone)]
+pub struct ElfSectionInfo {
+    pub name: String,
+    pub vaddr: u64,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone)]
 pub struct ElfAuditReport {
     pub entry_addr: u64,
     pub text_bytes: u64,
     pub rodata_bytes: u64,
+    pub data_bytes: u64,
+    pub bss_bytes: u64,
+    pub sections: Vec<ElfSectionInfo>,
     pub frame_sizes: HashMap<String, u64>,
+    pub call_graph: HashMap<String, Vec<String>>,
     pub stack: StackUsage,
 }
 
@@ -132,6 +145,9 @@ pub fn audit_elf64(
     let mut stack_sizes_raw: Option<&[u8]> = None;
     let mut text_bytes = 0u64;
     let mut rodata_bytes = 0u64;
+    let mut data_bytes = 0u64;
+    let mut bss_bytes = 0u64;
+    let mut sections: Vec<ElfSectionInfo> = Vec::new();
 
     for idx in 0..e_shnum {
         let Some(sh) = sh_slice(idx) else {
@@ -139,12 +155,30 @@ pub fn audit_elf64(
         };
         let name = section_name(sh);
         let sh_type = read_u32(sh, 4);
+        let (sh_flags, sh_addr) = if is_64 {
+            (read_u64(sh, 8), read_u64(sh, 16))
+        } else {
+            (read_u32(sh, 8) as u64, read_u32(sh, 12) as u64)
+        };
         let (sh_off, sh_size) = sh_off_size(sh);
+
+        // SHF_ALLOC == 0x2
+        if (sh_flags & 0x2) != 0 && !name.is_empty() && sh_size > 0 {
+            sections.push(ElfSectionInfo {
+                name: name.clone(),
+                vaddr: sh_addr,
+                size: sh_size,
+            });
+        }
 
         if name == ".text" {
             text_bytes = sh_size;
         } else if name == ".rodata" {
             rodata_bytes = sh_size;
+        } else if name == ".data" {
+            data_bytes = sh_size;
+        } else if name == ".bss" {
+            bss_bytes = sh_size;
         } else if name == ".stack_sizes" {
             stack_sizes_raw = data.get(sh_off..sh_off + sh_size as usize);
         }
@@ -236,13 +270,18 @@ pub fn audit_elf64(
         }
     }
 
-    let stack = compute_stack_usage(mir, &frame_sizes, stack_budget, irq_hw_frame_bytes)?;
+    let (stack, call_graph) =
+        compute_stack_usage(mir, &frame_sizes, stack_budget, irq_hw_frame_bytes)?;
 
     Ok(ElfAuditReport {
         entry_addr,
         text_bytes,
         rodata_bytes,
+        data_bytes,
+        bss_bytes,
+        sections,
         frame_sizes,
+        call_graph,
         stack,
     })
 }
@@ -252,7 +291,7 @@ fn compute_stack_usage(
     frame_sizes: &HashMap<String, u64>,
     stack_budget: u64,
     irq_hw_frame_bytes: u64,
-) -> Result<StackUsage, String> {
+) -> Result<(StackUsage, HashMap<String, Vec<String>>), String> {
     let known_non_irq_fns: HashSet<&str> = mir
         .functions
         .iter()
@@ -401,7 +440,7 @@ fn compute_stack_usage(
             &mut stack_path,
         ) {
             WalkOutcome::Unbounded(cycle) => {
-                return Ok(StackUsage::Unbounded { cycle });
+                return Ok((StackUsage::Unbounded { cycle }, call_graph));
             }
             WalkOutcome::Bounded(bytes, chain) => {
                 if bytes > main_bytes || main_chain.is_empty() {
@@ -429,7 +468,7 @@ fn compute_stack_usage(
                 &mut stack_path,
             ) {
                 WalkOutcome::Unbounded(cycle) => {
-                    return Ok(StackUsage::Unbounded { cycle });
+                    return Ok((StackUsage::Unbounded { cycle }, call_graph));
                 }
                 WalkOutcome::Bounded(bytes, chain) => {
                     if bytes > best_call_bytes || best_chain.is_empty() {
@@ -491,13 +530,183 @@ fn compute_stack_usage(
         return Err(msg);
     }
 
-    Ok(StackUsage::Bounded {
-        max_bytes: worst_bytes,
-        main_bytes,
-        budget_bytes: stack_budget,
-        chain: main_chain,
-        irq_layers,
-    })
+    Ok((
+        StackUsage::Bounded {
+            max_bytes: worst_bytes,
+            main_bytes,
+            budget_bytes: stack_budget,
+            chain: main_chain,
+            irq_layers,
+        },
+        call_graph,
+    ))
+}
+
+/// Formats a detailed Flash/RAM section breakdown and call-graph stack-frame tree for `mantle size`.
+pub fn format_size_report(board: &BoardProfile, audit: &ElfAuditReport) -> String {
+    let mut out = String::new();
+    writeln!(
+        out,
+        "Board: {} ({}, entry 0x{:08x})",
+        board.name, board.target_triple, audit.entry_addr
+    )
+    .unwrap();
+    writeln!(out).unwrap();
+    writeln!(out, "Sections:").unwrap();
+    writeln!(out, "  {:<18} {:>12} {:>10}", "SECTION", "VADDR", "SIZE").unwrap();
+    for sec in &audit.sections {
+        writeln!(
+            out,
+            "  {:<18} 0x{:08x} {:>8} B",
+            sec.name, sec.vaddr, sec.size
+        )
+        .unwrap();
+    }
+
+    writeln!(out).unwrap();
+    writeln!(out, "Memory Regions:").unwrap();
+    if let (Some(flash_orig), Some(flash_len)) = (board.flash_origin, board.flash_length) {
+        let flash_used = audit.text_bytes + audit.rodata_bytes + audit.data_bytes;
+        let flash_pct = if flash_len > 0 {
+            (flash_used as f64 / flash_len as f64) * 100.0
+        } else {
+            0.0
+        };
+        let ram_used = audit.data_bytes + audit.bss_bytes + board.stack_size;
+        let ram_pct = if board.ram_length > 0 {
+            (ram_used as f64 / board.ram_length as f64) * 100.0
+        } else {
+            0.0
+        };
+        writeln!(
+            out,
+            "  FLASH (0x{flash_orig:08x}): {:>8} / {:>8} B ({flash_pct:.2}%)  [.text {} B + .rodata {} B + .data {} B]",
+            flash_used, flash_len, audit.text_bytes, audit.rodata_bytes, audit.data_bytes
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "  RAM   (0x{:08x}): {:>8} / {:>8} B ({ram_pct:.2}%)  [.data {} B + .bss {} B + stack {} B]",
+            board.ram_origin, ram_used, board.ram_length, audit.data_bytes, audit.bss_bytes, board.stack_size
+        )
+        .unwrap();
+    } else {
+        let ram_used = audit.text_bytes
+            + audit.rodata_bytes
+            + audit.data_bytes
+            + audit.bss_bytes
+            + board.stack_size;
+        let ram_pct = if board.ram_length > 0 {
+            (ram_used as f64 / board.ram_length as f64) * 100.0
+        } else {
+            0.0
+        };
+        writeln!(
+            out,
+            "  RAM   (0x{:08x}): {:>8} / {:>8} B ({ram_pct:.2}%)  [.text {} B + .rodata {} B + .data {} B + .bss {} B + stack {} B]",
+            board.ram_origin,
+            ram_used,
+            board.ram_length,
+            audit.text_bytes,
+            audit.rodata_bytes,
+            audit.data_bytes,
+            audit.bss_bytes,
+            board.stack_size
+        )
+        .unwrap();
+    }
+
+    writeln!(out).unwrap();
+    writeln!(out, "Stack Call-Graph Tree (.stack_sizes):").unwrap();
+    match &audit.stack {
+        StackUsage::Bounded {
+            max_bytes,
+            main_bytes,
+            budget_bytes,
+            chain,
+            irq_layers,
+        } => {
+            let pct = if *budget_bytes > 0 {
+                (*max_bytes as f64 / *budget_bytes as f64) * 100.0
+            } else {
+                0.0
+            };
+            writeln!(
+                out,
+                "  Worst-case preemptive stack: {max_bytes} / {budget_bytes} B ({pct:.2}%)"
+            )
+            .unwrap();
+            if let Some((root, _)) = chain.first() {
+                writeln!(out, "  Main ({main_bytes} B worst-case):").unwrap();
+                let mut visited = Vec::new();
+                format_call_tree(
+                    &mut out,
+                    root,
+                    "    ",
+                    &audit.call_graph,
+                    &audit.frame_sizes,
+                    &mut visited,
+                );
+            }
+            for layer in irq_layers {
+                let hw_note = if layer.hw_frame_bytes > 0 {
+                    format!(" + {} B hw frame", layer.hw_frame_bytes)
+                } else {
+                    String::new()
+                };
+                writeln!(
+                    out,
+                    "  @irq [priority {}] ({} B total = {} B call{hw_note}):",
+                    layer.priority, layer.total_bytes, layer.call_bytes
+                )
+                .unwrap();
+                if let Some((root, _)) = layer.chain.first() {
+                    let mut visited = Vec::new();
+                    format_call_tree(
+                        &mut out,
+                        root,
+                        "    ",
+                        &audit.call_graph,
+                        &audit.frame_sizes,
+                        &mut visited,
+                    );
+                }
+            }
+        }
+        StackUsage::Unbounded { cycle } => {
+            writeln!(
+                out,
+                "  Worst-case stack: UNBOUNDED (@allow(recursion) cycle: {})",
+                cycle.join(" -> ")
+            )
+            .unwrap();
+        }
+    }
+    out
+}
+
+fn format_call_tree(
+    out: &mut String,
+    node: &str,
+    indent: &str,
+    call_graph: &HashMap<String, Vec<String>>,
+    frame_sizes: &HashMap<String, u64>,
+    stack: &mut Vec<String>,
+) {
+    let own = *frame_sizes.get(node).unwrap_or(&0);
+    if stack.iter().any(|s| s == node) {
+        writeln!(out, "{indent}{node} ({own} B) [recursive]").unwrap();
+        return;
+    }
+    writeln!(out, "{indent}{node} ({own} B)").unwrap();
+    stack.push(node.to_owned());
+    if let Some(callees) = call_graph.get(node) {
+        let child_indent = format!("{indent}  ");
+        for callee in callees {
+            format_call_tree(out, callee, &child_indent, call_graph, frame_sizes, stack);
+        }
+    }
+    stack.pop();
 }
 
 fn cstr_at(tab: &[u8], off: usize) -> String {

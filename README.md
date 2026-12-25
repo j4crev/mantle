@@ -87,6 +87,8 @@ cargo test
 mantle check [target]                  # Lex, parse, typecheck, and run static safety checks
 mantle build [target] [options]        # Compile, link, and run ELF + .stack_sizes audit
 mantle run   [target] [options]        # Build and boot in QEMU with UART streamed to stdout
+mantle test  [target] [options]        # Build and run @test functions headlessly in QEMU
+mantle size  [target] [options]        # Display Flash/RAM section sizes & .stack_sizes call tree
 mantle svd   <chip.svd> [-o out.mantle] # Generate `mmio` blocks from CMSIS-SVD XML
 ```
 
@@ -96,6 +98,8 @@ Common options:
 - `--board <name>` — target board profile (`riscv64-qemu-virt`, `aarch64-qemu-virt`, `arm-cortex-m4`, `arm-cortex-m4-qemu`; default: `riscv64-qemu-virt`)
 - `--opt <0|2|z>` — optimization level (default: `2`)
 - `--format <elf|bin|hex>` — output image format for `build` (`elf`, flat binary `bin`, or Intel HEX `hex`; default: `elf`)
+- `-g`, `--debug` — emit DWARF debug info (`.debug_info` / `.debug_line`)
+- `--gdb` — for `run`, enable DWARF debug info and pause QEMU with `-s -S` on `tcp::1234`
 - `--emit-ll` — print generated LLVM IR (`.ll`)
 - `--emit-ld` — print generated linker script (`.ld`)
 - `--linker-script <path>` — override auto-generated `link.ld` with a custom script
