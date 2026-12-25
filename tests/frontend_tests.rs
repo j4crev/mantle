@@ -44,7 +44,7 @@ fn flagship_hello_uart_checks_and_emits_expected_ir() {
 fn mmio_disjoint_ro_wo_at_same_offset_allowed() {
     check_ok(
         r#"
-mmio Uart0 at 0x1000_0000 {
+mmio Uart0 @ 0x1000_0000 {
     rbr: ro u8 @ 0x00,
     thr: wo u8 @ 0x00,
 }
@@ -61,7 +61,7 @@ fn echo() {
 fn mmio_w1c_bitfield_write_emits_direct_store_without_load() {
     let ir = check_ok(
         r#"
-mmio Irq at 0x2000_0000 {
+mmio Irq @ 0x2000_0000 {
     status: w1c u32 @ 0x00 {
         tx_done: bit 3,
     },
@@ -80,7 +80,7 @@ fn clear_tx() {
 fn mmio_rw_bitfield_write_emits_volatile_rmw() {
     let ir = check_ok(
         r#"
-mmio Ctrl at 0x2000_0000 {
+mmio Ctrl @ 0x2000_0000 {
     cfg: rw u32 @ 0x00 {
         enable: bit 0,
         mode: bits 2..=3,
@@ -101,7 +101,7 @@ fn configure() {
 fn mmio_write_to_ro_rejected() {
     check_err_code(
         r#"
-mmio Uart0 at 0x1000_0000 {
+mmio Uart0 @ 0x1000_0000 {
     lsr: ro u8 @ 0x05 { tx_empty: bit 5 },
 }
 
@@ -117,7 +117,7 @@ fn bad() {
 fn mmio_read_from_wo_rejected() {
     check_err_code(
         r#"
-mmio Uart0 at 0x1000_0000 {
+mmio Uart0 @ 0x1000_0000 {
     thr: wo u8 @ 0x00,
 }
 
@@ -133,7 +133,7 @@ fn bad() -> u8 {
 fn mmio_bitfield_write_on_wo_rejected() {
     check_err_code(
         r#"
-mmio Uart0 at 0x1000_0000 {
+mmio Uart0 @ 0x1000_0000 {
     fcr: wo u8 @ 0x02 { fifo_en: bit 0 },
 }
 
@@ -149,7 +149,7 @@ fn bad() {
 fn mmio_misaligned_register_rejected() {
     check_err_code(
         r#"
-mmio Bad at 0x1000_0000 {
+mmio Bad @ 0x1000_0000 {
     reg: rw u32 @ 0x02,
 }
 "#,
@@ -161,7 +161,7 @@ mmio Bad at 0x1000_0000 {
 fn mmio_overlapping_same_direction_rejected() {
     check_err_code(
         r#"
-mmio Bad at 0x1000_0000 {
+mmio Bad @ 0x1000_0000 {
     a: rw u8 @ 0x00,
     b: rw u8 @ 0x00,
 }
@@ -174,7 +174,7 @@ mmio Bad at 0x1000_0000 {
 fn mmio_bitfield_out_of_bounds_rejected() {
     check_err_code(
         r#"
-mmio Bad at 0x1000_0000 {
+mmio Bad @ 0x1000_0000 {
     a: ro u8 @ 0x00 { too_high: bit 8 },
 }
 "#,
@@ -199,7 +199,7 @@ fn bad() {
 fn wait_calling_volatile_helper_allowed() {
     check_ok(
         r#"
-mmio Uart0 at 0x1000_0000 {
+mmio Uart0 @ 0x1000_0000 {
     lsr: ro u8 @ 0x05 { tx_empty: bit 5 },
 }
 
@@ -425,7 +425,7 @@ fn bad() {
 fn wait_timeout_checks_and_rejects_non_volatile() {
     check_ok(
         r#"
-mmio Uart0 at 0x1000_0000 {
+mmio Uart0 @ 0x1000_0000 {
     lsr: ro u8 @ 0x05 { tx_empty: bit 5 },
 }
 
@@ -456,7 +456,7 @@ fn bad_timeout() -> bool {
 fn irq_handler_checks_and_emits_machine_interrupt_attr() {
     let ir = check_ok(
         r#"
-mmio Irq at 0x2000_0000 {
+mmio Irq @ 0x2000_0000 {
     status: w1c u32 @ 0x00 { timer: bit 0 },
 }
 
@@ -556,14 +556,15 @@ fn svd_to_mantle_generates_valid_mmio_that_typechecks() {
 "#;
 
     let generated = svd_to_mantle(sample_svd).expect("svd generation failed");
-    assert!(generated.contains("mmio UART0 at 0x4000C000"));
-    assert!(generated.contains("mmio UART1 at 0x4000D000"));
+    assert!(generated.contains("mmio UART0_Regs {"));
+    assert!(generated.contains("const UART0: UART0_Regs = UART0_Regs @ 0x4000C000;"));
+    assert!(generated.contains("const UART1: UART0_Regs = UART0_Regs @ 0x4000D000;"));
     assert!(generated.contains("icr: w1c u32 @ 0x44"));
     assert!(generated.contains("mode: bits 6..=7,"));
 
-    // Feed generated Mantle code plus a caller directly into check_source!
+    // Feed generated Mantle code plus a caller (including reusable driver!) directly into check_source!
     let full = format!(
-        "{generated}\nfn test_svd() {{\n    wait !UART0.fr.txff;\n    UART0.dr = 65;\n    UART1.icr.txic = true;\n}}\n"
+        "{generated}\nfn send(u: UART0_Regs, c: u32) {{\n    wait !u.fr.txff;\n    u.dr = c;\n}}\nfn test_svd() {{\n    send(UART0, 65);\n    UART1.icr.txic = true;\n}}\n"
     );
     check_ok(&full);
 }
@@ -644,7 +645,7 @@ fn slice_and_cast(s: []u8, lo: usize, hi: usize) -> usize {
     // &mmio forbidden
     check_err_code(
         r#"
-mmio Uart0 at 0x1000_0000 {
+mmio Uart0 @ 0x1000_0000 {
     lsr: ro u8 @ 0x05,
 }
 fn bad() -> *const u8 {
@@ -1139,7 +1140,7 @@ fn poll() -> u32 { return SPSC; }
     // 6. Unbounded `wait` inside `critical` rejected as deadlock (E0603)
     check_err_code(
         r#"
-mmio Dev at 0x1000_0000 {
+mmio Dev @ 0x1000_0000 {
     sr: ro u8 @ 0x00 { ready: bit 0 },
 }
 fn bad() {
@@ -1184,5 +1185,153 @@ fn bad_outer_assign() {
 }
 "#,
         "E0604",
+    );
+}
+
+#[test]
+fn parameterized_mmio_and_register_arrays_safety_and_ir() {
+    let ir = check_ok(
+        r#"
+mmio Uart {
+    rbr: ro u8 @ 0x00,
+    thr: wo u8 @ 0x00,
+    lsr: ro u8 @ 0x05 {
+        data_ready: bit 0,
+        tx_empty: bit 5,
+    },
+}
+
+mmio Plic {
+    priority: rw [u32; 1024] @ 0x0000,
+    pending:  ro [u32; 32]   @ 0x1000,
+    ch_ctrl:  rw [u32; 8]    @ 0x3000 stride 0x14 {
+        enable: bit 0,
+    },
+}
+
+const Uart0: Uart = Uart @ 0x1000_0000;
+const Plic0: Plic = Plic @ 0x0C00_0000;
+
+fn uart_putc(u: Uart, c: u8) {
+    wait u.lsr.tx_empty;
+    u.thr = c;
+}
+
+fn demo(bar: usize, irq: usize, ch: usize) -> usize {
+    let dyn_u: Uart = Uart @ bar;
+    uart_putc(Uart0, 'A');
+    uart_putc(dyn_u, 'B');
+    let dyn_p: Plic = Plic @ bar;
+    Plic0.priority[10] = 5;
+    dyn_p.priority[irq] = 3;
+    Plic0.ch_ctrl[ch].enable = true;
+    wait Plic0.pending[0] != 0;
+    return Plic0.priority.len;
+}
+"#,
+    );
+    assert!(ir.contains("call void @llvm.trap()"));
+    assert!(ir.contains("load volatile i8"));
+    assert!(ir.contains("store volatile i32 5"));
+
+    // SVD <dim> / <dimIncrement> emits register arrays
+    let svd_dim = r#"
+<device>
+  <peripherals>
+    <peripheral>
+      <name>NVIC</name>
+      <baseAddress>0xE000E100</baseAddress>
+      <registers>
+        <register>
+          <name>ISER%s</name>
+          <dim>8</dim>
+          <dimIncrement>4</dimIncrement>
+          <addressOffset>0x00</addressOffset>
+          <size>32</size>
+          <access>read-write</access>
+        </register>
+        <register>
+          <name>CH_CTRL[%s]</name>
+          <dim>4</dim>
+          <dimIncrement>0x14</dimIncrement>
+          <addressOffset>0x40</addressOffset>
+          <size>32</size>
+          <access>read-write</access>
+        </register>
+      </registers>
+    </peripheral>
+  </peripherals>
+</device>
+"#;
+    let generated = mantle::svd::svd_to_mantle(svd_dim).expect("svd dim gen failed");
+    assert!(generated.contains("mmio NVIC @ 0xE000E100 {"));
+    assert!(generated.contains("iser: rw [u32; 8] @ 0x00,"));
+    assert!(generated.contains("ch_ctrl: rw [u32; 4] @ 0x40 stride 0x14,"));
+    check_ok(&format!(
+        "{generated}\nfn f() {{ NVIC.iser[0] = 1; NVIC.ch_ctrl[2] = 7; }}\n"
+    ));
+
+    // Misaligned const MMIO base rejected (E0106)
+    check_err_code(
+        r#"
+mmio Dev { r: rw u32 @ 0x00 }
+const Bad: Dev = Dev @ 0x1000_0002;
+"#,
+        "E0106",
+    );
+
+    // Accessing register directly on reusable MMIO type rejected (E0118)
+    check_err_code(
+        r#"
+mmio Uart { thr: wo u8 @ 0x00 }
+fn bad() { Uart.thr = 65; }
+"#,
+        "E0118",
+    );
+
+    // Using singleton MMIO block as a type rejected (E0116)
+    check_err_code(
+        r#"
+mmio Power @ 0x0010_0000 { finisher: wo u32 @ 0x00 }
+fn bad(p: Power) { p.finisher = 1; }
+"#,
+        "E0116",
+    );
+
+    // Compile-time out-of-bounds literal index rejected (E0115)
+    check_err_code(
+        r#"
+mmio Plic @ 0x0C00_0000 { priority: rw [u32; 16] @ 0x00 }
+fn bad() { Plic.priority[16] = 1; }
+"#,
+        "E0115",
+    );
+
+    // Unaligned / too-small stride rejected (E0106)
+    check_err_code(
+        r#"
+mmio Plic @ 0x0C00_0000 { priority: rw [u32; 4] @ 0x00 stride 2 }
+"#,
+        "E0106",
+    );
+
+    // Overlapping array register range rejected (E0107)
+    check_err_code(
+        r#"
+mmio Plic @ 0x0C00_0000 {
+    priority: rw [u32; 4] @ 0x00,
+    clash: rw u32 @ 0x08,
+}
+"#,
+        "E0107",
+    );
+
+    // Taking & of register array element or handle register rejected (E0114)
+    check_err_code(
+        r#"
+mmio Plic @ 0x0C00_0000 { priority: rw [u32; 4] @ 0x00 }
+fn bad() -> *const u32 { return &Plic.priority[0]; }
+"#,
+        "E0114",
     );
 }

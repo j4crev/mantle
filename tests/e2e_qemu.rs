@@ -51,12 +51,12 @@ fn e2e_arithmetic_control_flow_and_decimal_uart() {
         r#"
 const LIMIT: u64 = 10;
 
-mmio Uart0 at 0x1000_0000 {
+mmio Uart0 @ 0x1000_0000 {
     thr: wo u8 @ 0x00,
     lsr: ro u8 @ 0x05 { tx_empty: bit 5 },
 }
 
-mmio Power at 0x0010_0000 {
+mmio Power @ 0x0010_0000 {
     finisher: wo u32 @ 0x00,
 }
 
@@ -139,12 +139,12 @@ fn e2e_structs_enums_and_arrays_in_qemu() {
     fs::write(
         &src_path,
         r#"
-mmio Uart0 at 0x1000_0000 {
+mmio Uart0 @ 0x1000_0000 {
     thr: wo u8 @ 0x00,
     lsr: ro u8 @ 0x05 { tx_empty: bit 5 },
 }
 
-mmio Power at 0x0010_0000 {
+mmio Power @ 0x0010_0000 {
     finisher: wo u32 @ 0x00,
 }
 
@@ -227,12 +227,12 @@ fn e2e_stack_budget_enforced_from_stack_sizes() {
     fs::write(
         &src_path,
         r#"
-mmio Uart0 at 0x1000_0000 {
+mmio Uart0 @ 0x1000_0000 {
     thr: wo u8 @ 0x00,
     lsr: ro u8 @ 0x05 { tx_empty: bit 5 },
 }
 
-mmio Power at 0x0010_0000 {
+mmio Power @ 0x0010_0000 {
     finisher: wo u32 @ 0x00,
 }
 
@@ -339,7 +339,7 @@ stack = "32K"
     fs::write(
         drivers_dir.join("uart.mantle"),
         r#"
-mmio Uart0 at 0x1000_0000 {
+mmio Uart0 @ 0x1000_0000 {
     thr: wo u8 @ 0x00,
     lsr: ro u8 @ 0x05 { tx_empty: bit 5 },
 }
@@ -363,7 +363,7 @@ fn uart_puts(s: []const u8) {
         r#"
 import "drivers/uart.mantle";
 
-mmio Power at 0x0010_0000 {
+mmio Power @ 0x0010_0000 {
     finisher: wo u32 @ 0x00,
 }
 
@@ -461,7 +461,7 @@ fn e2e_namespaced_imports_in_qemu() {
     fs::write(
         drivers_dir.join("uart.mantle"),
         r#"
-mmio Uart0 at 0x1000_0000 {
+mmio Uart0 @ 0x1000_0000 {
     thr: wo u8 @ 0x00,
     lsr: ro u8 @ 0x05 { tx_empty: bit 5 },
 }
@@ -509,7 +509,7 @@ fn puts(s: []const u8) {
 import uart from "drivers/uart.mantle";
 import alt from "drivers/alt.mantle";
 
-mmio Power at 0x0010_0000 {
+mmio Power @ 0x0010_0000 {
     finisher: wo u32 @ 0x00,
 }
 
@@ -559,7 +559,7 @@ fn e2e_wait_timeout_executes_in_qemu() {
     fs::write(
         &src_path,
         r#"
-mmio Uart0 at 0x1000_0000 {
+mmio Uart0 @ 0x1000_0000 {
     thr: wo u8 @ 0x00,
     lsr: ro u8 @ 0x05 {
         data_ready: bit 0,
@@ -567,7 +567,7 @@ mmio Uart0 at 0x1000_0000 {
     },
 }
 
-mmio Power at 0x0010_0000 {
+mmio Power @ 0x0010_0000 {
     finisher: wo u32 @ 0x00,
 }
 
@@ -639,7 +639,7 @@ fn e2e_cross_target_aarch64_and_cortex_m4_build() {
     fs::write(
         &aarch64_src,
         r#"
-mmio Pl011 at 0x0900_0000 {
+mmio Pl011 @ 0x0900_0000 {
     dr: wo u32 @ 0x00,
     fr: ro u32 @ 0x18 { tx_full: bit 5 },
 }
@@ -675,7 +675,7 @@ fn _start() -> ! {
     fs::write(
         &cm4_src,
         r#"
-mmio Gpio at 0x4002_0000 {
+mmio Gpio @ 0x4002_0000 {
     odr: rw u32 @ 0x14 { led: bit 5 },
 }
 
@@ -718,12 +718,12 @@ fn e2e_static_pointers_match_slice_and_named_asm_in_qemu() {
     fs::write(
         &src_path,
         r#"
-mmio Uart0 at 0x1000_0000 {
+mmio Uart0 @ 0x1000_0000 {
     thr: wo u8 @ 0x00,
     lsr: ro u8 @ 0x05 { tx_empty: bit 5 },
 }
 
-mmio Power at 0x0010_0000 {
+mmio Power @ 0x0010_0000 {
     finisher: wo u32 @ 0x00,
 }
 
@@ -911,12 +911,12 @@ fn e2e_overflow_trap_wrapping_and_saturating_in_qemu() {
     fs::write(
         &src_path,
         r#"
-mmio Uart0 at 0x1000_0000 {
+mmio Uart0 @ 0x1000_0000 {
     thr: wo u8 @ 0x00,
     lsr: ro u8 @ 0x05 { tx_empty: bit 5 },
 }
 
-mmio Power at 0x0010_0000 {
+mmio Power @ 0x0010_0000 {
     finisher: wo u32 @ 0x00,
 }
 
@@ -1021,16 +1021,16 @@ fn e2e_live_clint_timer_irq_atomics_and_critical_in_qemu() {
     fs::write(
         &src_path,
         r#"
-mmio Uart0 at 0x1000_0000 {
+mmio Uart0 @ 0x1000_0000 {
     thr: wo u8 @ 0x00,
     lsr: ro u8 @ 0x05 { tx_empty: bit 5 },
 }
 
-mmio Power at 0x0010_0000 {
+mmio Power @ 0x0010_0000 {
     finisher: wo u32 @ 0x00,
 }
 
-mmio Clint at 0x0200_0000 {
+mmio Clint @ 0x0200_0000 {
     mtimecmp: rw u64 @ 0x4000,
     mtime:    ro u64 @ 0xBFF8,
 }
@@ -1221,5 +1221,120 @@ fn _start() -> ! {
 
     let built = build_file(&src_path, &opts).expect("cm4 atomics/critical build failed");
     assert!(built.audit.text_bytes > 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_parameterized_mmio_and_plic_register_arrays_in_qemu() {
+    let dir = temp_build_dir("param_mmio_arrays");
+    let src_path = dir.join("param_mmio.mantle");
+    fs::write(
+        &src_path,
+        r#"
+mmio Uart {
+    thr: wo u8 @ 0x00,
+    lsr: ro u8 @ 0x05 { tx_empty: bit 5 },
+}
+
+mmio Power @ 0x0010_0000 {
+    finisher: wo u32 @ 0x00,
+}
+
+mmio Plic @ 0x0C00_0000 {
+    priority: rw [u32; 1024] @ 0x0000,
+    enable:   rw [u32; 32]   @ 0x2000,
+}
+
+const Uart0: Uart = Uart @ 0x1000_0000;
+static mut BAD_IDX: usize = 1024;
+static mut DYN_UART_ADDR: usize = 0x1000_0000;
+
+@irq_safe
+fn putc(u: Uart, c: u8) {
+    wait u.lsr.tx_empty;
+    u.thr = c;
+}
+
+@irq_safe
+fn puts(u: Uart, s: []const u8) {
+    for b in s {
+        putc(u, b);
+    }
+}
+
+@allow(recursion; max_depth = 20)
+fn put_dec(u: Uart, n: u64) {
+    if n >= 10 {
+        put_dec(u, n / 10);
+    }
+    putc(u, ('0' as u64 + (n % 10)) as u8);
+}
+
+@irq
+fn trap_handler() {
+    let mut cause: u64 = 0;
+    asm("csrr {c}, mcause", c = out(reg) cause);
+    if cause == 2 {
+        puts(Uart0, "oob=trapped\n");
+    } else {
+        puts(Uart0, "oob=wrong\n");
+    }
+    Power.finisher = 0x5555;
+    loop {
+        asm("wfi");
+    }
+}
+
+@entry
+@naked
+fn _start() -> ! {
+    asm("la sp, __stack_top; tail kmain", options(noreturn));
+}
+
+fn kmain() -> ! {
+    // 1. Reusable driver via compile-time const handle
+    puts(Uart0, "uart=ok ");
+
+    // 2. Reusable driver via runtime-discovered handle (`Uart @ dyn_addr`)
+    let dyn_u: Uart = Uart @ DYN_UART_ADDR;
+    puts(dyn_u, "dyn=ok ");
+
+    // 3. Real QEMU virt PLIC register array write & dynamic indexed read
+    let idx: usize = 10;
+    Plic.priority[idx] = 5;
+    let read_back: u32 = Plic.priority[idx];
+    puts(Uart0, "plic=");
+    put_dec(Uart0, read_back as u64);
+    putc(Uart0, '/');
+    put_dec(Uart0, Plic.priority.len as u64);
+    putc(Uart0, ' ');
+
+    // 4. Prove dynamic out-of-bounds MMIO array index traps via `@llvm.trap()`
+    asm("la t0, trap_handler; csrw mtvec, t0", clobber("t0"));
+    Plic.priority[BAD_IDX] = 1;
+
+    // Should never reach here!
+    Power.finisher = 0x3333;
+    loop {
+        asm("wfi");
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("build"),
+        ..CompileOptions::default()
+    };
+
+    let built = build_file(&src_path, &opts).expect("param_mmio build failed");
+    let res = qemu::run_captured(&opts.board, &built.elf_path, Duration::from_secs(10))
+        .expect("qemu run failed");
+    assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+    assert_eq!(res.stdout, "uart=ok dyn=ok plic=5/1024 oob=trapped\n");
+
     let _ = fs::remove_dir_all(&dir);
 }

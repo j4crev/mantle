@@ -15,7 +15,8 @@ Enforced at compile time:
 - **`E0106` (Misaligned register):** `(base + offset) % width_bytes != 0` is rejected so hardware never sees unaligned MMIO bus transactions.
 - **`E0107` (Overlapping offset conflict):** Two registers at the same offset are only permitted if one is `ro` and the other is `wo`.
 - **`E0109` (Bitfield out of range):** `bit k` requires `k < width_bits`; `bits lo..=hi` requires `lo <= hi < width_bits`.
-- **`E0114` (No raw pointers to MMIO):** Taking `&` or `&mut` of an `mmio` block or register is rejected so raw pointers can never bypass `ro`/`wo`/`w1c` or exact-width volatile guarantees.
+- **`E0114` (No raw pointers to MMIO):** Taking `&` or `&mut` of an `mmio` block, register, or register-array element is rejected so raw pointers can never bypass `ro`/`wo`/`w1c` or exact-width volatile guarantees.
+- **`E0115`–`E0118` (Reusable MMIO types & register arrays):** Compile-time bounds checking on literal register-array indices (`E0115`), runtime `@llvm.trap()` bounds checking on dynamic indices, runtime `@llvm.trap()` alignment checking on dynamic `Type @ addr` handles, and separation of singleton MMIO blocks (`E0116`) from reusable MMIO types (`E0118`).
 
 ### Why `w1c` (Write-1-to-Clear) Is First-Class
 Interrupt status registers on real hardware clear latched flags when software writes `1` to a bit. A naive C read-modify-write (`*IRQ_STATUS |= (1 << 3)`) accidentally writes `1` back to *every other pending interrupt bit*, silently dropping interrupts.

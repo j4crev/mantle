@@ -340,7 +340,10 @@ impl<'a> FnEmitter<'a> {
                     other => other,
                 };
                 // Mask to bit-width so negative / large literals format cleanly.
-                let bits = eff_ty.int_bits_for(self.ptr_bits).unwrap_or(64);
+                let bits = match eff_ty {
+                    Ty::MmioHandle(_) => self.ptr_bits as u32,
+                    _ => eff_ty.int_bits_for(self.ptr_bits).unwrap_or(64),
+                };
                 let masked = if bits == 64 {
                     *v as u64
                 } else {
@@ -501,14 +504,10 @@ impl<'a> FnEmitter<'a> {
                 }
             }
             MirStmt::MmioWrite { addr, width, value } => {
+                let a = self.emit_operand(addr);
                 let v = self.emit_operand(value);
                 let ptr = self.next_tmp();
-                writeln!(
-                    self.out,
-                    "  {ptr} = inttoptr {} {addr} to ptr",
-                    self.ptr_int()
-                )
-                .unwrap();
+                writeln!(self.out, "  {ptr} = inttoptr {} {a} to ptr", self.ptr_int()).unwrap();
                 writeln!(
                     self.out,
                     "  store volatile {} {v}, ptr {ptr}, align {}",
@@ -525,6 +524,7 @@ impl<'a> FnEmitter<'a> {
                 is_single_bit,
                 value,
             } => {
+                let a = self.emit_operand(addr);
                 let raw_v = self.emit_operand(value);
                 let wty = width.llvm_ty();
                 let align = width.bytes();
@@ -545,12 +545,7 @@ impl<'a> FnEmitter<'a> {
                 let shifted = self.next_tmp();
                 let updated = self.next_tmp();
 
-                writeln!(
-                    self.out,
-                    "  {ptr} = inttoptr {} {addr} to ptr",
-                    self.ptr_int()
-                )
-                .unwrap();
+                writeln!(self.out, "  {ptr} = inttoptr {} {a} to ptr", self.ptr_int()).unwrap();
                 writeln!(
                     self.out,
                     "  {cur} = load volatile {wty}, ptr {ptr}, align {align}"
@@ -575,6 +570,7 @@ impl<'a> FnEmitter<'a> {
                 value,
             } => {
                 // Write-1-to-clear: NEVER read-modify-write; write shifted mask directly.
+                let a = self.emit_operand(addr);
                 let raw_v = self.emit_operand(value);
                 let wty = width.llvm_ty();
                 let align = width.bytes();
@@ -589,12 +585,7 @@ impl<'a> FnEmitter<'a> {
                 let ptr = self.next_tmp();
                 let masked = self.next_tmp();
                 let shifted = self.next_tmp();
-                writeln!(
-                    self.out,
-                    "  {ptr} = inttoptr {} {addr} to ptr",
-                    self.ptr_int()
-                )
-                .unwrap();
+                writeln!(self.out, "  {ptr} = inttoptr {} {a} to ptr", self.ptr_int()).unwrap();
                 writeln!(self.out, "  {masked} = and {wty} {val_w}, {field_mask}").unwrap();
                 writeln!(self.out, "  {shifted} = shl {wty} {masked}, {lo}").unwrap();
                 writeln!(
@@ -997,14 +988,10 @@ impl<'a> FnEmitter<'a> {
                 res
             }
             Rvalue::MmioRead { addr, width } => {
+                let a = self.emit_operand(addr);
                 let ptr = self.next_tmp();
                 let val = self.next_tmp();
-                writeln!(
-                    self.out,
-                    "  {ptr} = inttoptr {} {addr} to ptr",
-                    self.ptr_int()
-                )
-                .unwrap();
+                writeln!(self.out, "  {ptr} = inttoptr {} {a} to ptr", self.ptr_int()).unwrap();
                 writeln!(
                     self.out,
                     "  {val} = load volatile {}, ptr {ptr}, align {}",
@@ -1021,15 +1008,11 @@ impl<'a> FnEmitter<'a> {
                 hi,
                 is_single_bit,
             } => {
+                let a = self.emit_operand(addr);
                 let wty = width.llvm_ty();
                 let ptr = self.next_tmp();
                 let raw = self.next_tmp();
-                writeln!(
-                    self.out,
-                    "  {ptr} = inttoptr {} {addr} to ptr",
-                    self.ptr_int()
-                )
-                .unwrap();
+                writeln!(self.out, "  {ptr} = inttoptr {} {a} to ptr", self.ptr_int()).unwrap();
                 writeln!(
                     self.out,
                     "  {raw} = load volatile {wty}, ptr {ptr}, align {}",
@@ -1265,7 +1248,10 @@ impl<'a> FnEmitter<'a> {
                     other => other,
                 };
                 let lt = llvm_ty(eff_ty, self.program, self.ptr_bits);
-                let bits = eff_ty.int_bits_for(self.ptr_bits).unwrap_or(64);
+                let bits = match eff_ty {
+                    Ty::MmioHandle(_) => self.ptr_bits as u32,
+                    _ => eff_ty.int_bits_for(self.ptr_bits).unwrap_or(64),
+                };
                 writeln!(self.out, "  switch {lt} {v}, label %bb{} [", otherwise.0).unwrap();
                 for (cval, bb) in targets {
                     let masked = if *eff_ty == Ty::Bool {
@@ -1457,7 +1443,19 @@ fn llvm_ty(ty: &Ty, program: &MirProgram, ptr_bits: u8) -> String {
         Ty::Ptr { .. } => "ptr".into(),
         Ty::Struct(idx) => format!("%struct.{}", program.structs[*idx].name),
         Ty::Enum(idx) => llvm_ty(&program.enums[*idx].backing_ty, program, ptr_bits),
-        Ty::MmioBlock(_) | Ty::MmioRegRef { .. } | Ty::Module(_) | Ty::Error => "void".into(),
+        Ty::MmioHandle(_) => {
+            if ptr_bits == 32 {
+                "i32".into()
+            } else {
+                "i64".into()
+            }
+        }
+        Ty::MmioBlock(_)
+        | Ty::MmioRegRef { .. }
+        | Ty::MmioArrayRef { .. }
+        | Ty::MmioElemRef { .. }
+        | Ty::Module(_)
+        | Ty::Error => "void".into(),
     }
 }
 

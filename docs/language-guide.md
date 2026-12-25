@@ -131,12 +131,13 @@ static mut RING: [u8; 256] = [0; 256];              // custom section, 0 bytes i
 
 ---
 
-## 2. First-Class `mmio` Blocks
+## 2. First-Class `mmio` Blocks, Reusable MMIO Types, & Register Arrays
 
-Hardware peripheral registers are declared with a base address, access mode, exact bus width (`u8`/`u16`/`u32`/`u64`), byte offset, and optional named bitfields:
+Hardware peripheral registers use `@` consistently to bind memory addresses and offsets—whether declaring a singleton peripheral, a reusable MMIO type, a compile-time `const` instance, a runtime-discovered handle, or indexed register arrays:
 
 ```rust
-mmio Uart0 at 0x1000_0000 {
+// Reusable MMIO type (omit `@ <addr>`)
+mmio Uart {
     rbr: ro u8 @ 0x00,
     thr: wo u8 @ 0x00,
     fcr: wo u8 @ 0x02 {
@@ -149,13 +150,35 @@ mmio Uart0 at 0x1000_0000 {
     },
 }
 
-mmio Irq at 0x2000_0000 {
+// Compile-time instances (zero storage, compile-time alignment check)
+const Uart0: Uart = Uart @ 0x1000_0000;
+const Uart1: Uart = Uart @ 0x1000_1000;
+
+// Reusable driver works with any Uart handle (compile-time or runtime `Uart @ bar_addr`)
+fn uart_putc(u: Uart, c: u8) {
+    wait u.lsr.tx_empty;
+    u.thr = c;
+}
+
+// Singleton MMIO block & indexed register arrays (contiguous or custom `stride`)
+mmio Plic @ 0x0C00_0000 {
+    priority: rw [u32; 1024] @ 0x0000,               // contiguous (default stride = 4)
+    pending:  ro [u32; 32]   @ 0x1000,
+    ch_ctrl:  rw [u32; 8]    @ 0x3000 stride 0x14 {  // sparse stride + bitfields
+        enable: bit 0,
+    },
+}
+
+mmio Irq @ 0x2000_0000 {
     status: w1c u32 @ 0x00 {
         tx_done: bit 0,
         rx_done: bit 1,
     },
 }
 ```
+
+- Runtime-discovered handles (`let u: Uart = Uart @ bar_addr;`) check base alignment against the layout's widest register at runtime and trap via `@llvm.trap()` if misaligned.
+- Register arrays support `.len` (`Plic.priority.len`), compile-time bounds checks for literal indices (`E0115`), and `@llvm.trap()` runtime bounds checks for dynamic indices (`Plic.priority[irq]`).
 
 ### Access Modes
 | Mode | Read | Write | Bitfield Write |

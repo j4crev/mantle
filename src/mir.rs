@@ -4,7 +4,8 @@ use crate::ast::*;
 use crate::intern::{Interner, SymbolId};
 use crate::sema::{
     AssignTarget, AtomicKind, AtomicMethod, CheckedProgram, ConstValue, ExprResolution, FnEffects,
-    PlaceBase, PlaceProj, ResolvedAsmOperand, ResolvedMatch, ResolvedPattern, ResolvedPlace, Ty,
+    MmioBase, MmioLocation, PlaceBase, PlaceProj, ResolvedAsmOperand, ResolvedMatch,
+    ResolvedPattern, ResolvedPlace, Ty,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -206,11 +207,11 @@ pub enum Rvalue {
         to: Ty,
     },
     MmioRead {
-        addr: u64,
+        addr: Operand,
         width: RegWidth,
     },
     MmioBitfieldRead {
-        addr: u64,
+        addr: Operand,
         width: RegWidth,
         lo: u8,
         hi: u8,
@@ -273,12 +274,12 @@ pub enum MirStmt {
         value: Operand,
     },
     MmioWrite {
-        addr: u64,
+        addr: Operand,
         width: RegWidth,
         value: Operand,
     },
     MmioBitfieldWriteRw {
-        addr: u64,
+        addr: Operand,
         width: RegWidth,
         lo: u8,
         hi: u8,
@@ -286,7 +287,7 @@ pub enum MirStmt {
         value: Operand,
     },
     MmioBitfieldWriteW1c {
-        addr: u64,
+        addr: Operand,
         width: RegWidth,
         lo: u8,
         hi: u8,
@@ -616,14 +617,21 @@ impl<'a> FnBuilder<'a> {
                             });
                         }
                     }
-                    AssignTarget::MmioReg { addr, width } => {
+                    AssignTarget::MmioReg { loc, width } => {
+                        let addr = self.lower_mmio_location(&loc);
                         let rhs = self.lower_expr(*value);
                         let final_val = if *op == AssignOp::Assign {
                             rhs
                         } else {
                             let reg_ty = Ty::from_reg_width(width);
                             let cur = self.alloc_local(reg_ty.clone());
-                            self.push_stmt(MirStmt::Assign(cur, Rvalue::MmioRead { addr, width }));
+                            self.push_stmt(MirStmt::Assign(
+                                cur,
+                                Rvalue::MmioRead {
+                                    addr: addr.clone(),
+                                    width,
+                                },
+                            ));
                             self.lower_binary_op(
                                 assign_to_bin(*op),
                                 Operand::Local(cur, reg_ty.clone()),
@@ -638,13 +646,14 @@ impl<'a> FnBuilder<'a> {
                         });
                     }
                     AssignTarget::MmioBitfield {
-                        addr,
+                        loc,
                         width,
                         access,
                         lo,
                         hi,
                         is_single_bit,
                     } => {
+                        let addr = self.lower_mmio_location(&loc);
                         let rhs = self.lower_expr(*value);
                         match access {
                             MmioAccess::Rw => {
@@ -1277,6 +1286,7 @@ impl<'a> FnBuilder<'a> {
             }
             ExprResolution::MmioRead { .. }
             | ExprResolution::MmioBitfieldRead { .. }
+            | ExprResolution::MmioAtDynamic { .. }
             | ExprResolution::ConstInt(_)
             | ExprResolution::EnumVariant { .. }
             | ExprResolution::AddrOf(_)
@@ -1688,18 +1698,20 @@ impl<'a> FnBuilder<'a> {
         };
 
         match self.checked.expr_res[id.0 as usize].clone() {
-            ExprResolution::MmioRead { addr, width } => {
+            ExprResolution::MmioRead { loc, width } => {
+                let addr = self.lower_mmio_location(&loc);
                 let lid = self.alloc_local(ty.clone());
                 self.push_stmt(MirStmt::Assign(lid, Rvalue::MmioRead { addr, width }));
                 return Operand::Local(lid, ty);
             }
             ExprResolution::MmioBitfieldRead {
-                addr,
+                loc,
                 width,
                 lo,
                 hi,
                 is_single_bit,
             } => {
+                let addr = self.lower_mmio_location(&loc);
                 let lid = self.alloc_local(ty.clone());
                 self.push_stmt(MirStmt::Assign(
                     lid,
@@ -1711,6 +1723,48 @@ impl<'a> FnBuilder<'a> {
                         is_single_bit,
                     },
                 ));
+                return Operand::Local(lid, ty);
+            }
+            ExprResolution::MmioAtDynamic { required_align } => {
+                let ExprKind::MmioAt { addr, .. } = self.ast.expr(id).kind else {
+                    unreachable!();
+                };
+                let addr_op = self.lower_expr(addr);
+                if required_align > 1 {
+                    let rem = self.alloc_local(Ty::Usize);
+                    self.push_stmt(MirStmt::Assign(
+                        rem,
+                        Rvalue::Binary {
+                            op: BinaryOp::BitAnd,
+                            lhs: addr_op.clone(),
+                            rhs: Operand::IntConst((required_align - 1) as u128, Ty::Usize),
+                            ty: Ty::Usize,
+                        },
+                    ));
+                    let bad = self.alloc_local(Ty::Bool);
+                    self.push_stmt(MirStmt::Assign(
+                        bad,
+                        Rvalue::Binary {
+                            op: BinaryOp::Ne,
+                            lhs: Operand::Local(rem, Ty::Usize),
+                            rhs: Operand::IntConst(0, Ty::Usize),
+                            ty: Ty::Bool,
+                        },
+                    ));
+                    let trap_bb = self.new_block();
+                    let ok_bb = self.new_block();
+                    self.terminate(Terminator::Branch {
+                        cond: Operand::Local(bad, Ty::Bool),
+                        then_bb: trap_bb,
+                        else_bb: ok_bb,
+                    });
+                    self.switch_to(trap_bb);
+                    self.push_stmt(MirStmt::Trap);
+                    self.terminate(Terminator::Unreachable);
+                    self.switch_to(ok_bb);
+                }
+                let lid = self.alloc_local(ty.clone());
+                self.push_stmt(MirStmt::Assign(lid, Rvalue::Use(addr_op)));
                 return Operand::Local(lid, ty);
             }
             ExprResolution::ConstInt(val) => {
@@ -2044,6 +2098,7 @@ impl<'a> FnBuilder<'a> {
                 Operand::Local(lid, ty)
             }
             ExprKind::Slice { .. } => unreachable!("handled via ExprResolution::Slice"),
+            ExprKind::MmioAt { .. } => unreachable!("handled via ExprResolution"),
             ExprKind::Match { scrutinee, arms } => {
                 let resolved = self.checked.match_exprs[&id].clone();
                 if ty == Ty::Unit || ty == Ty::Never {
@@ -2197,6 +2252,102 @@ impl<'a> FnBuilder<'a> {
                 Operand::Local(lid, ty)
             }
         }
+    }
+
+    fn lower_mmio_location(&mut self, loc: &MmioLocation) -> Operand {
+        let base_plus_off = match loc.base {
+            MmioBase::Fixed(fixed) => {
+                let base_off = fixed.wrapping_add(loc.offset);
+                if loc.index.is_none() {
+                    return Operand::IntConst(base_off as u128, Ty::Usize);
+                }
+                Operand::IntConst(base_off as u128, Ty::Usize)
+            }
+            MmioBase::Dynamic(expr) => {
+                let handle_op = self.lower_expr(expr);
+                let base_lid = self.alloc_local(Ty::Usize);
+                self.push_stmt(MirStmt::Assign(base_lid, Rvalue::Use(handle_op)));
+                let base_u = Operand::Local(base_lid, Ty::Usize);
+                if loc.offset == 0 {
+                    base_u
+                } else {
+                    let off_lid = self.alloc_local(Ty::Usize);
+                    self.push_stmt(MirStmt::Assign(
+                        off_lid,
+                        Rvalue::Binary {
+                            op: BinaryOp::WrapAdd,
+                            lhs: base_u,
+                            rhs: Operand::IntConst(loc.offset as u128, Ty::Usize),
+                            ty: Ty::Usize,
+                        },
+                    ));
+                    Operand::Local(off_lid, Ty::Usize)
+                }
+            }
+        };
+
+        let Some((idx_expr, len, stride)) = loc.index else {
+            return base_plus_off;
+        };
+
+        let idx_op = self.lower_expr(idx_expr);
+        if let (Operand::IntConst(base_c, _), Operand::IntConst(idx_c, _)) =
+            (&base_plus_off, &idx_op)
+        {
+            let final_addr = (*base_c as u64).wrapping_add((*idx_c as u64).wrapping_mul(stride));
+            return Operand::IntConst(final_addr as u128, Ty::Usize);
+        }
+
+        // Dynamic bounds check: trap via `@llvm.trap()` if `idx >= len`
+        let in_bounds = self.alloc_local(Ty::Bool);
+        self.push_stmt(MirStmt::Assign(
+            in_bounds,
+            Rvalue::Binary {
+                op: BinaryOp::Lt,
+                lhs: idx_op.clone(),
+                rhs: Operand::IntConst(len as u128, Ty::Usize),
+                ty: Ty::Bool,
+            },
+        ));
+        let ok_bb = self.new_block();
+        let trap_bb = self.new_block();
+        self.terminate(Terminator::Branch {
+            cond: Operand::Local(in_bounds, Ty::Bool),
+            then_bb: ok_bb,
+            else_bb: trap_bb,
+        });
+        self.switch_to(trap_bb);
+        self.push_stmt(MirStmt::Trap);
+        self.terminate(Terminator::Unreachable);
+        self.switch_to(ok_bb);
+
+        let byte_off = if stride == 1 {
+            idx_op
+        } else {
+            let mul_lid = self.alloc_local(Ty::Usize);
+            self.push_stmt(MirStmt::Assign(
+                mul_lid,
+                Rvalue::Binary {
+                    op: BinaryOp::WrapMul,
+                    lhs: idx_op,
+                    rhs: Operand::IntConst(stride as u128, Ty::Usize),
+                    ty: Ty::Usize,
+                },
+            ));
+            Operand::Local(mul_lid, Ty::Usize)
+        };
+
+        let final_lid = self.alloc_local(Ty::Usize);
+        self.push_stmt(MirStmt::Assign(
+            final_lid,
+            Rvalue::Binary {
+                op: BinaryOp::WrapAdd,
+                lhs: base_plus_off,
+                rhs: byte_off,
+                ty: Ty::Usize,
+            },
+        ));
+        Operand::Local(final_lid, Ty::Usize)
     }
 
     fn lower_binary_op(&mut self, op: BinaryOp, lhs: Operand, rhs: Operand, ty: Ty) -> Operand {

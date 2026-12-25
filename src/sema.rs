@@ -86,11 +86,24 @@ pub enum Ty {
     Enum(usize),
     /// Untyped integer literal prior to contextual coercion.
     IntLit,
-    /// Sentinel type for an MMIO block name (e.g. `Uart0`).
+    /// Sentinel type for a singleton MMIO block name (e.g. `Power`).
     MmioBlock(usize),
-    /// Sentinel type for an MMIO register reference (`Uart0.lsr`), used to
+    /// First-class handle type for a reusable MMIO layout (e.g. `u: Uart`).
+    MmioHandle(usize),
+    /// Sentinel type for an MMIO register reference (`Uart0.lsr` or `u.lsr`), used to
     /// allow `.bitfield` chaining before decaying to the register's integer value.
     MmioRegRef {
+        block: usize,
+        reg: usize,
+    },
+    /// Sentinel type for an MMIO register array (`Plic.priority`), awaiting `[index]`.
+    MmioArrayRef {
+        block: usize,
+        reg: usize,
+    },
+    /// Sentinel type for an indexed MMIO register array element (`Plic.priority[i]`),
+    /// allowing `.bitfield` chaining or decaying to a volatile register read.
+    MmioElemRef {
         block: usize,
         reg: usize,
     },
@@ -184,7 +197,9 @@ impl Ty {
             Ty::Enum(id) => format!("enum#{id}"),
             Ty::IntLit => "{integer}".into(),
             Ty::MmioBlock(_) => "{mmio}".into(),
-            Ty::MmioRegRef { .. } => "{mmio_reg}".into(),
+            Ty::MmioHandle(id) => format!("mmio#{id}"),
+            Ty::MmioRegRef { .. } | Ty::MmioElemRef { .. } => "{mmio_reg}".into(),
+            Ty::MmioArrayRef { .. } => "{mmio_array}".into(),
             Ty::Module(_) => "{module}".into(),
             Ty::Error => "{error}".into(),
         }
@@ -216,7 +231,8 @@ pub struct ResolvedMmioReg {
     pub name: SymbolId,
     pub access: MmioAccess,
     pub width: RegWidth,
-    pub addr: u64,
+    pub offset: u64,
+    pub array: Option<MmioArraySpec>,
     pub bitfields: HashMap<SymbolId, ResolvedBitfield>,
 }
 
@@ -230,9 +246,24 @@ pub struct ResolvedBitfield {
 #[derive(Debug, Clone)]
 pub struct ResolvedMmio {
     pub name: SymbolId,
-    pub base_addr: u64,
+    pub base_addr: Option<u64>,
+    pub max_align: u64,
+    pub max_end_offset: u64,
     pub regs: Vec<ResolvedMmioReg>,
     pub reg_by_name: HashMap<SymbolId, usize>,
+}
+
+#[derive(Debug, Clone)]
+pub enum MmioBase {
+    Fixed(u64),
+    Dynamic(ExprId),
+}
+
+#[derive(Debug, Clone)]
+pub struct MmioLocation {
+    pub base: MmioBase,
+    pub offset: u64,
+    pub index: Option<(ExprId, u64, u64)>, // (index_expr, len, stride)
 }
 
 #[derive(Debug, Clone)]
@@ -410,15 +441,18 @@ pub struct ResolvedAsm {
 pub enum ExprResolution {
     None,
     MmioRead {
-        addr: u64,
+        loc: MmioLocation,
         width: RegWidth,
     },
     MmioBitfieldRead {
-        addr: u64,
+        loc: MmioLocation,
         width: RegWidth,
         lo: u8,
         hi: u8,
         is_single_bit: bool,
+    },
+    MmioAtDynamic {
+        required_align: u64,
     },
     ConstInt(u128),
     Static(usize),
@@ -452,11 +486,11 @@ pub enum ExprResolution {
 pub enum AssignTarget {
     Place(ResolvedPlace),
     MmioReg {
-        addr: u64,
+        loc: MmioLocation,
         width: RegWidth,
     },
     MmioBitfield {
-        addr: u64,
+        loc: MmioLocation,
         width: RegWidth,
         access: MmioAccess,
         lo: u8,
@@ -788,6 +822,7 @@ impl<'a> Checker<'a> {
                 Item::Enum(e) => {
                     if self.struct_by_mod.contains_key(&(m, e.name))
                         || self.enum_by_mod.contains_key(&(m, e.name))
+                        || self.mmio_by_mod.contains_key(&(m, e.name))
                     {
                         self.diags.error(
                             "E0033",
@@ -804,11 +839,34 @@ impl<'a> Checker<'a> {
                         });
                     }
                 }
+                Item::Mmio(mm) => {
+                    if self.mmio_by_mod.contains_key(&(m, mm.name))
+                        || self.struct_by_mod.contains_key(&(m, mm.name))
+                        || self.enum_by_mod.contains_key(&(m, mm.name))
+                    {
+                        self.diags.error(
+                            "E0100",
+                            mm.name_span,
+                            format!("duplicate MMIO block '{}'", self.interner.resolve(mm.name)),
+                        );
+                    } else {
+                        let idx = self.mmio_blocks.len();
+                        self.mmio_by_mod.insert((m, mm.name), idx);
+                        self.mmio_blocks.push(ResolvedMmio {
+                            name: mm.name,
+                            base_addr: mm.base_addr,
+                            max_align: 1,
+                            max_end_offset: 0,
+                            regs: Vec::new(),
+                            reg_by_name: HashMap::new(),
+                        });
+                    }
+                }
                 _ => {}
             }
         }
 
-        // Pass 2: resolve struct fields, enum variants, mmio, consts, and fn signatures.
+        // Pass 2a: resolve struct fields, enum variants, and mmio layouts first so consts/fns see full MMIO alignment.
         for (item_idx, item) in self.ast.items.iter().enumerate() {
             let m = self.item_mod(item_idx);
             self.current_mod = m;
@@ -816,9 +874,18 @@ impl<'a> Checker<'a> {
                 Item::Struct(s) => self.collect_struct(m, s),
                 Item::Enum(e) => self.collect_enum(m, e),
                 Item::Mmio(mm) => self.collect_mmio(m, mm),
+                _ => {}
+            }
+        }
+
+        // Pass 2b: resolve consts and fn signatures (can now reference MMIO types and consts).
+        for (item_idx, item) in self.ast.items.iter().enumerate() {
+            let m = self.item_mod(item_idx);
+            self.current_mod = m;
+            match item {
                 Item::Const(c) => self.collect_const(m, c),
                 Item::Fn(f) => self.collect_fn(item_idx, m, f),
-                Item::Static(_) | Item::Import(_) => {}
+                _ => {}
             }
         }
 
@@ -913,18 +980,16 @@ impl<'a> Checker<'a> {
     }
 
     fn collect_mmio(&mut self, mod_id: ModuleId, m: &MmioDecl) {
-        if self.mmio_by_mod.contains_key(&(mod_id, m.name)) {
-            self.diags.error(
-                "E0100",
-                m.name_span,
-                format!("duplicate MMIO block '{}'", self.interner.resolve(m.name)),
-            );
+        let Some(&block_idx) = self.mmio_by_mod.get(&(mod_id, m.name)) else {
             return;
-        }
+        };
 
         let mut regs = Vec::new();
         let mut reg_by_name = HashMap::new();
-        let mut offset_access: HashMap<u64, Vec<MmioAccess>> = HashMap::new();
+        let mut max_align = 1u64;
+        let mut max_end_offset = 0u64;
+        // Track (start, end, access, is_exact_single) for overlap checks
+        let mut ranges: Vec<(u64, u64, MmioAccess, bool)> = Vec::new();
 
         for reg in &m.regs {
             if reg_by_name.contains_key(&reg.name) {
@@ -940,39 +1005,122 @@ impl<'a> Checker<'a> {
                 continue;
             }
 
-            let addr = match m.base_addr.checked_add(reg.offset) {
-                Some(a) => a,
-                None => {
+            let align = reg.width.bytes();
+            max_align = max_align.max(align);
+
+            // Check offset alignment (relative to layout start)
+            if reg.offset % align != 0 {
+                self.diags.error(
+                    "E0106",
+                    reg.span,
+                    format!(
+                        "MMIO register '{}.{}' offset 0x{:x} is not {}-byte aligned",
+                        self.interner.resolve(m.name),
+                        self.interner.resolve(reg.name),
+                        reg.offset,
+                        align
+                    ),
+                );
+            }
+
+            let end_offset = if let Some(arr) = reg.array {
+                if arr.len == 0 {
+                    self.diags.error(
+                        "E0032",
+                        reg.span,
+                        "MMIO register array length must be at least 1",
+                    );
+                    continue;
+                }
+                if arr.stride < align || arr.stride % align != 0 {
+                    self.diags.error(
+                        "E0106",
+                        reg.span,
+                        format!(
+                            "MMIO register array '{}.{}' stride 0x{:x} must be >= {align} and {align}-byte aligned",
+                            self.interner.resolve(m.name),
+                            self.interner.resolve(reg.name),
+                            arr.stride
+                        ),
+                    );
+                }
+                match (arr.len - 1)
+                    .checked_mul(arr.stride)
+                    .and_then(|s| s.checked_add(align))
+                    .and_then(|s| reg.offset.checked_add(s))
+                {
+                    Some(e) => e,
+                    None => {
+                        self.diags.error(
+                            "E0105",
+                            reg.span,
+                            "MMIO register array address range overflows 64-bit address space",
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                match reg.offset.checked_add(align) {
+                    Some(e) => e,
+                    None => {
+                        self.diags.error(
+                            "E0105",
+                            reg.span,
+                            "MMIO register address overflows 64-bit address space",
+                        );
+                        continue;
+                    }
+                }
+            };
+            max_end_offset = max_end_offset.max(end_offset);
+
+            if let Some(base) = m.base_addr {
+                let Some(addr) = base.checked_add(reg.offset) else {
                     self.diags.error(
                         "E0105",
                         reg.span,
                         "MMIO register address overflows 64-bit address space",
                     );
                     continue;
+                };
+                if base.checked_add(end_offset).is_none() {
+                    self.diags.error(
+                        "E0105",
+                        reg.span,
+                        "MMIO register address range overflows 64-bit address space",
+                    );
+                    continue;
                 }
-            };
-
-            let align = reg.width.bytes();
-            if addr % align != 0 {
-                self.diags.error(
-                    "E0106",
-                    reg.span,
-                    format!(
-                        "MMIO register '{}.{}' at 0x{:x} is not {}-byte aligned",
-                        self.interner.resolve(m.name),
-                        self.interner.resolve(reg.name),
-                        addr,
-                        align
-                    ),
-                );
+                if addr % align != 0 {
+                    self.diags.error(
+                        "E0106",
+                        reg.span,
+                        format!(
+                            "MMIO register '{}.{}' at 0x{:x} is not {}-byte aligned",
+                            self.interner.resolve(m.name),
+                            self.interner.resolve(reg.name),
+                            addr,
+                            align
+                        ),
+                    );
+                }
             }
 
-            let entry = offset_access.entry(reg.offset).or_default();
-            let conflict = entry.iter().any(|&prev| {
-                !matches!(
-                    (prev, reg.access),
-                    (MmioAccess::Ro, MmioAccess::Wo) | (MmioAccess::Wo, MmioAccess::Ro)
-                )
+            let is_single = reg.array.is_none();
+            let conflict = ranges.iter().any(|&(ps, pe, pacc, psingle)| {
+                let overlaps = reg.offset < pe && ps < end_offset;
+                if !overlaps {
+                    return false;
+                }
+                let exact_same_ro_wo = is_single
+                    && psingle
+                    && ps == reg.offset
+                    && pe == end_offset
+                    && matches!(
+                        (pacc, reg.access),
+                        (MmioAccess::Ro, MmioAccess::Wo) | (MmioAccess::Wo, MmioAccess::Ro)
+                    );
+                !exact_same_ro_wo
             });
             if conflict {
                 self.diags.error(
@@ -986,7 +1134,7 @@ impl<'a> Checker<'a> {
                     ),
                 );
             }
-            entry.push(reg.access);
+            ranges.push((reg.offset, end_offset, reg.access, is_single));
 
             let width_bits = reg.width.bits();
             let mut bitfields = HashMap::new();
@@ -1035,28 +1183,32 @@ impl<'a> Checker<'a> {
                 name: reg.name,
                 access: reg.access,
                 width: reg.width,
-                addr,
+                offset: reg.offset,
+                array: reg.array,
                 bitfields,
             });
         }
 
-        let block_idx = self.mmio_blocks.len();
-        self.mmio_by_mod.insert((mod_id, m.name), block_idx);
-        self.mmio_blocks.push(ResolvedMmio {
-            name: m.name,
-            base_addr: m.base_addr,
-            regs,
-            reg_by_name,
-        });
+        self.mmio_blocks[block_idx].max_align = max_align;
+        self.mmio_blocks[block_idx].max_end_offset = max_end_offset;
+        self.mmio_blocks[block_idx].regs = regs;
+        self.mmio_blocks[block_idx].reg_by_name = reg_by_name;
     }
 
     fn collect_const(&mut self, mod_id: ModuleId, c: &ConstDecl) {
         let ty = self.resolve_type(c.ty);
+        if let Ty::MmioHandle(block_idx) = ty {
+            if let Some(addr) = self.eval_const_mmio_at(c.init, block_idx) {
+                self.consts_by_mod
+                    .insert((mod_id, c.name), (ty, addr as u128));
+            }
+            return;
+        }
         if !ty.is_int() {
             self.diags.error(
                 "E0040",
                 c.span,
-                "'const' declarations currently support integer types only",
+                "'const' declarations support integer and MMIO handle types",
             );
             return;
         }
@@ -1072,6 +1224,102 @@ impl<'a> Checker<'a> {
                 );
             }
         }
+    }
+
+    fn eval_const_mmio_at(&mut self, init: ExprId, expected_block: usize) -> Option<u64> {
+        let node = self.ast.expr(init);
+        let span = node.span;
+        let ExprKind::MmioAt {
+            ns,
+            name,
+            name_span,
+            addr,
+        } = &node.kind
+        else {
+            self.diags.error(
+                "E0042",
+                span,
+                "MMIO handle initializer must use '<MmioType> @ <addr>' (e.g. 'Uart @ 0x1000_0000')",
+            );
+            return None;
+        };
+        let target_mod = match ns {
+            Some((ns_sym, ns_span)) => match self.resolve_ns_alias(*ns_sym) {
+                Some(m) => Some(m),
+                None => {
+                    self.diags.error(
+                        "E0081",
+                        *ns_span,
+                        format!(
+                            "unknown import namespace '{}'",
+                            self.interner.resolve(*ns_sym)
+                        ),
+                    );
+                    return None;
+                }
+            },
+            None => None,
+        };
+        let Some(found_idx) = self.lookup_mmio(target_mod, *name) else {
+            self.diags.error(
+                "E0117",
+                *name_span,
+                format!("unknown MMIO type '{}'", self.interner.resolve(*name)),
+            );
+            return None;
+        };
+        if self.mmio_blocks[found_idx].base_addr.is_some() {
+            self.diags.error(
+                "E0116",
+                *name_span,
+                format!(
+                    "'{}' is a singleton MMIO block, not a reusable MMIO type",
+                    self.interner.resolve(*name)
+                ),
+            );
+            return None;
+        }
+        if found_idx != expected_block {
+            self.diags.error(
+                "E0073",
+                span,
+                format!(
+                    "type mismatch: expected '{}', found '{}'",
+                    self.interner.resolve(self.mmio_blocks[expected_block].name),
+                    self.interner.resolve(self.mmio_blocks[found_idx].name)
+                ),
+            );
+            return None;
+        }
+        let Some(base) = self.eval_const_int(*addr, &Ty::Usize) else {
+            self.diags.error(
+                "E0042",
+                self.ast.expr(*addr).span,
+                "MMIO 'const' base address must be a compile-time constant integer",
+            );
+            return None;
+        };
+        let base_u64 = base as u64;
+        let max_align = self.mmio_blocks[found_idx].max_align;
+        let max_end = self.mmio_blocks[found_idx].max_end_offset;
+        if !base_u64.is_multiple_of(max_align) {
+            self.diags.error(
+                "E0106",
+                span,
+                format!(
+                    "MMIO base address 0x{base_u64:x} for '{}' is not {max_align}-byte aligned",
+                    self.interner.resolve(*name)
+                ),
+            );
+        }
+        if base_u64.checked_add(max_end).is_none() {
+            self.diags.error(
+                "E0105",
+                span,
+                "MMIO instance address range overflows 64-bit address space",
+            );
+        }
+        Some(base_u64)
     }
 
     fn collect_static(&mut self, mod_id: ModuleId, s: &StaticDecl) {
@@ -1286,6 +1534,9 @@ impl<'a> Checker<'a> {
                 }
             },
             Ty::Atomic(ak) => self.eval_const_value(id, &ak.inner_ty()),
+            Ty::MmioHandle(block_idx) => self
+                .eval_const_mmio_at(id, *block_idx)
+                .map(|addr| ConstValue::Int(addr as u128, Ty::MmioHandle(*block_idx))),
             Ty::Bool => {
                 if let ExprKind::BoolLit(b) = node.kind {
                     Some(ConstValue::Bool(b))
@@ -1745,6 +1996,20 @@ impl<'a> Checker<'a> {
                     Ty::Struct(idx)
                 } else if let Some(idx) = self.lookup_enum(Some(target_mod), *name) {
                     Ty::Enum(idx)
+                } else if let Some(idx) = self.lookup_mmio(Some(target_mod), *name) {
+                    if self.mmio_blocks[idx].base_addr.is_some() {
+                        self.diags.error(
+                            "E0116",
+                            *name_span,
+                            format!(
+                                "singleton MMIO block '{}' cannot be used as a type; omit '@ <addr>' to define a reusable MMIO type",
+                                self.interner.resolve(*name)
+                            ),
+                        );
+                        Ty::Error
+                    } else {
+                        Ty::MmioHandle(idx)
+                    }
                 } else {
                     self.diags.error(
                         "E0031",
@@ -1795,6 +2060,19 @@ impl<'a> Checker<'a> {
                         Ty::Struct(idx)
                     } else if let Some(idx) = self.lookup_enum(None, *sym) {
                         Ty::Enum(idx)
+                    } else if let Some(idx) = self.lookup_mmio(None, *sym) {
+                        if self.mmio_blocks[idx].base_addr.is_some() {
+                            self.diags.error(
+                                "E0116",
+                                node.span,
+                                format!(
+                                    "singleton MMIO block '{other}' cannot be used as a type; omit '@ <addr>' to define a reusable MMIO type"
+                                ),
+                            );
+                            Ty::Error
+                        } else {
+                            Ty::MmioHandle(idx)
+                        }
                     } else {
                         self.diags
                             .error("E0031", node.span, format!("unknown type '{other}'"));
@@ -2930,20 +3208,73 @@ impl<'a> Checker<'a> {
     fn is_mmio_expr(&self, id: ExprId) -> bool {
         match &self.ast.expr(id).kind {
             ExprKind::Ident(sym) => {
-                self.lookup_var(*sym).is_none()
-                    && self.lookup_static(None, *sym).is_none()
-                    && self.lookup_mmio(None, *sym).is_some()
+                if let Some(v) = self.lookup_var(*sym) {
+                    return matches!(v.ty, Ty::MmioHandle(_));
+                }
+                if let Some(sid) = self.lookup_static(None, *sym) {
+                    return matches!(self.statics[sid].ty, Ty::MmioHandle(_));
+                }
+                if let Some((cty, _)) = self.lookup_const(None, *sym) {
+                    return matches!(cty, Ty::MmioHandle(_));
+                }
+                self.lookup_mmio(None, *sym).is_some()
             }
+            ExprKind::MmioAt { .. } => true,
             ExprKind::Field { base, field, .. } => {
                 if let ExprKind::Ident(ns_sym) = self.ast.expr(*base).kind
                     && let Some(target_mod) = self.resolve_ns_alias(ns_sym)
-                    && self.lookup_mmio(Some(target_mod), *field).is_some()
                 {
-                    return true;
+                    if self.lookup_mmio(Some(target_mod), *field).is_some() {
+                        return true;
+                    }
+                    if let Some((cty, _)) = self.lookup_const(Some(target_mod), *field)
+                        && matches!(cty, Ty::MmioHandle(_))
+                    {
+                        return true;
+                    }
                 }
                 self.is_mmio_expr(*base)
             }
+            ExprKind::Index { base, .. } => self.is_mmio_expr(*base),
             _ => false,
+        }
+    }
+
+    fn mmio_base_from_expr(&self, base_expr: ExprId, block_idx: usize) -> MmioBase {
+        if let Some(fixed) = self.mmio_blocks[block_idx].base_addr {
+            return MmioBase::Fixed(fixed);
+        }
+        if let ExprResolution::ConstInt(addr) = self.expr_res[base_expr.0 as usize] {
+            return MmioBase::Fixed(addr as u64);
+        }
+        MmioBase::Dynamic(base_expr)
+    }
+
+    fn build_mmio_location(&self, reg_expr: ExprId, block: usize, reg: usize) -> MmioLocation {
+        let r = &self.mmio_blocks[block].regs[reg];
+        match &self.ast.expr(reg_expr).kind {
+            ExprKind::Field { base, .. } => MmioLocation {
+                base: self.mmio_base_from_expr(*base, block),
+                offset: r.offset,
+                index: None,
+            },
+            ExprKind::Index { base, index } => {
+                let arr = r.array.expect("indexed MMIO reg must be array");
+                let obj_expr = match &self.ast.expr(*base).kind {
+                    ExprKind::Field { base: obj, .. } => *obj,
+                    _ => *base,
+                };
+                MmioLocation {
+                    base: self.mmio_base_from_expr(obj_expr, block),
+                    offset: r.offset,
+                    index: Some((*index, arr.len, arr.stride)),
+                }
+            }
+            _ => MmioLocation {
+                base: MmioBase::Fixed(self.mmio_blocks[block].base_addr.unwrap_or(0)),
+                offset: r.offset,
+                index: None,
+            },
         }
     }
 
@@ -2956,37 +3287,197 @@ impl<'a> Checker<'a> {
         stmt_span: Span,
     ) {
         let target_node = self.ast.expr(target);
-        // Handle MMIO register / bitfield writes first
-        if let ExprKind::Field {
-            base,
-            field,
-            field_span,
-        } = &target_node.kind
-            && self.is_mmio_expr(*base)
-        {
-            let base_ty = self.check_expr_raw(*base, None);
-            match base_ty {
-                Ty::MmioBlock(block_idx) => {
-                    let block = &self.mmio_blocks[block_idx];
-                    let Some(&reg_idx) = block.reg_by_name.get(field) else {
-                        self.diags.error(
-                            "E0110",
-                            *field_span,
-                            format!(
-                                "MMIO block '{}' has no register '{}'",
-                                self.interner.resolve(block.name),
-                                self.interner.resolve(*field)
-                            ),
+        // Handle MMIO register / array-element / bitfield writes first
+        match &target_node.kind {
+            ExprKind::Field {
+                base,
+                field,
+                field_span,
+            } if self.is_mmio_expr(*base) => {
+                let base_ty = self.check_expr_raw(*base, None);
+                match base_ty {
+                    Ty::MmioBlock(block_idx) | Ty::MmioHandle(block_idx) => {
+                        let block = &self.mmio_blocks[block_idx];
+                        if matches!(base_ty, Ty::MmioBlock(_)) && block.base_addr.is_none() {
+                            self.diags.error(
+                                "E0118",
+                                target_node.span,
+                                format!(
+                                    "cannot access register on reusable MMIO type '{}'; instantiate it first with '{} @ <addr>'",
+                                    self.interner.resolve(block.name),
+                                    self.interner.resolve(block.name)
+                                ),
+                            );
+                            return;
+                        }
+                        let Some(&reg_idx) = block.reg_by_name.get(field) else {
+                            self.diags.error(
+                                "E0110",
+                                *field_span,
+                                format!(
+                                    "MMIO block '{}' has no register '{}'",
+                                    self.interner.resolve(block.name),
+                                    self.interner.resolve(*field)
+                                ),
+                            );
+                            return;
+                        };
+                        let reg = &block.regs[reg_idx];
+                        let reg_name = format!(
+                            "{}.{}",
+                            self.interner.resolve(block.name),
+                            self.interner.resolve(reg.name)
+                        );
+                        if reg.array.is_some() {
+                            self.diags.error(
+                                "E0115",
+                                target_node.span,
+                                format!(
+                                    "MMIO register array '{reg_name}' must be indexed before writing (e.g. '{reg_name}[i] = ...')"
+                                ),
+                            );
+                            return;
+                        }
+                        if reg.access == MmioAccess::Ro {
+                            self.diags.error(
+                                "E0101",
+                                target_node.span,
+                                format!("cannot write read-only MMIO register '{reg_name}'"),
+                            );
+                            return;
+                        }
+                        if op != AssignOp::Assign && reg.access == MmioAccess::Wo {
+                            self.diags.error(
+                                "E0103",
+                                stmt_span,
+                                format!(
+                                    "cannot perform read-modify-write on write-only MMIO register '{reg_name}'"
+                                ),
+                            );
+                            return;
+                        }
+                        let reg_ty = Ty::from_reg_width(reg.width);
+                        let width = reg.width;
+                        let loc = MmioLocation {
+                            base: self.mmio_base_from_expr(*base, block_idx),
+                            offset: reg.offset,
+                            index: None,
+                        };
+                        let val_ty = self.check_expr(value, Some(&reg_ty));
+                        self.expect_assignable(&reg_ty, &val_ty, self.ast.expr(value).span);
+                        self.assign_targets
+                            .insert(stmt_id, AssignTarget::MmioReg { loc, width });
+                        return;
+                    }
+                    Ty::MmioRegRef { block, reg } | Ty::MmioElemRef { block, reg } => {
+                        let b = &self.mmio_blocks[block];
+                        let r = &b.regs[reg];
+                        let reg_name = format!(
+                            "{}.{}",
+                            self.interner.resolve(b.name),
+                            self.interner.resolve(r.name)
+                        );
+                        let Some(&bf) = r.bitfields.get(field) else {
+                            self.diags.error(
+                                "E0111",
+                                *field_span,
+                                format!(
+                                    "MMIO register '{reg_name}' has no bitfield '{}'",
+                                    self.interner.resolve(*field)
+                                ),
+                            );
+                            return;
+                        };
+                        match r.access {
+                            MmioAccess::Ro => {
+                                self.diags.error(
+                                    "E0101",
+                                    target_node.span,
+                                    format!(
+                                        "cannot write read-only MMIO register '{reg_name}.{}'",
+                                        self.interner.resolve(*field)
+                                    ),
+                                );
+                                return;
+                            }
+                            MmioAccess::Wo => {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        "E0103",
+                                        target_node.span,
+                                        format!(
+                                            "cannot write bitfield '{reg_name}.{}' on write-only register",
+                                            self.interner.resolve(*field)
+                                        ),
+                                    )
+                                    .with_note(
+                                        "bitfield updates require reading the register first; write the full register value instead",
+                                    ),
+                                );
+                                return;
+                            }
+                            MmioAccess::Rw | MmioAccess::W1c => {}
+                        }
+                        if op != AssignOp::Assign {
+                            self.diags.error(
+                                "E0112",
+                                stmt_span,
+                                "compound assignment is not supported on MMIO bitfields; use '='",
+                            );
+                            return;
+                        }
+                        let expected_ty = if bf.is_single_bit {
+                            Ty::Bool
+                        } else {
+                            Ty::from_reg_width(r.width)
+                        };
+                        let width = r.width;
+                        let access = r.access;
+                        let loc = self.build_mmio_location(*base, block, reg);
+                        let val_ty = self.check_expr(value, Some(&expected_ty));
+                        self.expect_assignable(&expected_ty, &val_ty, self.ast.expr(value).span);
+                        self.assign_targets.insert(
+                            stmt_id,
+                            AssignTarget::MmioBitfield {
+                                loc,
+                                width,
+                                access,
+                                lo: bf.lo,
+                                hi: bf.hi,
+                                is_single_bit: bf.is_single_bit,
+                            },
                         );
                         return;
-                    };
-                    let reg = &block.regs[reg_idx];
+                    }
+                    _ => {}
+                }
+            }
+            ExprKind::Index { base, index } if self.is_mmio_expr(*base) => {
+                let base_ty = self.check_expr_raw(*base, None);
+                if let Ty::MmioArrayRef { block, reg } = base_ty {
+                    let idx_ty = self.check_expr(*index, Some(&Ty::Usize));
+                    self.expect_assignable(&Ty::Usize, &idx_ty, self.ast.expr(*index).span);
+                    let arr = self.mmio_blocks[block].regs[reg].array.unwrap();
+                    if let Some(cidx) = self.eval_const_int(*index, &Ty::Usize)
+                        && cidx >= arr.len as u128
+                    {
+                        self.diags.error(
+                            "E0115",
+                            self.ast.expr(*index).span,
+                            format!(
+                                "MMIO register array index {cidx} out of bounds for length {}",
+                                arr.len
+                            ),
+                        );
+                    }
+                    let b = &self.mmio_blocks[block];
+                    let r = &b.regs[reg];
                     let reg_name = format!(
                         "{}.{}",
-                        self.interner.resolve(block.name),
-                        self.interner.resolve(reg.name)
+                        self.interner.resolve(b.name),
+                        self.interner.resolve(r.name)
                     );
-                    if reg.access == MmioAccess::Ro {
+                    if r.access == MmioAccess::Ro {
                         self.diags.error(
                             "E0101",
                             target_node.span,
@@ -2994,7 +3485,7 @@ impl<'a> Checker<'a> {
                         );
                         return;
                     }
-                    if op != AssignOp::Assign && reg.access == MmioAccess::Wo {
+                    if op != AssignOp::Assign && r.access == MmioAccess::Wo {
                         self.diags.error(
                             "E0103",
                             stmt_span,
@@ -3004,97 +3495,17 @@ impl<'a> Checker<'a> {
                         );
                         return;
                     }
-                    let reg_ty = Ty::from_reg_width(reg.width);
-                    let addr = reg.addr;
-                    let width = reg.width;
+                    let reg_ty = Ty::from_reg_width(r.width);
+                    let width = r.width;
+                    let loc = self.build_mmio_location(target, block, reg);
                     let val_ty = self.check_expr(value, Some(&reg_ty));
                     self.expect_assignable(&reg_ty, &val_ty, self.ast.expr(value).span);
                     self.assign_targets
-                        .insert(stmt_id, AssignTarget::MmioReg { addr, width });
+                        .insert(stmt_id, AssignTarget::MmioReg { loc, width });
                     return;
                 }
-                Ty::MmioRegRef { block, reg } => {
-                    let b = &self.mmio_blocks[block];
-                    let r = &b.regs[reg];
-                    let reg_name = format!(
-                        "{}.{}",
-                        self.interner.resolve(b.name),
-                        self.interner.resolve(r.name)
-                    );
-                    let Some(&bf) = r.bitfields.get(field) else {
-                        self.diags.error(
-                            "E0111",
-                            *field_span,
-                            format!(
-                                "MMIO register '{reg_name}' has no bitfield '{}'",
-                                self.interner.resolve(*field)
-                            ),
-                        );
-                        return;
-                    };
-                    match r.access {
-                        MmioAccess::Ro => {
-                            self.diags.error(
-                                "E0101",
-                                target_node.span,
-                                format!(
-                                    "cannot write read-only MMIO register '{reg_name}.{}'",
-                                    self.interner.resolve(*field)
-                                ),
-                            );
-                            return;
-                        }
-                        MmioAccess::Wo => {
-                            self.diags.push(
-                                Diagnostic::error(
-                                    "E0103",
-                                    target_node.span,
-                                    format!(
-                                        "cannot write bitfield '{reg_name}.{}' on write-only register",
-                                        self.interner.resolve(*field)
-                                    ),
-                                )
-                                .with_note(
-                                    "bitfield updates require reading the register first; write the full register value instead",
-                                ),
-                            );
-                            return;
-                        }
-                        MmioAccess::Rw | MmioAccess::W1c => {}
-                    }
-                    if op != AssignOp::Assign {
-                        self.diags.error(
-                            "E0112",
-                            stmt_span,
-                            "compound assignment is not supported on MMIO bitfields; use '='",
-                        );
-                        return;
-                    }
-                    let expected_ty = if bf.is_single_bit {
-                        Ty::Bool
-                    } else {
-                        Ty::from_reg_width(r.width)
-                    };
-                    let addr = r.addr;
-                    let width = r.width;
-                    let access = r.access;
-                    let val_ty = self.check_expr(value, Some(&expected_ty));
-                    self.expect_assignable(&expected_ty, &val_ty, self.ast.expr(value).span);
-                    self.assign_targets.insert(
-                        stmt_id,
-                        AssignTarget::MmioBitfield {
-                            addr,
-                            width,
-                            access,
-                            lo: bf.lo,
-                            hi: bf.hi,
-                            is_single_bit: bf.is_single_bit,
-                        },
-                    );
-                    return;
-                }
-                _ => {}
             }
+            _ => {}
         }
 
         // General unified Place assignment (locals, static mut, *ptr, ptr.field, slice[i], nested fields/arrays)
@@ -3136,11 +3547,11 @@ impl<'a> Checker<'a> {
             .insert(stmt_id, AssignTarget::Place(place));
     }
 
-    /// Type-check an expression in value position (decays `MmioRegRef` to a volatile read).
+    /// Type-check an expression in value position (decays `MmioRegRef`/`MmioElemRef` to a volatile read).
     fn check_expr(&mut self, id: ExprId, expected: Option<&Ty>) -> Ty {
         let ty = self.check_expr_raw(id, expected);
         match ty {
-            Ty::MmioRegRef { block, reg } => {
+            Ty::MmioRegRef { block, reg } | Ty::MmioElemRef { block, reg } => {
                 let b = &self.mmio_blocks[block];
                 let r = &b.regs[reg];
                 if r.access == MmioAccess::Wo {
@@ -3157,16 +3568,30 @@ impl<'a> Checker<'a> {
                     return Ty::Error;
                 }
                 let val_ty = Ty::from_reg_width(r.width);
+                let width = r.width;
+                let loc = self.build_mmio_location(id, block, reg);
                 self.expr_types[id.0 as usize] = val_ty.clone();
-                self.expr_res[id.0 as usize] = ExprResolution::MmioRead {
-                    addr: r.addr,
-                    width: r.width,
-                };
+                self.expr_res[id.0 as usize] = ExprResolution::MmioRead { loc, width };
                 self.expr_volatile[id.0 as usize] = true;
                 if let Some(cur) = self.current_fn {
                     self.fn_reads_volatile.insert(cur, true);
                 }
                 val_ty
+            }
+            Ty::MmioArrayRef { block, reg } => {
+                let b = &self.mmio_blocks[block];
+                let r = &b.regs[reg];
+                self.diags.error(
+                    "E0115",
+                    self.ast.expr(id).span,
+                    format!(
+                        "MMIO register array '{}.{}' cannot be used as a value; index an element or read '.len'",
+                        self.interner.resolve(b.name),
+                        self.interner.resolve(r.name)
+                    ),
+                );
+                self.expr_types[id.0 as usize] = Ty::Error;
+                Ty::Error
             }
             Ty::MmioBlock(block_idx) => {
                 let b = &self.mmio_blocks[block_idx];
@@ -3265,12 +3690,30 @@ impl<'a> Checker<'a> {
                             Ty::Error
                         }
                     }
-                    Ty::MmioBlock(block_idx) => {
+                    Ty::MmioBlock(block_idx) | Ty::MmioHandle(block_idx) => {
                         let b = &self.mmio_blocks[block_idx];
-                        if let Some(&reg_idx) = b.reg_by_name.get(field) {
-                            Ty::MmioRegRef {
-                                block: block_idx,
-                                reg: reg_idx,
+                        if matches!(base_ty, Ty::MmioBlock(_)) && b.base_addr.is_none() {
+                            self.diags.error(
+                                "E0118",
+                                span,
+                                format!(
+                                    "cannot access register on reusable MMIO type '{}'; instantiate it first with '{} @ <addr>'",
+                                    self.interner.resolve(b.name),
+                                    self.interner.resolve(b.name)
+                                ),
+                            );
+                            Ty::Error
+                        } else if let Some(&reg_idx) = b.reg_by_name.get(field) {
+                            if b.regs[reg_idx].array.is_some() {
+                                Ty::MmioArrayRef {
+                                    block: block_idx,
+                                    reg: reg_idx,
+                                }
+                            } else {
+                                Ty::MmioRegRef {
+                                    block: block_idx,
+                                    reg: reg_idx,
+                                }
                             }
                         } else {
                             self.diags.error(
@@ -3285,7 +3728,12 @@ impl<'a> Checker<'a> {
                             Ty::Error
                         }
                     }
-                    Ty::MmioRegRef { block, reg } => {
+                    Ty::MmioArrayRef { block, reg } if self.interner.resolve(*field) == "len" => {
+                        let arr = self.mmio_blocks[block].regs[reg].array.unwrap();
+                        self.expr_res[id.0 as usize] = ExprResolution::ConstInt(arr.len as u128);
+                        Ty::Usize
+                    }
+                    Ty::MmioRegRef { block, reg } | Ty::MmioElemRef { block, reg } => {
                         let b = &self.mmio_blocks[block];
                         let r = &b.regs[reg];
                         if r.access == MmioAccess::Wo {
@@ -3301,9 +3749,11 @@ impl<'a> Checker<'a> {
                             );
                             Ty::Error
                         } else if let Some(&bf) = r.bitfields.get(field) {
+                            let width = r.width;
+                            let loc = self.build_mmio_location(*base, block, reg);
                             self.expr_res[id.0 as usize] = ExprResolution::MmioBitfieldRead {
-                                addr: r.addr,
-                                width: r.width,
+                                loc,
+                                width,
                                 lo: bf.lo,
                                 hi: bf.hi,
                                 is_single_bit: bf.is_single_bit,
@@ -3315,7 +3765,7 @@ impl<'a> Checker<'a> {
                             if bf.is_single_bit {
                                 Ty::Bool
                             } else {
-                                Ty::from_reg_width(r.width)
+                                Ty::from_reg_width(width)
                             }
                         } else {
                             self.diags.error(
@@ -3415,12 +3865,28 @@ impl<'a> Checker<'a> {
                 }
             }
             ExprKind::Index { base, index } => {
-                let base_ty = self.check_expr(*base, None);
+                let base_ty = self.check_expr_raw(*base, None);
                 let idx_ty = self.check_expr(*index, Some(&Ty::Usize));
                 self.expect_assignable(&Ty::Usize, &idx_ty, self.ast.expr(*index).span);
                 self.expr_volatile[id.0 as usize] =
                     self.expr_volatile[base.0 as usize] || self.expr_volatile[index.0 as usize];
                 match base_ty {
+                    Ty::MmioArrayRef { block, reg } => {
+                        let arr = self.mmio_blocks[block].regs[reg].array.unwrap();
+                        if let Some(cidx) = self.eval_const_int(*index, &Ty::Usize)
+                            && cidx >= arr.len as u128
+                        {
+                            self.diags.error(
+                                "E0115",
+                                self.ast.expr(*index).span,
+                                format!(
+                                    "MMIO register array index {cidx} out of bounds for length {}",
+                                    arr.len
+                                ),
+                            );
+                        }
+                        Ty::MmioElemRef { block, reg }
+                    }
                     Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::Ptr { elem, .. } => *elem,
                     Ty::Error => Ty::Error,
                     other => {
@@ -3432,6 +3898,81 @@ impl<'a> Checker<'a> {
                         Ty::Error
                     }
                 }
+            }
+            ExprKind::MmioAt {
+                ns,
+                name,
+                name_span,
+                addr,
+            } => {
+                let target_mod = match ns {
+                    Some((ns_sym, ns_span)) => match self.resolve_ns_alias(*ns_sym) {
+                        Some(m) => Some(m),
+                        None => {
+                            self.diags.error(
+                                "E0081",
+                                *ns_span,
+                                format!(
+                                    "unknown import namespace '{}'",
+                                    self.interner.resolve(*ns_sym)
+                                ),
+                            );
+                            let _ = self.check_expr(*addr, Some(&Ty::Usize));
+                            return Ty::Error;
+                        }
+                    },
+                    None => None,
+                };
+                let addr_ty = self.check_expr(*addr, Some(&Ty::Usize));
+                self.expect_assignable(&Ty::Usize, &addr_ty, self.ast.expr(*addr).span);
+                let Some(block_idx) = self.lookup_mmio(target_mod, *name) else {
+                    self.diags.error(
+                        "E0117",
+                        *name_span,
+                        format!("unknown MMIO type '{}'", self.interner.resolve(*name)),
+                    );
+                    return Ty::Error;
+                };
+                if self.mmio_blocks[block_idx].base_addr.is_some() {
+                    self.diags.error(
+                        "E0116",
+                        *name_span,
+                        format!(
+                            "'{}' is a singleton MMIO block, not a reusable MMIO type",
+                            self.interner.resolve(*name)
+                        ),
+                    );
+                    return Ty::Error;
+                }
+                let max_align = self.mmio_blocks[block_idx].max_align;
+                let max_end = self.mmio_blocks[block_idx].max_end_offset;
+                if let Some(cval) = self.eval_const_int(*addr, &Ty::Usize) {
+                    let base_u64 = cval as u64;
+                    if !base_u64.is_multiple_of(max_align) {
+                        self.diags.error(
+                            "E0106",
+                            span,
+                            format!(
+                                "MMIO base address 0x{base_u64:x} for '{}' is not {max_align}-byte aligned",
+                                self.interner.resolve(*name)
+                            ),
+                        );
+                    }
+                    if base_u64.checked_add(max_end).is_none() {
+                        self.diags.error(
+                            "E0105",
+                            span,
+                            "MMIO instance address range overflows 64-bit address space",
+                        );
+                    }
+                    self.expr_res[id.0 as usize] = ExprResolution::ConstInt(cval);
+                } else {
+                    self.expr_res[id.0 as usize] = ExprResolution::MmioAtDynamic {
+                        required_align: max_align,
+                    };
+                }
+                self.expr_volatile[id.0 as usize] = self.expr_volatile[addr.0 as usize];
+                Ty::MmioHandle(block_idx)
             }
             ExprKind::Slice { base, start, end } => {
                 let mut any_vol = false;
@@ -4748,6 +5289,7 @@ impl<'a> Checker<'a> {
                 self.expr_reads_volatile(*receiver)
                     || args.iter().any(|&a| self.expr_reads_volatile(a))
             }
+            ExprKind::MmioAt { addr, .. } => self.expr_reads_volatile(*addr),
             ExprKind::Field { base, .. } => self.expr_reads_volatile(*base),
             _ => false,
         }

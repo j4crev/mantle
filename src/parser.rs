@@ -395,10 +395,12 @@ impl<'a> Parser<'a> {
     fn parse_mmio(&mut self) -> Option<MmioDecl> {
         let kw = self.expect(TokenKind::KwMmio, "'mmio'")?;
         let (name, name_span) = self.expect_ident("MMIO block name")?;
-        if !self.expect_contextual("at") {
-            return None;
-        }
-        let (base_addr, _) = self.parse_u64_lit("base address")?;
+        let base_addr = if self.eat(TokenKind::At).is_some() {
+            let (addr, _) = self.parse_u64_lit("base address")?;
+            Some(addr)
+        } else {
+            None
+        };
         self.expect(TokenKind::LBrace, "'{'")?;
 
         let mut regs = Vec::new();
@@ -410,7 +412,7 @@ impl<'a> Parser<'a> {
                     self.bump();
                 }
             }
-            if !self.eat(TokenKind::Comma).is_some() && !self.at(TokenKind::RBrace) {
+            if self.eat(TokenKind::Comma).is_none() && !self.at(TokenKind::RBrace) {
                 self.expect(TokenKind::Comma, "',' or '}'");
                 break;
             }
@@ -448,31 +450,42 @@ impl<'a> Parser<'a> {
             }
         };
 
-        // Width: u8 | u16 | u32 | u64
-        let width_tok = self.expect(
-            TokenKind::Ident,
-            "register width ('u8', 'u16', 'u32', 'u64')",
-        )?;
-        let width = match self.slice(width_tok) {
-            "u8" => RegWidth::U8,
-            "u16" => RegWidth::U16,
-            "u32" => RegWidth::U32,
-            "u64" => RegWidth::U64,
-            other => {
-                self.diags.error(
-                    "E0019",
-                    width_tok.span,
-                    format!(
-                        "invalid MMIO register width '{other}' (expected 'u8', 'u16', 'u32', or 'u64')"
-                    ),
-                );
-                return None;
-            }
+        // Width: `u8 | u16 | u32 | u64` OR register array `[u8|u16|u32|u64; N]`
+        let (width, array_len) = if self.eat(TokenKind::LBracket).is_some() {
+            let width_tok = self.expect(
+                TokenKind::Ident,
+                "register width ('u8', 'u16', 'u32', 'u64')",
+            )?;
+            let w = self.parse_reg_width_tok(width_tok)?;
+            self.expect(TokenKind::Semi, "';'")?;
+            let (len, _) = self.parse_u64_lit("register array length")?;
+            self.expect(TokenKind::RBracket, "']'")?;
+            (w, Some(len))
+        } else {
+            let width_tok = self.expect(
+                TokenKind::Ident,
+                "register width ('u8', 'u16', 'u32', 'u64')",
+            )?;
+            (self.parse_reg_width_tok(width_tok)?, None)
         };
 
         self.expect(TokenKind::At, "'@'")?;
         let (offset, off_span) = self.parse_u64_lit("register offset")?;
         let mut end_span = off_span;
+
+        let array = if let Some(len) = array_len {
+            let stride = if self.at(TokenKind::Ident) && self.cur_text() == "stride" {
+                self.bump();
+                let (s, s_span) = self.parse_u64_lit("register array stride")?;
+                end_span = s_span;
+                s
+            } else {
+                width.bytes()
+            };
+            Some(MmioArraySpec { len, stride })
+        } else {
+            None
+        };
 
         let mut bitfields = Vec::new();
         if self.eat(TokenKind::LBrace).is_some() {
@@ -501,10 +514,30 @@ impl<'a> Parser<'a> {
             name_span,
             access,
             width,
+            array,
             offset,
             bitfields,
             span: name_span.merge(end_span),
         })
+    }
+
+    fn parse_reg_width_tok(&mut self, width_tok: Token) -> Option<RegWidth> {
+        match self.slice(width_tok) {
+            "u8" => Some(RegWidth::U8),
+            "u16" => Some(RegWidth::U16),
+            "u32" => Some(RegWidth::U32),
+            "u64" => Some(RegWidth::U64),
+            other => {
+                self.diags.error(
+                    "E0019",
+                    width_tok.span,
+                    format!(
+                        "invalid MMIO register width '{other}' (expected 'u8', 'u16', 'u32', or 'u64')"
+                    ),
+                );
+                None
+            }
+        }
     }
 
     fn parse_mmio_bitfield(&mut self) -> Option<MmioBitfield> {
@@ -1582,6 +1615,55 @@ impl<'a> Parser<'a> {
                 let ty = self.parse_type()?;
                 let span = self.ast.expr(lhs).span.merge(self.ast.ty(ty).span);
                 lhs = self.ast.alloc_expr(ExprKind::Cast { expr: lhs, ty }, span);
+                continue;
+            }
+
+            if self.at(TokenKind::At) {
+                let (l_bp, r_bp) = (12, 13);
+                if l_bp < min_bp {
+                    break;
+                }
+                let at_tok = self.bump();
+                let lhs_node = self.ast.expr(lhs).clone();
+                let (ns, name, name_span) = match lhs_node.kind {
+                    ExprKind::Ident(sym) => (None, sym, lhs_node.span),
+                    ExprKind::Field {
+                        base,
+                        field,
+                        field_span,
+                    } => {
+                        let base_node = self.ast.expr(base);
+                        if let ExprKind::Ident(ns_sym) = base_node.kind {
+                            (Some((ns_sym, base_node.span)), field, field_span)
+                        } else {
+                            self.diags.error(
+                                "E0025",
+                                at_tok.span,
+                                "left-hand side of '@' must be an MMIO type name (e.g. 'Uart @ 0x1000_0000')",
+                            );
+                            return None;
+                        }
+                    }
+                    _ => {
+                        self.diags.error(
+                            "E0025",
+                            at_tok.span,
+                            "left-hand side of '@' must be an MMIO type name (e.g. 'Uart @ 0x1000_0000')",
+                        );
+                        return None;
+                    }
+                };
+                let addr = self.parse_bp(r_bp)?;
+                let span = lhs_node.span.merge(self.ast.expr(addr).span);
+                lhs = self.ast.alloc_expr(
+                    ExprKind::MmioAt {
+                        ns,
+                        name,
+                        name_span,
+                        addr,
+                    },
+                    span,
+                );
                 continue;
             }
 

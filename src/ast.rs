@@ -201,9 +201,15 @@ impl RegWidth {
 pub struct MmioDecl {
     pub name: SymbolId,
     pub name_span: Span,
-    pub base_addr: u64,
+    pub base_addr: Option<u64>,
     pub regs: Vec<MmioReg>,
     pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MmioArraySpec {
+    pub len: u64,
+    pub stride: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -212,6 +218,7 @@ pub struct MmioReg {
     pub name_span: Span,
     pub access: MmioAccess,
     pub width: RegWidth,
+    pub array: Option<MmioArraySpec>,
     pub offset: u64,
     pub bitfields: Vec<MmioBitfield>,
     pub span: Span,
@@ -513,6 +520,12 @@ pub enum ExprKind {
         base: ExprId,
         start: Option<ExprId>,
         end: Option<ExprId>,
+    },
+    MmioAt {
+        ns: Option<(SymbolId, Span)>,
+        name: SymbolId,
+        name_span: Span,
+        addr: ExprId,
     },
     Match {
         scrutinee: ExprId,

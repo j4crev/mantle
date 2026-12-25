@@ -25,12 +25,12 @@ Options: `--board riscv64-qemu-virt|aarch64-qemu-virt|arm-cortex-m4`, `--opt 0|2
 
 ### Minimal Bootable Skeleton (`riscv64-qemu-virt`)
 ```rust
-mmio Uart0 at 0x1000_0000 {
+mmio Uart0 @ 0x1000_0000 {
     thr: wo u8 @ 0x00,
     lsr: ro u8 @ 0x05 { tx_empty: bit 5 },
 }
 
-mmio Power at 0x0010_0000 {
+mmio Power @ 0x0010_0000 {
     finisher: wo u32 @ 0x00,
 }
 
@@ -73,6 +73,22 @@ stack = "64K"
 // src/main.mantle — paths are explicit and relative to the importing file
 import uart from "drivers/uart.mantle"; // namespaced: uart.puts("hi\n"), uart.Uart0, uart.Mode::Fast
 import "arch/riscv64/trap.mantle";      // flat import
+```
+
+### Reusable `mmio` Types & Register Arrays
+```rust
+mmio Uart {
+    thr: wo u8 @ 0x00,
+    lsr: ro u8 @ 0x05 { tx_empty: bit 5 },
+}
+const Uart0: Uart = Uart @ 0x1000_0000; // compile-time instance (also works at runtime: `Uart @ bar`)
+
+fn putc(u: Uart, c: u8) { wait u.lsr.tx_empty; u.thr = c; }
+
+mmio Plic @ 0x0C00_0000 {
+    priority: rw [u32; 1024] @ 0x0000,               // bounds-checked (`@llvm.trap()` if dynamic >= 1024)
+    ch_ctrl:  rw [u32; 8]    @ 0x3000 stride 0x14 { enable: bit 0 },
+}
 ```
 
 ### Bounded `wait`, `@irq` Handlers, Atomics, & `critical { ... }`

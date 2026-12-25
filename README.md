@@ -12,14 +12,14 @@ A bare-metal systems programming language built from scratch in Rust. Mantle giv
 ```rust
 // examples/hello_uart.mantle
 
-mmio Uart0 at 0x1000_0000 {
+mmio Uart0 @ 0x1000_0000 {
     thr: wo u8 @ 0x00,
     lsr: ro u8 @ 0x05 {
         tx_empty: bit 5,
     },
 }
 
-mmio Power at 0x0010_0000 {
+mmio Power @ 0x0010_0000 {
     finisher: wo u32 @ 0x00,
 }
 
