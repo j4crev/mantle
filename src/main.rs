@@ -28,7 +28,7 @@ COMMANDS:
     If [target] is omitted, Mantle looks for 'mantle.toml' in the current directory.
 
 OPTIONS:
-    --board <name>      Target board profile (riscv64-qemu-virt, aarch64-qemu-virt, arm-cortex-m4)
+    --board <name>      Target board profile (riscv64-qemu-virt, aarch64-qemu-virt, arm-cortex-m4, arm-cortex-m4-qemu)
     --opt <0|2|z>       Optimization level (default: 2)
     --format <elf|bin|hex> Output image format for 'build' (default: elf)
     --emit-ll           Print generated LLVM IR (.ll)

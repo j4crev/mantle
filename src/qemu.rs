@@ -12,22 +12,33 @@ pub struct QemuResult {
     pub stderr: String,
 }
 
+/// Builds the QEMU command-line arguments for the given board profile and ELF image.
+pub fn qemu_args(board: &BoardProfile, elf: &Path) -> Vec<String> {
+    let mut args = vec!["-machine".to_owned(), board.qemu_machine.to_owned()];
+    if let Some(cpu) = board.qemu_cpu {
+        args.push("-cpu".to_owned());
+        args.push(cpu.to_owned());
+    }
+    if board.qemu_bios_none {
+        args.push("-bios".to_owned());
+        args.push("none".to_owned());
+    }
+    args.extend([
+        "-nographic".to_owned(),
+        "-serial".to_owned(),
+        "stdio".to_owned(),
+        "-monitor".to_owned(),
+        "none".to_owned(),
+        "-kernel".to_owned(),
+        elf.display().to_string(),
+    ]);
+    args
+}
+
 /// Runs the compiled ELF interactively in QEMU, streaming UART directly to stdout.
 pub fn run_interactive(board: &BoardProfile, elf: &Path) -> Result<i32, String> {
     let status = Command::new(board.qemu_bin)
-        .args([
-            "-machine",
-            board.qemu_machine,
-            "-bios",
-            "none",
-            "-nographic",
-            "-serial",
-            "stdio",
-            "-monitor",
-            "none",
-            "-kernel",
-        ])
-        .arg(elf)
+        .args(qemu_args(board, elf))
         .status()
         .map_err(|e| {
             format!(
@@ -46,19 +57,7 @@ pub fn run_captured(
     timeout: Duration,
 ) -> Result<QemuResult, String> {
     let mut child = Command::new(board.qemu_bin)
-        .args([
-            "-machine",
-            board.qemu_machine,
-            "-bios",
-            "none",
-            "-nographic",
-            "-serial",
-            "stdio",
-            "-monitor",
-            "none",
-            "-kernel",
-        ])
-        .arg(elf)
+        .args(qemu_args(board, elf))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

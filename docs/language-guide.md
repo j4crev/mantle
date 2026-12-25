@@ -288,9 +288,9 @@ fn atomic_add(x: u64) -> u64 {
 
 | Attribute | Purpose |
 | :--- | :--- |
-| `@entry` | Marks the linker entry point (placed in `.text.entry` at RAM/Flash origin, must take no params and return `!`). |
+| `@entry` | Marks the program entry point (`() -> !`). Non-naked `@entry` automatically emits a target-native `__mantle_reset` startup trampoline (SP setup, `.data` copy from Flash, `.bss` zeroing, jump to entry); combine with `@naked` for a 100% manual assembly entry. |
 | `@naked` | Suppresses compiler prologue/epilogue; body may only contain `asm(...)` statements. |
-| `@irq` / `@irq(priority = N)` | Hardware interrupt handler: must be `() -> ()`, implies `@irq_safe` (`@no_fp` + `@no_alloc`), accounted for preemptively in `.stack_sizes` by priority group (default priority `0`), and emits `"interrupt"="machine"` + `align 4` on RISC-V. |
+| `@irq` / `@irq(priority = N, vector = ...)` | Hardware interrupt handler: must be `() -> ()`, implies `@irq_safe` (`@no_fp` + `@no_alloc`), accounted for preemptively in `.stack_sizes` by priority group (default priority `0`), emits `"interrupt"="machine"` + `align 4` on RISC-V, and on Cortex-M installs into `.vectors` via `vector = "systick" \| "nmi" \| "hard_fault" \| "svcall" \| "pendsv" \| "irqN" \| N` (`N >= 2`). |
 | `@no_fp` | Statically forbids calls to non-`@no_fp` functions. |
 | `@irq_safe` | Implies `@no_fp` + `@no_alloc`; statically forbids calls to non-`@irq_safe` functions. |
 | `@no_alloc` | Marks no dynamic allocation (default across v1). |
@@ -324,11 +324,12 @@ name = "my_firmware"
 entry = "src/main.mantle"
 
 [target]
-board = "riscv64-qemu-virt" # or "aarch64-qemu-virt", "arm-cortex-m4"
+board = "riscv64-qemu-virt" # or "aarch64-qemu-virt", "arm-cortex-m4", "arm-cortex-m4-qemu"
 opt = "2"                   # "0" | "2" | "z"
 format = "elf"              # "elf" | "bin" | "hex"
 
 [memory]
+# flash = { origin = 0x0800_0000, length = "512K" }
 ram = { origin = 0x8000_0000, length = "128M" }
 stack = "64K"
 # linker_script = "custom.ld"

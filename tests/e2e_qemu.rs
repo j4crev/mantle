@@ -702,8 +702,9 @@ fn _start() -> ! {
         ..CompileOptions::default()
     };
     let cm4 = build_file(&cm4_src, &cm4_opts).expect("cortex-m4 build failed");
-    // Entry address on Thumb has LSB=1 (0x0800_0001)
-    assert_eq!(cm4.entry_addr & !1, 0x0800_0000);
+    // 16-entry `.vectors` (64 B = 0x40) starts at 0x0800_0000; `__mantle_reset` follows at 0x0800_0040 (Thumb LSB=1).
+    assert_eq!(cm4.entry_addr & !1, 0x0800_0040);
+    assert_eq!(cm4.entry_addr & 1, 1);
     let hex = fs::read_to_string(&cm4.artifact_path).unwrap();
     assert!(hex.starts_with(":020000040800F2\n"));
     assert!(hex.ends_with(":00000001FF\n"));
@@ -1554,6 +1555,273 @@ fn _start() -> ! {
         }
         other => panic!("expected bounded, got {other:?}"),
     }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_turnkey_auto_reset_non_naked_entry_in_qemu() {
+    use mantle::qemu::run_captured;
+    let dir = temp_build_dir("turnkey_rv_boot");
+    let src = dir.join("boot.mantle");
+    fs::write(
+        &src,
+        r#"
+mmio Uart0 @ 0x1000_0000 {
+    thr: wo u8 @ 0x00,
+    lsr: ro u8 @ 0x05 { tx_empty: bit 5 },
+}
+
+mmio Power @ 0x0010_0000 {
+    finisher: wo u32 @ 0x00,
+}
+
+static mut BSS_ARR: [u64; 8] = [0; 8];
+static mut DATA_MAGIC: u32 = 0xCAFE_BABE;
+
+fn putc(c: u8) {
+    wait Uart0.lsr.tx_empty;
+    Uart0.thr = c;
+}
+
+fn puts(s: []const u8) {
+    for b in s {
+        putc(b);
+    }
+}
+
+fn check_state() -> bool {
+    let mut sum: u64 = 0;
+    let mut i: usize = 0;
+    while i < 8 {
+        sum += BSS_ARR[i];
+        i += 1;
+    }
+    return sum == 0 && DATA_MAGIC == 0xCAFE_BABE;
+}
+
+// No @naked _start assembly! Mantle emits __mantle_reset to init SP, zero .bss, and jump to kmain.
+@entry
+fn kmain() -> ! {
+    if check_state() {
+        DATA_MAGIC = 42;
+        BSS_ARR[3] = 99;
+        if DATA_MAGIC == 42 && BSS_ARR[3] == 99 {
+            puts("AUTO_RESET_OK\n");
+        }
+    }
+    Power.finisher = 0x5555;
+    loop {
+        asm("wfi");
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("build"),
+        ..CompileOptions::default()
+    };
+    let built = build_file(&src, &opts).expect("turnkey riscv build failed");
+    assert_eq!(built.entry_addr, 0x8000_0000);
+    let res =
+        run_captured(&opts.board, &built.elf_path, Duration::from_secs(5)).expect("qemu failed");
+    assert_eq!(res.exit_code, 0);
+    assert_eq!(res.stdout, "AUTO_RESET_OK\n");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_cortex_m4_vector_table_bin_and_aarch64_turnkey_boot() {
+    use mantle::objfmt::OutputFormat;
+    use mantle::stack_audit::StackUsage;
+    use std::collections::HashMap;
+
+    fn read_elf32_symtab(elf: &[u8]) -> HashMap<String, u32> {
+        let u16le = |off: usize| u16::from_le_bytes([elf[off], elf[off + 1]]);
+        let u32le =
+            |off: usize| u32::from_le_bytes([elf[off], elf[off + 1], elf[off + 2], elf[off + 3]]);
+        let e_shoff = u32le(32) as usize;
+        let e_shentsize = u16le(46) as usize;
+        let e_shnum = u16le(48) as usize;
+        let mut syms = HashMap::new();
+        for i in 0..e_shnum {
+            let sh = e_shoff + i * e_shentsize;
+            if u32le(sh + 4) == 2 {
+                // SHT_SYMTAB
+                let sh_off = u32le(sh + 16) as usize;
+                let sh_size = u32le(sh + 20) as usize;
+                let strtab_idx = u32le(sh + 24) as usize;
+                let entsize = u32le(sh + 36) as usize;
+                let str_sh = e_shoff + strtab_idx * e_shentsize;
+                let str_off = u32le(str_sh + 16) as usize;
+                let str_size = u32le(str_sh + 20) as usize;
+                let strtab = &elf[str_off..str_off + str_size];
+                for s in 0..(sh_size / entsize) {
+                    let e = sh_off + s * entsize;
+                    let name_off = u32le(e) as usize;
+                    let val = u32le(e + 4);
+                    if name_off > 0 && name_off < strtab.len() {
+                        let end = strtab[name_off..]
+                            .iter()
+                            .position(|&b| b == 0)
+                            .map(|p| name_off + p)
+                            .unwrap_or(strtab.len());
+                        if let Ok(name) = std::str::from_utf8(&strtab[name_off..end]) {
+                            syms.insert(name.to_owned(), val);
+                        }
+                    }
+                }
+            }
+        }
+        syms
+    }
+
+    let dir = temp_build_dir("cm4_vectors_and_aa64");
+
+    // 1. Cortex-M4 (arm-cortex-m4-qemu, Flash @ 0x0000_0000, RAM @ 0x2000_0000)
+    let cm4_src = dir.join("cm4_vec.mantle");
+    fs::write(
+        &cm4_src,
+        r#"
+mmio Uart @ 0x4000_4000 {
+    data: rw u32 @ 0x00,
+    state: ro u32 @ 0x04 { tx_full: bit 0 },
+}
+
+static TICKS: AtomicU32 = 0;
+static mut INIT_DATA: u32 = 0x1234_5678;
+static mut BSS_BUF: [u32; 4] = [0; 4];
+
+@irq(vector = "systick", priority = 1)
+fn my_systick() {
+    let _ = TICKS.add(1);
+}
+
+@irq(vector = "irq0", priority = 2)
+fn my_uart_rx() {
+    let _ = Uart.data;
+}
+
+@irq(vector = 18, priority = 2)
+fn my_timer() {
+    Uart.data = 0x41;
+}
+
+@entry
+fn kmain() -> ! {
+    BSS_BUF[0] = INIT_DATA;
+    wait TICKS.load() > 0;
+    loop {
+        asm("wfi");
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let cm4_opts = CompileOptions {
+        board: BoardProfile::arm_cortex_m4_qemu(),
+        opt: OptLevel::Oz,
+        format: OutputFormat::Bin,
+        build_dir: dir.join("build_cm4"),
+        ..CompileOptions::default()
+    };
+    let cm4 = build_file(&cm4_src, &cm4_opts).expect("arm-cortex-m4-qemu build failed");
+    let elf_bytes = fs::read(&cm4.elf_path).unwrap();
+    let bin_bytes = fs::read(&cm4.artifact_path).unwrap();
+    let syms = read_elf32_symtab(&elf_bytes);
+
+    let stack_top = *syms.get("__stack_top").expect("missing __stack_top");
+    let reset_addr = *syms.get("__mantle_reset").expect("missing __mantle_reset");
+    let default_irq = *syms
+        .get("__mantle_default_irq")
+        .expect("missing __mantle_default_irq");
+    let systick_addr = *syms.get("my_systick").expect("missing my_systick");
+    let uart_rx_addr = *syms.get("my_uart_rx").expect("missing my_uart_rx");
+    let timer_addr = *syms.get("my_timer").expect("missing my_timer");
+
+    // 19 vector entries = 76 bytes at offset 0 of the flat Flash image
+    assert!(bin_bytes.len() >= 19 * 4);
+    let vec_word = |slot: usize| -> u32 {
+        let off = slot * 4;
+        u32::from_le_bytes([
+            bin_bytes[off],
+            bin_bytes[off + 1],
+            bin_bytes[off + 2],
+            bin_bytes[off + 3],
+        ])
+    };
+
+    assert_eq!(vec_word(0), stack_top);
+    assert!(
+        (0x2000_0000..0x2040_0000).contains(&stack_top) && stack_top.is_multiple_of(16),
+        "unexpected __stack_top: 0x{stack_top:08x}"
+    );
+    assert_eq!(vec_word(1), reset_addr | 1);
+    assert_eq!(cm4.entry_addr as u32, reset_addr | 1);
+    for slot in 2..=14 {
+        assert_eq!(
+            vec_word(slot),
+            default_irq | 1,
+            "slot {slot} should point to __mantle_default_irq"
+        );
+    }
+    assert_eq!(vec_word(15), systick_addr | 1);
+    assert_eq!(vec_word(16), uart_rx_addr | 1);
+    assert_eq!(vec_word(17), default_irq | 1);
+    assert_eq!(vec_word(18), timer_addr | 1);
+
+    // Preemptive stack audit must include priority 1 (systick) + priority 2 (max(uart_rx, timer)) with 36 B HW frames
+    match cm4.audit.stack {
+        StackUsage::Bounded { irq_layers, .. } => {
+            assert_eq!(irq_layers.len(), 2);
+            assert_eq!(irq_layers[0].priority, 1);
+            assert_eq!(irq_layers[0].hw_frame_bytes, 36);
+            assert_eq!(irq_layers[1].priority, 2);
+            assert_eq!(irq_layers[1].hw_frame_bytes, 36);
+        }
+        other => panic!("expected bounded stack usage, got {other:?}"),
+    }
+
+    // 2. AArch64 turnkey non-naked @entry build
+    let aa64_src = dir.join("aa64_boot.mantle");
+    fs::write(
+        &aa64_src,
+        r#"
+mmio Pl011 @ 0x0900_0000 {
+    dr: wo u32 @ 0x00,
+    fr: ro u32 @ 0x18 { txff: bit 5 },
+}
+
+static mut BSS_SLOT: u64 = 0;
+static mut DATA_SLOT: u64 = 0xDEAD_BEEF;
+
+@entry
+fn kmain() -> ! {
+    BSS_SLOT = DATA_SLOT;
+    wait !Pl011.fr.txff;
+    Pl011.dr = 0x41;
+    loop {
+        asm("wfi");
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let aa64_opts = CompileOptions {
+        board: BoardProfile::aarch64_qemu_virt(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("build_aa64"),
+        ..CompileOptions::default()
+    };
+    let aa64 = build_file(&aa64_src, &aa64_opts).expect("aarch64 turnkey build failed");
+    assert_eq!(aa64.entry_addr, 0x4000_0000);
+    assert!(aa64.audit.text_bytes > 0);
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -106,7 +106,12 @@ pub fn check_source(
     }
 
     let mir = lower(&ast, &checked, &interner);
-    let llvm_ir = emit_llvm_ir(&mir, board.target_triple, board.ptr_bits);
+    let llvm_ir = emit_llvm_ir(
+        &mir,
+        board.target_triple,
+        board.ptr_bits,
+        board.flash_origin.is_some(),
+    );
     let _ = filename;
     Ok(CheckOutput { mir, llvm_ir })
 }
@@ -138,7 +143,12 @@ pub fn check_file(path: &Path, board: &BoardProfile) -> Result<CheckOutput, Stri
     }
 
     let mir = lower(&ast, &checked, &interner);
-    let llvm_ir = emit_llvm_ir(&mir, board.target_triple, board.ptr_bits);
+    let llvm_ir = emit_llvm_ir(
+        &mir,
+        board.target_triple,
+        board.ptr_bits,
+        board.flash_origin.is_some(),
+    );
     Ok(CheckOutput { mir, llvm_ir })
 }
 
@@ -246,7 +256,11 @@ pub fn build_file(path: &Path, opts: &CompileOptions) -> Result<BuildOutput, Str
     let ld_path = if let Some(custom) = &opts.linker_script {
         custom.clone()
     } else {
-        let entry_sym = checked.mir.entry_fn.as_deref().unwrap_or("_start");
+        let entry_sym = if checked.mir.uses_auto_reset() {
+            "__mantle_reset"
+        } else {
+            checked.mir.entry_fn.as_deref().unwrap_or("_start")
+        };
         let ld_text = opts.board.generate_linker_script(entry_sym);
         let p = opts.build_dir.join(format!("{stem}.ld"));
         fs::write(&p, ld_text).map_err(|e| format!("failed to write '{}': {e}", p.display()))?;

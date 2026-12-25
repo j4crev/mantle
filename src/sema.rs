@@ -219,6 +219,7 @@ pub struct FnEffects {
     pub is_naked: bool,
     pub is_irq: bool,
     pub irq_priority: u32,
+    pub irq_vector: Option<u32>,
     pub is_no_mangle: bool,
     pub allow_recursion: bool,
     pub allow_irq_race: bool,
@@ -1824,6 +1825,7 @@ impl<'a> Checker<'a> {
             is_naked: false,
             is_irq: false,
             irq_priority: 0,
+            irq_vector: None,
             is_no_mangle: false,
             allow_recursion: false,
             allow_irq_race: false,
@@ -1840,9 +1842,12 @@ impl<'a> Checker<'a> {
             match &attr.kind {
                 AttrKind::Entry => meta.is_entry = true,
                 AttrKind::Naked => meta.is_naked = true,
-                AttrKind::Irq { priority } => {
+                AttrKind::Irq { priority, vector } => {
                     meta.is_irq = true;
                     meta.irq_priority = *priority;
+                    if vector.is_some() {
+                        meta.irq_vector = *vector;
+                    }
                     meta.effects.irq_safe = true;
                     meta.effects.no_fp = true;
                     meta.effects.no_alloc = true;
@@ -1911,6 +1916,21 @@ impl<'a> Checker<'a> {
                     "E0305",
                     f.name_span,
                     "'@irq' handler must return '()' (omit return type)",
+                );
+            }
+            if let Some(vec_slot) = meta.irq_vector
+                && let Some(prev) = self
+                    .fn_sigs
+                    .iter()
+                    .find(|s| s.meta.irq_vector == Some(vec_slot))
+            {
+                self.diags.error(
+                    "E0307",
+                    f.name_span,
+                    format!(
+                        "duplicate interrupt vector slot {vec_slot} (already assigned to '{}')",
+                        self.interner.resolve(prev.name)
+                    ),
                 );
             }
         }

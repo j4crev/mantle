@@ -271,11 +271,14 @@ impl<'a> Parser<'a> {
             "naked" => AttrKind::Naked,
             "irq" => {
                 if self.at(TokenKind::LParen) {
-                    let (priority, end_span) = self.parse_irq_args()?;
+                    let (priority, vector, end_span) = self.parse_irq_args()?;
                     span = span.merge(end_span);
-                    AttrKind::Irq { priority }
+                    AttrKind::Irq { priority, vector }
                 } else {
-                    AttrKind::Irq { priority: 0 }
+                    AttrKind::Irq {
+                        priority: 0,
+                        vector: None,
+                    }
                 }
             }
             "no_fp" => AttrKind::NoFp,
@@ -329,27 +332,101 @@ impl<'a> Parser<'a> {
         Some(Attr { kind, span })
     }
 
-    fn parse_irq_args(&mut self) -> Option<(u32, Span)> {
+    fn parse_irq_args(&mut self) -> Option<(u32, Option<u32>, Span)> {
         self.expect(TokenKind::LParen, "'('")?;
-        let key_tok = self.expect(TokenKind::Ident, "option name ('priority')")?;
-        let key = self.slice(key_tok);
-        if key != "priority" {
-            self.diags.error(
-                "E0026",
-                key_tok.span,
-                format!("unknown option '{key}' for '@irq' (supported: 'priority')"),
-            );
-            return None;
-        }
-        self.expect(TokenKind::Eq, "'='")?;
-        let (val, val_span) = self.parse_u64_lit("IRQ priority level")?;
-        if val > u32::MAX as u64 {
-            self.diags
-                .error("E0027", val_span, "IRQ priority exceeds u32 range");
-            return None;
+        let mut priority = 0u32;
+        let mut vector: Option<u32> = None;
+        while !self.at(TokenKind::RParen) && !self.at_eof() {
+            let key_tok = self.expect(TokenKind::Ident, "option name ('priority' or 'vector')")?;
+            let key = self.slice(key_tok);
+            self.expect(TokenKind::Eq, "'='")?;
+            match key {
+                "priority" => {
+                    let (val, val_span) = self.parse_u64_lit("IRQ priority level")?;
+                    if val > u32::MAX as u64 {
+                        self.diags
+                            .error("E0027", val_span, "IRQ priority exceeds u32 range");
+                        return None;
+                    }
+                    priority = val as u32;
+                }
+                "vector" => {
+                    if self.at(TokenKind::StrLit) {
+                        let s_tok = self.bump();
+                        let bytes = match decode_string_literal(self.slice(s_tok)) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                self.diags.error("E0016", s_tok.span, e);
+                                return None;
+                            }
+                        };
+                        let name = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+                        let slot = match name.as_str() {
+                            "nmi" => 2,
+                            "hard_fault" | "hardfault" => 3,
+                            "mem_manage" | "memmanage" => 4,
+                            "bus_fault" | "busfault" => 5,
+                            "usage_fault" | "usagefault" => 6,
+                            "svcall" | "svc" => 11,
+                            "debug_mon" | "debugmon" => 12,
+                            "pendsv" => 14,
+                            "systick" => 15,
+                            other => {
+                                if let Some(rest) = other.strip_prefix("irq")
+                                    && let Ok(n) = rest.parse::<u32>()
+                                {
+                                    16u32.saturating_add(n)
+                                } else {
+                                    self.diags.error(
+                                        "E0027",
+                                        s_tok.span,
+                                        format!(
+                                            "unknown Cortex-M vector name '{other}' (supported: nmi, hard_fault, mem_manage, bus_fault, usage_fault, svcall, debug_mon, pendsv, systick, irqN, or a numeric slot >= 2)"
+                                        ),
+                                    );
+                                    return None;
+                                }
+                            }
+                        };
+                        vector = Some(slot);
+                    } else {
+                        let (val, val_span) = self.parse_u64_lit("interrupt vector slot")?;
+                        if val < 2 {
+                            self.diags.error(
+                                "E0306",
+                                val_span,
+                                "interrupt vector slots 0 (initial SP) and 1 (Reset) are reserved",
+                            );
+                            return None;
+                        }
+                        if val > 512 {
+                            self.diags.error(
+                                "E0027",
+                                val_span,
+                                "interrupt vector slot exceeds maximum (512)",
+                            );
+                            return None;
+                        }
+                        vector = Some(val as u32);
+                    }
+                }
+                other => {
+                    self.diags.error(
+                        "E0026",
+                        key_tok.span,
+                        format!(
+                            "unknown option '{other}' for '@irq' (supported: 'priority', 'vector')"
+                        ),
+                    );
+                    return None;
+                }
+            }
+            if self.eat(TokenKind::Comma).is_none() {
+                break;
+            }
         }
         let rp = self.expect(TokenKind::RParen, "')'")?;
-        Some((val as u32, rp.span))
+        Some((priority, vector, rp.span))
     }
 
     fn parse_allow_args(&mut self) -> Option<(AllowRule, Span)> {

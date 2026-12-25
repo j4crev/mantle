@@ -45,12 +45,12 @@ In Mantle, writing a bitfield on a `w1c` register (`Irq.status.tx_done = true;`)
 - **`E0604` (No escaping shared pointers from `critical`):** Pointers or slices to IRQ-shared statics cannot escape a `critical { ... }` block via `return` or assignment to an outer variable.
 - **`E0605` / `E0606` (Atomic hygiene):** `AtomicU64` is rejected on 32-bit targets (`arm-cortex-m4`) to prevent hidden `__atomic_*_8` libcalls, and atomic statics use `static` rather than `static mut`.
 - **`E0091` / `E0092` (Exhaustive `match`):** Missing enum variants or uncovered cases and unreachable/duplicate patterns are compile errors.
-- **`E0302` (`@entry`):** At most one `@entry` per program; must take zero parameters and return `!`. Automatically placed in `.text.entry` at the start of RAM/Flash.
+- **`E0302` (`@entry`):** At most one `@entry` per program; must take zero parameters and return `!`. Non-naked `@entry` automatically generates a target-native `__mantle_reset` trampoline in `.text.entry` (setting `sp`, copying `.data` from Flash if present, zeroing `.bss` via byte loops with zero hidden `memcpy`/`memset`, and branching to the entry function); combining `@entry` + `@naked` gives full manual control.
 - **`E0303` (Effect propagation):**
   - `@irq` and `@irq_safe` imply `@no_fp` and `@no_alloc`.
   - An `@irq` or `@irq_safe` function may only call `@irq_safe` functions.
   - A `@no_fp` function may only call `@no_fp` functions.
-- **`E0305` (`@irq`):** Must take zero parameters and return `()`. On RISC-V targets, emits `"interrupt"="machine"` + `align 4` so LLVM saves/restores all caller-saved registers and returns with `mret`; also registered as a call-graph root in `.stack_sizes` stack-budget verification.
+- **`E0305`–`E0307` (`@irq` & Cortex-M vector table):** Must take zero parameters and return `()` (`E0305`). On RISC-V targets, emits `"interrupt"="machine"` + `align 4` so LLVM saves/restores all caller-saved registers and returns with `mret`. On Cortex-M (`arm-cortex-m4` / `arm-cortex-m4-qemu`), Mantle automatically emits `.vectors` at Flash origin (`[__stack_top, <reset_handler>, ...]`) populated from `@irq(vector = ...)` (rejecting reserved slots `0`–`1` with `E0306` and duplicate slots with `E0307`, filling unused slots with `__mantle_default_irq`). Also registered as a call-graph root in `.stack_sizes` stack-budget verification.
 
 ---
 

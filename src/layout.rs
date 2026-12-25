@@ -18,6 +18,8 @@ pub struct BoardProfile {
     pub irq_hw_frame_bytes: u64,
     pub qemu_bin: &'static str,
     pub qemu_machine: &'static str,
+    pub qemu_cpu: Option<&'static str>,
+    pub qemu_bios_none: bool,
 }
 
 impl BoardProfile {
@@ -26,12 +28,15 @@ impl BoardProfile {
             "riscv64-qemu-virt" | "qemu-virt" => Some(Self::riscv64_qemu_virt()),
             "aarch64-qemu-virt" => Some(Self::aarch64_qemu_virt()),
             "arm-cortex-m4" | "cortex-m4" | "thumbv7em" => Some(Self::arm_cortex_m4()),
+            "arm-cortex-m4-qemu" | "cortex-m4-qemu" | "mps2-an386" => {
+                Some(Self::arm_cortex_m4_qemu())
+            }
             _ => None,
         }
     }
 
     pub fn supported_names() -> &'static str {
-        "riscv64-qemu-virt, aarch64-qemu-virt, arm-cortex-m4"
+        "riscv64-qemu-virt, aarch64-qemu-virt, arm-cortex-m4, arm-cortex-m4-qemu"
     }
 
     pub fn riscv64_qemu_virt() -> Self {
@@ -52,6 +57,8 @@ impl BoardProfile {
             irq_hw_frame_bytes: 0,
             qemu_bin: "qemu-system-riscv64",
             qemu_machine: "virt",
+            qemu_cpu: None,
+            qemu_bios_none: true,
         }
     }
 
@@ -73,6 +80,8 @@ impl BoardProfile {
             irq_hw_frame_bytes: 0,
             qemu_bin: "qemu-system-aarch64",
             qemu_machine: "virt",
+            qemu_cpu: Some("cortex-a53"),
+            qemu_bios_none: false,
         }
     }
 
@@ -93,7 +102,32 @@ impl BoardProfile {
             stack_size: 16 * 1024,  // 16 KiB
             irq_hw_frame_bytes: 36, // 32 B ARMv7E-M basic exception frame + 4 B STKALIGN
             qemu_bin: "qemu-system-arm",
-            qemu_machine: "lm3s6965evb",
+            qemu_machine: "mps2-an386",
+            qemu_cpu: Some("cortex-m4"),
+            qemu_bios_none: false,
+        }
+    }
+
+    pub fn arm_cortex_m4_qemu() -> Self {
+        Self {
+            name: "arm-cortex-m4-qemu",
+            target_triple: "thumbv7em-none-eabi",
+            ptr_bits: 32,
+            march: None,
+            mcpu: Some("cortex-m4"),
+            mabi: None,
+            mcmodel: None,
+            output_arch: "arm",
+            flash_origin: Some(0x0000_0000),
+            flash_length: Some(4 * 1024 * 1024), // 4 MiB Flash (MPS2 AN386)
+            ram_origin: 0x2000_0000,
+            ram_length: 4 * 1024 * 1024, // 4 MiB SRAM (MPS2 AN386)
+            stack_size: 16 * 1024,       // 16 KiB
+            irq_hw_frame_bytes: 36,      // 32 B ARMv7E-M basic exception frame + 4 B STKALIGN
+            qemu_bin: "qemu-system-arm",
+            qemu_machine: "mps2-an386",
+            qemu_cpu: Some("cortex-m4"),
+            qemu_bios_none: false,
         }
     }
 
@@ -139,10 +173,10 @@ SECTIONS {{
         __bss_end = .;
     }} > RAM
 
-    . = ALIGN(8);
+    . = ALIGN(16);
     __stack_bottom = .;
     . += 0x{stack_size:x};
-    . = ALIGN(8);
+    . = ALIGN(16);
     __stack_top = .;
 
     /DISCARD/ : {{

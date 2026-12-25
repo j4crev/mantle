@@ -31,6 +31,8 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
     let mut board = BoardProfile::riscv64_qemu_virt();
     let mut opt = OptLevel::O2;
     let mut format = OutputFormat::Elf;
+    let mut flash_origin_override: Option<u64> = None;
+    let mut flash_length_override: Option<u64> = None;
     let mut ram_origin_override: Option<u64> = None;
     let mut ram_length_override: Option<u64> = None;
     let mut stack_override: Option<u64> = None;
@@ -90,46 +92,22 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
                     )
                 })?;
             }
+            ("memory", "flash") => {
+                let (orig, len) = parse_region_table(val, "flash", manifest_path, line_no)?;
+                if let Some(o) = orig {
+                    flash_origin_override = Some(o);
+                }
+                if let Some(l) = len {
+                    flash_length_override = Some(l);
+                }
+            }
             ("memory", "ram") => {
-                let inner = val
-                    .strip_prefix('{')
-                    .and_then(|s| s.strip_suffix('}'))
-                    .ok_or_else(|| {
-                        format!(
-                            "{}:{}: expected inline table for 'ram = {{ origin = ..., length = ... }}'",
-                            manifest_path.display(),
-                            line_no
-                        )
-                    })?;
-                for part in inner.split(',') {
-                    let part = part.trim();
-                    if part.is_empty() {
-                        continue;
-                    }
-                    let Some((ik, iv)) = part.split_once('=') else {
-                        return Err(format!(
-                            "{}:{}: malformed inline table entry '{part}'",
-                            manifest_path.display(),
-                            line_no
-                        ));
-                    };
-                    match ik.trim() {
-                        "origin" => {
-                            ram_origin_override =
-                                Some(parse_size_or_int(iv.trim(), manifest_path, line_no)?);
-                        }
-                        "length" => {
-                            ram_length_override =
-                                Some(parse_size_or_int(iv.trim(), manifest_path, line_no)?);
-                        }
-                        other => {
-                            return Err(format!(
-                                "{}:{}: unknown key '{other}' in memory.ram",
-                                manifest_path.display(),
-                                line_no
-                            ));
-                        }
-                    }
+                let (orig, len) = parse_region_table(val, "ram", manifest_path, line_no)?;
+                if let Some(o) = orig {
+                    ram_origin_override = Some(o);
+                }
+                if let Some(l) = len {
+                    ram_length_override = Some(l);
                 }
             }
             ("memory", "stack") => {
@@ -149,6 +127,18 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
         }
     }
 
+    if let Some(orig) = flash_origin_override {
+        board.flash_origin = Some(orig);
+    }
+    if let Some(len) = flash_length_override {
+        board.flash_length = Some(len);
+    }
+    if board.flash_origin.is_some() != board.flash_length.is_some() {
+        return Err(format!(
+            "{}: memory.flash requires both 'origin' and 'length'",
+            manifest_path.display()
+        ));
+    }
     if let Some(orig) = ram_origin_override {
         board.ram_origin = orig;
     }
@@ -189,6 +179,55 @@ impl ProjectManifest {
             linker_script: self.linker_script.clone(),
         }
     }
+}
+
+fn parse_region_table(
+    val: &str,
+    field: &str,
+    manifest_path: &Path,
+    line_no: usize,
+) -> Result<(Option<u64>, Option<u64>), String> {
+    let inner = val
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .ok_or_else(|| {
+            format!(
+                "{}:{}: expected inline table for '{field} = {{ origin = ..., length = ... }}'",
+                manifest_path.display(),
+                line_no
+            )
+        })?;
+    let mut origin = None;
+    let mut length = None;
+    for part in inner.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let Some((ik, iv)) = part.split_once('=') else {
+            return Err(format!(
+                "{}:{}: malformed inline table entry '{part}'",
+                manifest_path.display(),
+                line_no
+            ));
+        };
+        match ik.trim() {
+            "origin" => {
+                origin = Some(parse_size_or_int(iv.trim(), manifest_path, line_no)?);
+            }
+            "length" => {
+                length = Some(parse_size_or_int(iv.trim(), manifest_path, line_no)?);
+            }
+            other => {
+                return Err(format!(
+                    "{}:{}: unknown key '{other}' in memory.{field}",
+                    manifest_path.display(),
+                    line_no
+                ));
+            }
+        }
+    }
+    Ok((origin, length))
 }
 
 fn strip_comment(line: &str) -> &str {

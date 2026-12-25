@@ -1363,3 +1363,146 @@ fn bad_isr() {}
         "E0026",
     );
 }
+
+#[test]
+fn turnkey_auto_reset_cortex_m_vectors_qemu_args_and_flash_manifest() {
+    use mantle::project::load_manifest;
+    use mantle::qemu::qemu_args;
+    use std::path::Path;
+
+    let src = r#"
+static mut BSS_COUNTER: u32 = 0;
+
+@irq(vector = "systick", priority = 1)
+fn my_systick() {}
+
+@irq(vector = "irq0", priority = 2)
+fn my_uart_rx() {}
+
+@irq(vector = 18, priority = 2)
+fn my_timer() {}
+
+@entry
+fn kmain() -> ! {
+    let _ = BSS_COUNTER;
+    loop {
+        asm("wfi");
+    }
+}
+"#;
+
+    // 1. Cortex-M4 emits __mantle_reset (.data + .bss), __mantle_default_irq, and 19-slot @__mantle_vectors
+    let cm4 = BoardProfile::arm_cortex_m4();
+    let cm4_ir = check_source("cm4_vec.mantle", src, &cm4)
+        .expect("cm4 vector table check failed")
+        .llvm_ir;
+    assert!(cm4_ir.contains("define dso_local void @__mantle_reset() #1 section \".text.entry\""));
+    assert!(cm4_ir.contains("__data_load"));
+    assert!(cm4_ir.contains("__bss_start"));
+    assert!(cm4_ir.contains("bl kmain"));
+    assert!(cm4_ir.contains("@__stack_top = external global i8"));
+    assert!(
+        cm4_ir.contains("define dso_local void @__mantle_default_irq() #0 section \".text.irq\"")
+    );
+    assert!(cm4_ir.contains(
+        "@__mantle_vectors = dso_local constant [19 x ptr] [ptr @__stack_top, ptr @__mantle_reset,"
+    ));
+    assert!(cm4_ir.contains("ptr @my_systick, ptr @my_uart_rx, ptr @__mantle_default_irq, ptr @my_timer], section \".vectors\", align 4"));
+
+    // 2. RISC-V non-naked @entry emits __mantle_reset with la sp / .bss zero / tail kmain (no .vectors)
+    let rv = BoardProfile::riscv64_qemu_virt();
+    let rv_ir = check_source("rv_boot.mantle", src, &rv)
+        .expect("rv auto-reset failed")
+        .llvm_ir;
+    assert!(rv_ir.contains("define dso_local void @__mantle_reset() #1 section \".text.entry\""));
+    assert!(rv_ir.contains("la sp, __stack_top"));
+    assert!(rv_ir.contains("tail kmain"));
+    assert!(!rv_ir.contains("__data_load"));
+    assert!(!rv_ir.contains("@__mantle_vectors"));
+
+    // 3. AArch64 non-naked @entry emits __mantle_reset with adrp/mov sp/b kmain
+    let aa64 = BoardProfile::aarch64_qemu_virt();
+    let aa64_ir = check_source("aa64_boot.mantle", src, &aa64)
+        .expect("aarch64 auto-reset failed")
+        .llvm_ir;
+    assert!(aa64_ir.contains("define dso_local void @__mantle_reset() #1 section \".text.entry\""));
+    assert!(aa64_ir.contains("adrp x0, __stack_top"));
+    assert!(aa64_ir.contains("mov sp, x0"));
+    assert!(aa64_ir.contains("b kmain"));
+
+    // 4. Explicit @entry @naked skips __mantle_reset
+    let naked_ir = check_ok(
+        r#"
+@entry
+@naked
+fn _start() -> ! {
+    asm("la sp, __stack_top; j .", options(noreturn));
+}
+"#,
+    );
+    assert!(!naked_ir.contains("@__mantle_reset"));
+    assert!(naked_ir.contains("define dso_local void @_start() #1 section \".text.entry\""));
+
+    // 5. Validation errors: reserved slots 0/1 (E0306), duplicate vector slot (E0307), unknown name (E0027)
+    check_err_code("@irq(vector = 0)\nfn bad0() {}\n", "E0306");
+    check_err_code("@irq(vector = 1)\nfn bad1() {}\n", "E0306");
+    check_err_code(
+        r#"
+@irq(vector = "systick")
+fn a() {}
+@irq(vector = 15)
+fn b() {}
+"#,
+        "E0307",
+    );
+    check_err_code("@irq(vector = \"not_a_vec\")\nfn badn() {}\n", "E0027");
+
+    // 6. Per-board QEMU args
+    let elf = Path::new("/tmp/test.elf");
+    let rv_args = qemu_args(&rv, elf);
+    assert!(rv_args.contains(&"-bios".to_owned()));
+    assert!(!rv_args.contains(&"-cpu".to_owned()));
+
+    let aa64_args = qemu_args(&aa64, elf);
+    assert!(!aa64_args.contains(&"-bios".to_owned()));
+    assert!(aa64_args.windows(2).any(|w| w == ["-cpu", "cortex-a53"]));
+
+    let cm4_qemu =
+        BoardProfile::from_name("arm-cortex-m4-qemu").expect("arm-cortex-m4-qemu profile");
+    assert_eq!(cm4_qemu.flash_origin, Some(0x0000_0000));
+    assert_eq!(cm4_qemu.ram_origin, 0x2000_0000);
+    let cm4_args = qemu_args(&cm4_qemu, elf);
+    assert!(!cm4_args.contains(&"-bios".to_owned()));
+    assert!(cm4_args.windows(2).any(|w| w == ["-machine", "mps2-an386"]));
+    assert!(cm4_args.windows(2).any(|w| w == ["-cpu", "cortex-m4"]));
+
+    // 7. mantle.toml [memory].flash override parsing
+    let dir = std::env::temp_dir().join("mantle_test_flash_manifest");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest_path = dir.join("mantle.toml");
+    std::fs::write(
+        &manifest_path,
+        r#"
+[package]
+name = "cm4_app"
+entry = "src/main.mantle"
+
+[target]
+board = "arm-cortex-m4"
+
+[memory]
+flash = { origin = 0x0800_4000, length = "256K" }
+ram = { origin = 0x2000_0000, length = "64K" }
+stack = "8K"
+"#,
+    )
+    .unwrap();
+    let m = load_manifest(&manifest_path).expect("manifest parse failed");
+    assert_eq!(m.board.flash_origin, Some(0x0800_4000));
+    assert_eq!(m.board.flash_length, Some(256 * 1024));
+    assert_eq!(m.board.ram_origin, 0x2000_0000);
+    assert_eq!(m.board.ram_length, 64 * 1024);
+    assert_eq!(m.board.stack_size, 8 * 1024);
+    let _ = std::fs::remove_dir_all(&dir);
+}

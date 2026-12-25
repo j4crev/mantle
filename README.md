@@ -93,7 +93,7 @@ mantle svd   <chip.svd> [-o out.mantle] # Generate `mmio` blocks from CMSIS-SVD 
 `[target]` can be a single `.mantle` file, a project directory, a `mantle.toml` path, or omitted (auto-loads `./mantle.toml`).
 
 Common options:
-- `--board <name>` — target board profile (`riscv64-qemu-virt`, `aarch64-qemu-virt`, `arm-cortex-m4`; default: `riscv64-qemu-virt`)
+- `--board <name>` — target board profile (`riscv64-qemu-virt`, `aarch64-qemu-virt`, `arm-cortex-m4`, `arm-cortex-m4-qemu`; default: `riscv64-qemu-virt`)
 - `--opt <0|2|z>` — optimization level (default: `2`)
 - `--format <elf|bin|hex>` — output image format for `build` (`elf`, flat binary `bin`, or Intel HEX `hex`; default: `elf`)
 - `--emit-ll` — print generated LLVM IR (`.ll`)
@@ -115,6 +115,7 @@ board = "riscv64-qemu-virt"
 opt = "2"
 
 [memory]
+# flash = { origin = 0x0800_0000, length = "512K" }
 ram = { origin = 0x8000_0000, length = "128M" }
 stack = "64K"
 # linker_script = "custom.ld"

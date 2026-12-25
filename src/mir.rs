@@ -70,6 +70,18 @@ pub struct MirProgram {
     pub entry_fn: Option<String>,
 }
 
+impl MirProgram {
+    /// Returns `true` when the program defines a non-naked `@entry` function and
+    /// therefore uses Mantle's auto-generated `__mantle_reset` startup trampoline.
+    pub fn uses_auto_reset(&self) -> bool {
+        self.entry_fn.as_deref().is_some_and(|entry| {
+            self.functions
+                .iter()
+                .any(|f| f.name == entry && !f.meta.is_naked)
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum MirPlaceBase {
     Local(LocalId),
