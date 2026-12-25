@@ -1,0 +1,107 @@
+use std::io::Read;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use crate::layout::BoardProfile;
+
+#[derive(Debug)]
+pub struct QemuResult {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Runs the compiled ELF interactively in QEMU, streaming UART directly to stdout.
+pub fn run_interactive(board: &BoardProfile, elf: &Path) -> Result<i32, String> {
+    let status = Command::new(board.qemu_bin)
+        .args([
+            "-machine",
+            board.qemu_machine,
+            "-bios",
+            "none",
+            "-nographic",
+            "-serial",
+            "stdio",
+            "-monitor",
+            "none",
+            "-kernel",
+        ])
+        .arg(elf)
+        .status()
+        .map_err(|e| {
+            format!(
+                "failed to launch '{}' (is QEMU installed on PATH?): {e}",
+                board.qemu_bin
+            )
+        })?;
+
+    Ok(status.code().unwrap_or(1))
+}
+
+/// Runs the compiled ELF in QEMU and captures UART output with a timeout (for automated tests).
+pub fn run_captured(
+    board: &BoardProfile,
+    elf: &Path,
+    timeout: Duration,
+) -> Result<QemuResult, String> {
+    let mut child = Command::new(board.qemu_bin)
+        .args([
+            "-machine",
+            board.qemu_machine,
+            "-bios",
+            "none",
+            "-nographic",
+            "-serial",
+            "stdio",
+            "-monitor",
+            "none",
+            "-kernel",
+        ])
+        .arg(elf)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            format!(
+                "failed to launch '{}' (is QEMU installed on PATH?): {e}",
+                board.qemu_bin
+            )
+        })?;
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "QEMU timed out after {:.1}s running '{}'",
+                        timeout.as_secs_f64(),
+                        elf.display()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => return Err(format!("failed waiting on QEMU: {e}")),
+        }
+    };
+
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = out.read_to_string(&mut stdout);
+    }
+    if let Some(mut err) = child.stderr.take() {
+        let _ = err.read_to_string(&mut stderr);
+    }
+
+    Ok(QemuResult {
+        exit_code: status.code().unwrap_or(1),
+        stdout,
+        stderr,
+    })
+}

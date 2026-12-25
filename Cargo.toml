@@ -1,0 +1,13 @@
+[package]
+name = "mantle"
+version = "0.1.0"
+edition = "2024"
+description = "A bare-metal systems programming language"
+
+[[bin]]
+name = "mantle"
+path = "src/main.rs"
+
+[lib]
+name = "mantle"
+path = "src/lib.rs"
