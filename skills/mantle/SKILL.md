@@ -42,7 +42,7 @@ fn uart_putc(c: u8) {
 @entry
 @naked
 fn _start() -> ! {
-    asm("la sp, __stack_top; tail kmain" : : : "noreturn");
+    asm("la sp, __stack_top; tail kmain", options(noreturn));
 }
 
 fn kmain() -> ! {
@@ -90,18 +90,26 @@ fn timer_isr() {
 }
 ```
 
-### Aggregates & Enums
+### Statics, Pointers, Sub-Slicing, `match`, & Named `asm`
 ```rust
+static LUT: [u8; 4] = ['0', '1', '2', '3'];       // .rodata
+static mut BUF: [u8; 64] = [0; 64];               // .bss (zeroinitializer)
+
 @packed
 struct Header { kind: u8, len: u16 }
 
 enum Mode: u8 { Off, Active = 3 }
 
-let mut h = Header { kind: 1, len: 4 };
-h.len += 2;
-let m: Mode = Mode::Active;
-let code: u8 = m as u8;
-let mut buf: [u8; 64] = [0; 64]; // in-place loop init (no stealth memset)
+fn demo(h: *Header, n: usize) -> u8 {
+    h.len += 2;                                   // auto-deref on *Struct
+    let slice: []const u8 = BUF[0..n];            // dynamic bounds trap via @llvm.trap()
+    let mut hart: u64 = 0;
+    asm("csrr {h}, mhartid", h = out(reg) hart);  // out(reg) defaults to early-clobber =&r
+    return match Mode::Active {
+        Mode::Off => 0,
+        Mode::Active => slice[0],
+    };
+}
 ```
 
 ## 3. Common Pitfalls (C & Rust Muscle Memory)
@@ -112,9 +120,12 @@ Avoid these frequent first-try errors:
 - **No reading `wo` registers or updating `wo` bitfields (`E0102` / `E0103`):** Write the full register value to a `wo` register; bitfield assignment requires RMW, which is illegal on `wo` hardware.
 - **`w1c` writes do NOT read-modify-write:** Writing `Irq.status.tx_done = true;` on a `w1c` register emits a direct volatile store of `1 << bit` so other latched interrupt bits aren't accidentally cleared.
 - **No `wait` on plain locals (`E0201`):** `wait <cond>;` statically requires `<cond>` to read an `mmio` register (directly or via a helper function). Use `while` for ordinary non-hardware loops.
-- **No non-`asm` code inside `@naked` (`E0301`):** `@naked` functions may only contain `asm(...)` statements; put setup/logic in `kmain` and `tail kmain` from `_start`.
+- **No `&mmio` (`E0114`) or returning `&local`/`local[..]` (`E0501`):** Raw pointers cannot alias MMIO registers, and stack references cannot be returned directly.
+- **Exhaustive `match` (`E0091` / `E0092`):** Every enum variant (or `_`) must be covered; duplicate/unreachable arms are compile errors.
+- **Named `asm(...)` syntax:** Use `asm("la sp, __stack_top; tail kmain", options(noreturn));` and `asm("csrr {v}, mstatus", v = out(reg) val);` (no `: : :` GCC colons).
+- **No non-`asm` code or `asm` operands inside `@naked` (`E0301`):** `@naked` functions may only contain operand-free `asm(...)` statements; put setup/logic in `kmain` and `tail kmain` from `_start`.
 - **`@entry` signature (`E0302`):** Must take zero parameters and return `-> !`. Mantle automatically places it in `.text.entry` at RAM origin (`0x8000_0000`).
-- **No implicit integer casts (`E0073`):** `u8`, `u16`, `u32`, `u64`, `usize`, and signed types never implicitly widen or narrow; use explicit `as`.
+- **No implicit integer casts (`E0073`) & checked arithmetic:** `u8`, `u16`, `u32`, `u64`, `usize`, and signed types never implicitly widen or narrow (use explicit `as`). Standard `+`, `-`, `*`, `/`, `%` always trap via `@llvm.trap()` on overflow or divide-by-zero; use `+%`/`-%`/`*%` (`+%=`/`-%=`/`*%=`) for intentional wrap-around (like timer deltas) and `+|`/`-|`/`*|` (`+|=`/`-|=`/`*|=`) for saturating math.
 - **Effect propagation (`E0303`):** `@irq_safe` implies `@no_fp` + `@no_alloc`. An `@irq_safe` caller can only call `@irq_safe` callees; a `@no_fp` caller can only call `@no_fp` callees.
 - **Recursion rejected by default (`E0401`):** Direct and mutual recursion fail the static stack-bound check unless opted out with `@allow(recursion)` or bounded `@allow(recursion; max_depth = N)`. Multiple `@allow(...)` attributes can be stacked on one function.
 - **Stack budget failures:** Large stack arrays (e.g. `[u8; 4096]`) count directly against `[memory].stack` via LLVM's `.stack_sizes` section. Either reduce frame size or raise `stack = "..."` in `mantle.toml`.

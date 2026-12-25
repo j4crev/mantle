@@ -32,6 +32,6 @@
 4. **Respect Mantle's safety rules (don't fight them with C habits):**
    - Declare hardware registers in `mmio` blocks with accurate `ro`/`wo`/`rw`/`w1c` modes rather than raw integer casts.
    - Use `wait <cond>;` for hardware status polling (not `while !cond {}`); `<cond>` must read an `mmio` register directly or via a helper.
-   - Put `@entry` + `@naked` on `_start() -> !` and jump to `kmain` with `asm("la sp, __stack_top; tail kmain" : : : "noreturn");`.
+   - Put `@entry` + `@naked` on `_start() -> !` and jump to `kmain` with `asm("la sp, __stack_top; tail kmain", options(noreturn));`.
    - Use `@allow(recursion; max_depth = N)` for intentional bounded recursion instead of trying to hide recursion from the call graph.
    - Use explicit `import "path/to/file.mantle";` relative to the current file and configure custom RAM/stack budgets in `mantle.toml`.

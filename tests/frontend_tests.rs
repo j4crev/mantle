@@ -221,7 +221,7 @@ fn naked_function_with_non_asm_rejected() {
 @naked
 fn bad() -> ! {
     let x: u64 = 1;
-    asm("wfi" : : : "noreturn");
+    asm("wfi", options(noreturn));
 }
 "#,
         "E0301",
@@ -566,4 +566,353 @@ fn svd_to_mantle_generates_valid_mmio_that_typechecks() {
         "{generated}\nfn test_svd() {{\n    wait !UART0.fr.txff;\n    UART0.dr = 65;\n    UART1.icr.txic = true;\n}}\n"
     );
     check_ok(&full);
+}
+
+#[test]
+fn statics_rodata_data_bss_and_errors() {
+    let ir = check_ok(
+        r#"
+struct Ring {
+    head: usize,
+    buf: [u8; 64],
+}
+
+static LUT: [u8; 4] = ['0', '1', '2', '3'];
+static mut COUNTER: u32 = 42;
+@section(".dma")
+static mut RING: Ring = Ring { head: 0, buf: [0; 64] };
+
+fn push(b: u8) -> u8 {
+    RING.buf[RING.head] = b;
+    RING.head += 1;
+    COUNTER += 1;
+    return LUT[0];
+}
+"#,
+    );
+    assert!(ir.contains("@LUT = dso_local constant [4 x i8]"));
+    assert!(ir.contains("@COUNTER = dso_local global i32 42"));
+    assert!(ir.contains("@RING = dso_local global %struct.Ring zeroinitializer, section \".dma\""));
+
+    // Mutating immutable static rejected
+    check_err_code(
+        r#"
+static X: u32 = 1;
+fn bad() { X = 2; }
+"#,
+        "E0061",
+    );
+
+    // Non-constant static initializer rejected
+    check_err_code(
+        r#"
+fn get() -> u32 { return 1; }
+static X: u32 = get();
+"#,
+        "E0042",
+    );
+}
+
+#[test]
+fn pointers_and_sub_slicing_safety_and_ir() {
+    let ir = check_ok(
+        r#"
+struct Pair { a: u32, b: u32 }
+
+fn bump(p: *Pair) -> u32 {
+    p.a += 1;
+    let rp: *const Pair = p;
+    return rp.a + rp.b;
+}
+
+fn slice_and_cast(s: []u8, lo: usize, hi: usize) -> usize {
+    let sub: []const u8 = s[lo..hi];
+    let mut x: u32 = 7;
+    let px: *u32 = &mut x;
+    *px = 9;
+    let addr: usize = px as usize;
+    let back: *const u32 = addr as *const u32;
+    return sub.len + (*back as usize);
+}
+"#,
+    );
+    assert!(ir.contains("declare void @llvm.trap()"));
+    assert!(ir.contains("call void @llvm.trap()"));
+    assert!(ir.contains("ptrtoint ptr"));
+    assert!(ir.contains("inttoptr i64"));
+
+    // &mmio forbidden
+    check_err_code(
+        r#"
+mmio Uart0 at 0x1000_0000 {
+    lsr: ro u8 @ 0x05,
+}
+fn bad() -> *const u8 {
+    return &Uart0.lsr;
+}
+"#,
+        "E0114",
+    );
+
+    // Direct return of &local forbidden
+    check_err_code(
+        r#"
+fn bad() -> *const u32 {
+    let x: u32 = 1;
+    return &x;
+}
+"#,
+        "E0501",
+    );
+
+    // Direct return of local array slice forbidden
+    check_err_code(
+        r#"
+fn bad() -> []const u8 {
+    let buf: [u8; 4] = [0; 4];
+    return buf[0..2];
+}
+"#,
+        "E0501",
+    );
+
+    // Compile-time out-of-bounds literal slice rejected
+    check_err_code(
+        r#"
+fn bad() -> usize {
+    let buf: [u8; 4] = [0; 4];
+    let s = buf[0..8];
+    return s.len;
+}
+"#,
+        "E0502",
+    );
+
+    // Mutating through *const rejected
+    check_err_code(
+        r#"
+fn bad(p: *const u32) {
+    *p = 5;
+}
+"#,
+        "E0061",
+    );
+
+    // Taking &mut of immutable local rejected
+    check_err_code(
+        r#"
+fn bad() {
+    let x: u32 = 1;
+    let p = &mut x;
+    let _ = p;
+}
+"#,
+        "E0061",
+    );
+}
+
+#[test]
+fn match_exhaustiveness_ranges_and_switch_ir() {
+    let ir = check_ok(
+        r#"
+enum Mode: u8 { Off, Read, Write }
+
+fn describe(m: Mode, c: u8) -> u32 {
+    let base: u32 = match m {
+        Mode::Off => 0,
+        Mode::Read | Mode::Write => 10,
+    };
+    let bonus: u32 = match c {
+        '0'..='9' => 1,
+        'a'..='z' => {
+            let tmp: u32 = 2;
+            tmp
+        }
+        _ => 3,
+    };
+    match base == 0 {
+        true => return bonus,
+        false => return base + bonus,
+    }
+}
+"#,
+    );
+    assert!(ir.contains("switch i8"));
+    assert!(ir.contains("switch i1"));
+
+    // Missing enum variant rejected
+    check_err_code(
+        r#"
+enum Mode: u8 { Off, Read, Write }
+fn bad(m: Mode) -> u8 {
+    return match m {
+        Mode::Off => 0,
+        Mode::Read => 1,
+    };
+}
+"#,
+        "E0091",
+    );
+
+    // Non-exhaustive integer match without `_` rejected
+    check_err_code(
+        r#"
+fn bad(x: u8) -> u8 {
+    return match x {
+        0 => 1,
+        1 => 2,
+    };
+}
+"#,
+        "E0091",
+    );
+
+    // Duplicate/unreachable pattern rejected
+    check_err_code(
+        r#"
+enum Mode: u8 { Off, Read }
+fn bad(m: Mode) -> u8 {
+    return match m {
+        Mode::Off => 0,
+        Mode::Read => 1,
+        _ => 2,
+    };
+}
+"#,
+        "E0092",
+    );
+
+    // Inverted range rejected
+    check_err_code(
+        r#"
+fn bad(x: u8) -> u8 {
+    return match x {
+        9..=0 => 1,
+        _ => 0,
+    };
+}
+"#,
+        "E0093",
+    );
+}
+
+#[test]
+fn named_asm_operands_validation_and_ir() {
+    let ir = check_ok(
+        r#"
+fn read_csr_and_add(x: u64) -> u64 {
+    let mut hart: u64 = 0;
+    asm("csrr {h}, mhartid", h = out(reg) hart);
+    let mut acc: u64 = x;
+    asm("addi {a}, {a}, {k}", a = inout(reg) acc, k = in(imm) 7, clobber("memory"));
+    let mut out1: u64 = 0;
+    let mut out2: u64 = 0;
+    asm("mv {a}, {src}; addi {b}, {src}, 1", a = lateout(reg) out1, b = out(reg) out2, src = in(reg) acc);
+    return hart + out1 + out2;
+}
+
+fn rdtime_poll() {
+    wait read_csr_and_add(1) > 0;
+}
+"#,
+    );
+    assert!(ir.contains("\"csrr $0, mhartid\", \"=&r\"()"));
+    assert!(ir.contains("\"addi $0, $0, $1\", \"=r,i,0,~{memory}\"(i64 7, i64"));
+    assert!(ir.contains("call { i64, i64 } asm sideeffect"));
+
+    // Unknown placeholder rejected
+    check_err_code(
+        r#"
+fn bad() {
+    let mut x: u64 = 0;
+    asm("csrr {typo}, mhartid", h = out(reg) x);
+}
+"#,
+        "E0313",
+    );
+
+    // Non-constant in(imm) rejected
+    check_err_code(
+        r#"
+fn bad(k: u64) {
+    let mut x: u64 = 0;
+    asm("addi {x}, {x}, {k}", x = inout(reg) x, k = in(imm) k);
+}
+"#,
+        "E0312",
+    );
+
+    // Immutable out(reg) target rejected
+    check_err_code(
+        r#"
+fn bad() {
+    let x: u64 = 0;
+    asm("csrr {h}, mhartid", h = out(reg) x);
+}
+"#,
+        "E0061",
+    );
+
+    // @naked with asm operands rejected
+    check_err_code(
+        r#"
+@naked
+fn bad() -> ! {
+    asm("mv t0, {x}", x = in(reg) 1 as u64, options(noreturn));
+}
+"#,
+        "E0301",
+    );
+}
+
+#[test]
+fn checked_wrapping_and_saturating_arithmetic_ir() {
+    let checked_ir = check_ok(
+        r#"
+fn checked_ops(a: u32, b: u32, s: i16, t: i16) -> u32 {
+    let x: u32 = a + b;
+    let y: i16 = s - t;
+    let z: i16 = -y;
+    let d: u32 = x / b;
+    return d + (z as u32);
+}
+"#,
+    );
+    assert!(checked_ir.contains("@llvm.uadd.with.overflow.i32"));
+    assert!(checked_ir.contains("@llvm.ssub.with.overflow.i16"));
+    assert!(checked_ir.contains("call void @llvm.trap()"));
+
+    let wrap_ir = check_ok(
+        r#"
+fn wrap_only(a: u32, b: u32) -> u32 {
+    let mut x: u32 = a +% b;
+    x -%= 1;
+    x *%= 3;
+    return (x +% a) -% (b *% 2);
+}
+"#,
+    );
+    assert!(!wrap_ir.contains("@llvm.trap()"));
+    assert!(!wrap_ir.contains("with.overflow"));
+
+    let sat_ir = check_ok(
+        r#"
+fn sat_ops(a: u8, b: u8, s: i8, t: i8) -> u8 {
+    let mut u: u8 = a +| b;
+    u -|= 5;
+    u *|= 2;
+    let mut k: i8 = s -| t;
+    k +|= 10;
+    k *|= -3;
+    return u +| (k as u8);
+}
+"#,
+    );
+    assert!(sat_ir.contains("@llvm.uadd.sat.i8"));
+    assert!(sat_ir.contains("@llvm.usub.sat.i8"));
+    assert!(sat_ir.contains("@llvm.sadd.sat.i8"));
+    assert!(sat_ir.contains("@llvm.ssub.sat.i8"));
+    assert!(sat_ir.contains("@llvm.umul.with.overflow.i8"));
+    assert!(sat_ir.contains("@llvm.smul.with.overflow.i8"));
+    assert!(!sat_ir.contains("@llvm.trap()"));
 }

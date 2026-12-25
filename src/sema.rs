@@ -79,14 +79,23 @@ impl Ty {
         matches!(self, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::Isize)
     }
 
-    pub fn int_bits(&self) -> Option<u32> {
+    pub fn int_bits_for(&self, ptr_bits: u8) -> Option<u32> {
         Some(match self {
             Ty::U8 | Ty::I8 => 8,
             Ty::U16 | Ty::I16 => 16,
             Ty::U32 | Ty::I32 => 32,
-            Ty::U64 | Ty::I64 | Ty::Usize | Ty::Isize => 64,
+            Ty::U64 | Ty::I64 => 64,
+            Ty::Usize | Ty::Isize => ptr_bits as u32,
             _ => return None,
         })
+    }
+
+    pub fn int_bits(&self) -> Option<u32> {
+        self.int_bits_for(64)
+    }
+
+    pub fn is_scalar_asm_ty(&self) -> bool {
+        self.is_int() || matches!(self, Ty::Bool | Ty::Enum(_) | Ty::Ptr { .. })
     }
 
     pub fn display(&self) -> String {
@@ -201,6 +210,148 @@ pub struct ResolvedEnum {
 }
 
 #[derive(Debug, Clone)]
+pub enum ConstValue {
+    Int(u128, Ty),
+    Bool(bool),
+    Str(Vec<u8>),
+    Struct {
+        struct_idx: usize,
+        fields: Vec<ConstValue>,
+    },
+    Array {
+        elem_ty: Ty,
+        elems: Vec<ConstValue>,
+    },
+    ArrayRepeat {
+        elem_ty: Ty,
+        value: Box<ConstValue>,
+        len: u64,
+    },
+}
+
+impl ConstValue {
+    pub fn is_zero(&self) -> bool {
+        match self {
+            ConstValue::Int(v, _) => *v == 0,
+            ConstValue::Bool(b) => !*b,
+            ConstValue::Str(_) => false,
+            ConstValue::Struct { fields, .. } => fields.iter().all(ConstValue::is_zero),
+            ConstValue::Array { elems, .. } => elems.iter().all(ConstValue::is_zero),
+            ConstValue::ArrayRepeat { value, .. } => value.is_zero(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedStatic {
+    pub id: usize,
+    pub module: ModuleId,
+    pub name: SymbolId,
+    pub link_name: String,
+    pub mutable: bool,
+    pub ty: Ty,
+    pub init: ConstValue,
+    pub section: Option<String>,
+    pub is_no_mangle: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum PlaceBase {
+    Local(SymbolId),
+    Static(usize),
+    Deref(ExprId, Ty),
+    PtrElem {
+        ptr: ExprId,
+        index: ExprId,
+        elem_ty: Ty,
+    },
+    SliceElem {
+        slice: ExprId,
+        index: ExprId,
+        elem_ty: Ty,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum PlaceProj {
+    Field {
+        struct_idx: usize,
+        field_idx: usize,
+        field_ty: Ty,
+    },
+    Index {
+        index: ExprId,
+        elem_ty: Ty,
+        len: u64,
+    },
+    SliceIndex {
+        index: ExprId,
+        elem_ty: Ty,
+    },
+    PtrIndex {
+        index: ExprId,
+        elem_ty: Ty,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedPlace {
+    pub base: PlaceBase,
+    pub projs: Vec<PlaceProj>,
+    pub ty: Ty,
+    pub mutable: bool,
+    pub is_local_root: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum ResolvedPattern {
+    Wildcard,
+    Value(u128),
+    Range { lo: i128, hi: i128, signed: bool },
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedMatchArm {
+    pub patterns: Vec<ResolvedPattern>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedMatch {
+    pub scrutinee_ty: Ty,
+    pub arms: Vec<ResolvedMatchArm>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ResolvedAsmOperand {
+    OutReg {
+        place: ResolvedPlace,
+        early_clobber: bool,
+    },
+    InOutReg {
+        place: ResolvedPlace,
+    },
+    InReg {
+        expr: ExprId,
+    },
+    InImm {
+        value: u128,
+        ty: Ty,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedAsm {
+    pub llvm_template: String,
+    pub raw_template: String,
+    pub operands: Vec<ResolvedAsmOperand>,
+    pub clobbers: Vec<String>,
+    pub noreturn: bool,
+    pub nomem: bool,
+    pub pure_asm: bool,
+}
+
+#[derive(Debug, Clone)]
 pub enum ExprResolution {
     None,
     MmioRead {
@@ -215,6 +366,7 @@ pub enum ExprResolution {
         is_single_bit: bool,
     },
     ConstInt(u128),
+    Static(usize),
     EnumVariant {
         enum_idx: usize,
         value: u128,
@@ -223,23 +375,22 @@ pub enum ExprResolution {
         struct_idx: usize,
         field_idx: usize,
     },
+    DerefStructField {
+        struct_idx: usize,
+        field_idx: usize,
+    },
+    AddrOf(ResolvedPlace),
+    Slice {
+        base_place: Option<ResolvedPlace>,
+        elem_ty: Ty,
+        array_len: Option<u64>,
+        is_local_root: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
 pub enum AssignTarget {
-    Local(SymbolId),
-    StructField {
-        var: SymbolId,
-        struct_idx: usize,
-        field_idx: usize,
-        field_ty: Ty,
-    },
-    ArrayIndex {
-        var: SymbolId,
-        index: ExprId,
-        elem_ty: Ty,
-        len: u64,
-    },
+    Place(ResolvedPlace),
     MmioReg {
         addr: u64,
         width: RegWidth,
@@ -259,6 +410,7 @@ pub struct CheckedProgram {
     pub mmio_blocks: Vec<ResolvedMmio>,
     pub structs: Vec<ResolvedStruct>,
     pub enums: Vec<ResolvedEnum>,
+    pub statics: Vec<ResolvedStatic>,
     pub fn_sigs: Vec<FnSig>,
     pub item_fn_ids: HashMap<usize, usize>,
     pub call_targets: HashMap<ExprId, usize>,
@@ -266,6 +418,11 @@ pub struct CheckedProgram {
     pub expr_types: Vec<Ty>,
     pub expr_res: Vec<ExprResolution>,
     pub assign_targets: HashMap<StmtId, AssignTarget>,
+    pub match_stmts: HashMap<StmtId, ResolvedMatch>,
+    pub match_exprs: HashMap<ExprId, ResolvedMatch>,
+    pub resolved_asms: HashMap<StmtId, ResolvedAsm>,
+    pub static_reads: HashMap<usize, HashSet<usize>>,
+    pub static_writes: HashMap<usize, HashSet<usize>>,
     pub call_graph: HashMap<usize, Vec<(usize, Span)>>,
 }
 
@@ -280,6 +437,8 @@ pub fn check(ast: &Ast, interner: &Interner, diags: &mut Diagnostics) -> Checked
         struct_by_mod: HashMap::new(),
         enums: Vec::new(),
         enum_by_mod: HashMap::new(),
+        statics: Vec::new(),
+        static_by_mod: HashMap::new(),
         fn_sigs: Vec::new(),
         fn_by_mod: HashMap::new(),
         item_fn_ids: HashMap::new(),
@@ -290,12 +449,18 @@ pub fn check(ast: &Ast, interner: &Interner, diags: &mut Diagnostics) -> Checked
         expr_res: vec![ExprResolution::None; ast.exprs.len()],
         expr_volatile: vec![false; ast.exprs.len()],
         assign_targets: HashMap::new(),
+        match_stmts: HashMap::new(),
+        match_exprs: HashMap::new(),
+        resolved_asms: HashMap::new(),
+        static_reads: HashMap::new(),
+        static_writes: HashMap::new(),
         call_graph: HashMap::new(),
         fn_reads_volatile: HashMap::new(),
         wait_checks: Vec::new(),
         scopes: Vec::new(),
         current_mod: ModuleId(0),
         current_fn: None,
+        current_ret_ty: Ty::Unit,
         loop_depth: 0,
     };
 
@@ -308,6 +473,7 @@ pub fn check(ast: &Ast, interner: &Interner, diags: &mut Diagnostics) -> Checked
         mmio_blocks: checker.mmio_blocks,
         structs: checker.structs,
         enums: checker.enums,
+        statics: checker.statics,
         fn_sigs: checker.fn_sigs,
         item_fn_ids: checker.item_fn_ids,
         call_targets: checker.call_targets,
@@ -315,6 +481,11 @@ pub fn check(ast: &Ast, interner: &Interner, diags: &mut Diagnostics) -> Checked
         expr_types: checker.expr_types,
         expr_res: checker.expr_res,
         assign_targets: checker.assign_targets,
+        match_stmts: checker.match_stmts,
+        match_exprs: checker.match_exprs,
+        resolved_asms: checker.resolved_asms,
+        static_reads: checker.static_reads,
+        static_writes: checker.static_writes,
         call_graph: checker.call_graph,
     }
 }
@@ -334,6 +505,8 @@ struct Checker<'a> {
     struct_by_mod: HashMap<(ModuleId, SymbolId), usize>,
     enums: Vec<ResolvedEnum>,
     enum_by_mod: HashMap<(ModuleId, SymbolId), usize>,
+    statics: Vec<ResolvedStatic>,
+    static_by_mod: HashMap<(ModuleId, SymbolId), usize>,
     fn_sigs: Vec<FnSig>,
     fn_by_mod: HashMap<(ModuleId, SymbolId), usize>,
     item_fn_ids: HashMap<usize, usize>,
@@ -344,12 +517,18 @@ struct Checker<'a> {
     expr_res: Vec<ExprResolution>,
     expr_volatile: Vec<bool>,
     assign_targets: HashMap<StmtId, AssignTarget>,
+    match_stmts: HashMap<StmtId, ResolvedMatch>,
+    match_exprs: HashMap<ExprId, ResolvedMatch>,
+    resolved_asms: HashMap<StmtId, ResolvedAsm>,
+    static_reads: HashMap<usize, HashSet<usize>>,
+    static_writes: HashMap<usize, HashSet<usize>>,
     call_graph: HashMap<usize, Vec<(usize, Span)>>,
     fn_reads_volatile: HashMap<usize, bool>,
     wait_checks: Vec<(ExprId, Span)>,
     scopes: Vec<HashMap<SymbolId, VarInfo>>,
     current_mod: ModuleId,
     current_fn: Option<usize>,
+    current_ret_ty: Ty,
     loop_depth: usize,
 }
 
@@ -449,6 +628,30 @@ impl<'a> Checker<'a> {
         None
     }
 
+    fn lookup_static(&self, target_mod: Option<ModuleId>, sym: SymbolId) -> Option<usize> {
+        if let Some(m) = target_mod {
+            return self.static_by_mod.get(&(m, sym)).copied();
+        }
+        for m in self.visible_modules() {
+            if let Some(&idx) = self.static_by_mod.get(&(m, sym)) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    fn record_static_read(&mut self, static_id: usize) {
+        if let Some(fid) = self.current_fn {
+            self.static_reads.entry(fid).or_default().insert(static_id);
+        }
+    }
+
+    fn record_static_write(&mut self, static_id: usize) {
+        if let Some(fid) = self.current_fn {
+            self.static_writes.entry(fid).or_default().insert(static_id);
+        }
+    }
+
     fn collect_items(&mut self) {
         // Pass 1: register struct & enum names per module so fields and function signatures can reference them.
         for (item_idx, item) in self.ast.items.iter().enumerate() {
@@ -508,7 +711,16 @@ impl<'a> Checker<'a> {
                 Item::Mmio(mm) => self.collect_mmio(m, mm),
                 Item::Const(c) => self.collect_const(m, c),
                 Item::Fn(f) => self.collect_fn(item_idx, m, f),
-                Item::Import(_) => {}
+                Item::Static(_) | Item::Import(_) => {}
+            }
+        }
+
+        // Pass 3: resolve static globals (after structs, enums, and consts are ready).
+        for (item_idx, item) in self.ast.items.iter().enumerate() {
+            if let Item::Static(st) = item {
+                let m = self.item_mod(item_idx);
+                self.current_mod = m;
+                self.collect_static(m, st);
             }
         }
     }
@@ -737,28 +949,486 @@ impl<'a> Checker<'a> {
             self.diags.error(
                 "E0040",
                 c.span,
-                "v1 'const' declarations currently support integer types only",
+                "'const' declarations currently support integer types only",
             );
             return;
         }
-        if let ExprKind::IntLit(val) = self.ast.expr(c.init).kind {
-            if !self.int_fits(val, &ty) {
+        match self.eval_const_int(c.init, &ty) {
+            Some(val) => {
+                self.consts_by_mod.insert((mod_id, c.name), (ty, val));
+            }
+            None => {
                 self.diags.error(
-                    "E0041",
+                    "E0042",
                     self.ast.expr(c.init).span,
-                    format!(
-                        "constant value {val} does not fit in type '{}'",
-                        ty.display()
-                    ),
+                    "'const' initializer must be a compile-time constant integer expression",
                 );
             }
-            self.consts_by_mod.insert((mod_id, c.name), (ty, val));
-        } else {
+        }
+    }
+
+    fn collect_static(&mut self, mod_id: ModuleId, s: &StaticDecl) {
+        if self.static_by_mod.contains_key(&(mod_id, s.name)) {
             self.diags.error(
-                "E0042",
-                self.ast.expr(c.init).span,
-                "v1 'const' initializer must be an integer literal",
+                "E0037",
+                s.name_span,
+                format!("duplicate static '{}'", self.interner.resolve(s.name)),
             );
+            return;
+        }
+
+        let mut section = None;
+        let mut is_no_mangle = false;
+        for attr in &s.attrs {
+            match &attr.kind {
+                AttrKind::Section(sec) => {
+                    if sec.is_empty() {
+                        self.diags
+                            .error("E0304", attr.span, "section name cannot be empty");
+                    } else {
+                        section = Some(sec.clone());
+                    }
+                }
+                AttrKind::NoMangle => is_no_mangle = true,
+                _ => {
+                    self.diags.error(
+                        "E0014",
+                        attr.span,
+                        "only '@section(...)' and '@no_mangle' attributes are supported on 'static' declarations",
+                    );
+                }
+            }
+        }
+
+        let ty = self.resolve_type(s.ty);
+        if ty == Ty::Error {
+            return;
+        }
+        if matches!(ty, Ty::Unit | Ty::Never) {
+            self.diags.error(
+                "E0043",
+                s.span,
+                format!("'static' cannot have type '{}'", ty.display()),
+            );
+            return;
+        }
+
+        let Some(init) = self.eval_const_value(s.init, &ty) else {
+            return;
+        };
+
+        let id = self.statics.len();
+        let raw_name = self.interner.resolve(s.name);
+        let link_name = if mod_id == ModuleId(0) || is_no_mangle {
+            raw_name.to_owned()
+        } else {
+            format!("m{}__{raw_name}", mod_id.0)
+        };
+        self.static_by_mod.insert((mod_id, s.name), id);
+        self.statics.push(ResolvedStatic {
+            id,
+            module: mod_id,
+            name: s.name,
+            link_name,
+            mutable: s.mutable,
+            ty,
+            init,
+            section,
+            is_no_mangle,
+            span: s.span,
+        });
+    }
+
+    fn eval_const_int(&mut self, id: ExprId, expected: &Ty) -> Option<u128> {
+        let node = self.ast.expr(id);
+        let span = node.span;
+        match &node.kind {
+            ExprKind::IntLit(v) => {
+                if !self.int_fits(*v, expected) {
+                    self.diags.error(
+                        "E0041",
+                        span,
+                        format!(
+                            "constant value {v} does not fit in type '{}'",
+                            expected.display()
+                        ),
+                    );
+                }
+                Some(*v)
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Neg,
+                expr,
+            } => {
+                if let ExprKind::IntLit(val) = self.ast.expr(*expr).kind {
+                    let bits = expected.int_bits().unwrap_or(64);
+                    let max_neg = 1u128 << (bits - 1);
+                    if expected.is_signed() && val > max_neg {
+                        self.diags.error(
+                            "E0041",
+                            span,
+                            format!(
+                                "constant value -{val} does not fit in type '{}'",
+                                expected.display()
+                            ),
+                        );
+                    }
+                    let mask = if bits == 64 {
+                        u64::MAX as u128
+                    } else {
+                        (1u128 << bits) - 1
+                    };
+                    return Some(0u128.wrapping_sub(val) & mask);
+                }
+                let inner = self.eval_const_int(*expr, expected)?;
+                let bits = expected.int_bits().unwrap_or(64);
+                let mask = if bits == 64 {
+                    u64::MAX as u128
+                } else {
+                    (1u128 << bits) - 1
+                };
+                Some((0u128.wrapping_sub(inner)) & mask)
+            }
+            ExprKind::Unary {
+                op: UnaryOp::BitNot,
+                expr,
+            } => {
+                let inner = self.eval_const_int(*expr, expected)?;
+                let bits = expected.int_bits().unwrap_or(64);
+                let mask = if bits == 64 {
+                    u64::MAX as u128
+                } else {
+                    (1u128 << bits) - 1
+                };
+                Some((!inner) & mask)
+            }
+            ExprKind::Ident(sym) => self.lookup_const(None, *sym).map(|(_, v)| v),
+            ExprKind::Field { base, field, .. } => {
+                if let ExprKind::Ident(ns) = self.ast.expr(*base).kind
+                    && let Some(target_mod) = self.resolve_ns_alias(ns)
+                {
+                    return self.lookup_const(Some(target_mod), *field).map(|(_, v)| v);
+                }
+                None
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                let l = self.eval_const_int(*lhs, expected)?;
+                let r = self.eval_const_int(*rhs, expected)?;
+                let bits = expected.int_bits().unwrap_or(64);
+                let mask = if bits == 64 {
+                    u64::MAX as u128
+                } else {
+                    (1u128 << bits) - 1
+                };
+                let res = match op {
+                    BinaryOp::Add | BinaryOp::WrapAdd => l.wrapping_add(r),
+                    BinaryOp::Sub | BinaryOp::WrapSub => l.wrapping_sub(r),
+                    BinaryOp::Mul | BinaryOp::WrapMul => l.wrapping_mul(r),
+                    BinaryOp::SatAdd => l.saturating_add(r).min(mask),
+                    BinaryOp::SatSub => l.saturating_sub(r),
+                    BinaryOp::SatMul => l.saturating_mul(r).min(mask),
+                    BinaryOp::Div => l.checked_div(r)?,
+                    BinaryOp::Rem => l.checked_rem(r)?,
+                    BinaryOp::BitAnd => l & r,
+                    BinaryOp::BitOr => l | r,
+                    BinaryOp::BitXor => l ^ r,
+                    BinaryOp::Shl => l.wrapping_shl(r as u32),
+                    BinaryOp::Shr => l.wrapping_shr(r as u32),
+                    _ => return None,
+                };
+                Some(res & mask)
+            }
+            ExprKind::Cast { expr, .. } => self.eval_const_int(*expr, expected),
+            _ => None,
+        }
+    }
+
+    fn eval_const_value(&mut self, id: ExprId, expected: &Ty) -> Option<ConstValue> {
+        let node = self.ast.expr(id);
+        let span = node.span;
+        match expected {
+            t if t.is_int() && *t != Ty::IntLit => match self.eval_const_int(id, t) {
+                Some(v) => Some(ConstValue::Int(v, t.clone())),
+                None => {
+                    self.diags.error(
+                        "E0042",
+                        span,
+                        format!(
+                            "static initializer must be a compile-time constant of type '{}'",
+                            t.display()
+                        ),
+                    );
+                    None
+                }
+            },
+            Ty::Bool => {
+                if let ExprKind::BoolLit(b) = node.kind {
+                    Some(ConstValue::Bool(b))
+                } else {
+                    self.diags.error(
+                        "E0042",
+                        span,
+                        "static 'bool' initializer must be 'true' or 'false'",
+                    );
+                    None
+                }
+            }
+            Ty::Enum(enum_idx) => {
+                if let ExprKind::Path {
+                    ns,
+                    base,
+                    base_span,
+                    member,
+                    member_span,
+                } = &node.kind
+                {
+                    let target_mod = match ns {
+                        Some((ns_sym, ns_span)) => match self.resolve_ns_alias(*ns_sym) {
+                            Some(m) => Some(m),
+                            None => {
+                                self.diags.error(
+                                    "E0081",
+                                    *ns_span,
+                                    format!(
+                                        "unknown import namespace '{}'",
+                                        self.interner.resolve(*ns_sym)
+                                    ),
+                                );
+                                return None;
+                            }
+                        },
+                        None => None,
+                    };
+                    let Some(found_idx) = self.lookup_enum(target_mod, *base) else {
+                        self.diags.error(
+                            "E0074",
+                            *base_span,
+                            format!("unknown enum '{}'", self.interner.resolve(*base)),
+                        );
+                        return None;
+                    };
+                    if found_idx != *enum_idx {
+                        self.diags.error(
+                            "E0073",
+                            span,
+                            format!(
+                                "type mismatch: expected '{}', found '{}'",
+                                expected.display(),
+                                Ty::Enum(found_idx).display()
+                            ),
+                        );
+                        return None;
+                    }
+                    let en = &self.enums[found_idx];
+                    let Some(&val) = en.variants.get(member) else {
+                        self.diags.error(
+                            "E0075",
+                            *member_span,
+                            format!(
+                                "enum '{}' has no variant '{}'",
+                                self.interner.resolve(en.name),
+                                self.interner.resolve(*member)
+                            ),
+                        );
+                        return None;
+                    };
+                    Some(ConstValue::Int(val, Ty::Enum(found_idx)))
+                } else {
+                    self.diags.error(
+                        "E0042",
+                        span,
+                        "static enum initializer must be an enum variant",
+                    );
+                    None
+                }
+            }
+            Ty::Slice { mutable, elem } if !*mutable && **elem == Ty::U8 => {
+                if let ExprKind::StrLit(bytes) = &node.kind {
+                    Some(ConstValue::Str(bytes.clone()))
+                } else {
+                    self.diags.error(
+                        "E0042",
+                        span,
+                        "static '[]const u8' initializer must be a string literal",
+                    );
+                    None
+                }
+            }
+            Ty::Struct(struct_idx) => {
+                let ExprKind::StructLit {
+                    ns,
+                    name,
+                    name_span,
+                    fields,
+                } = &node.kind
+                else {
+                    self.diags.error(
+                        "E0042",
+                        span,
+                        "static struct initializer must be a struct literal",
+                    );
+                    return None;
+                };
+                let target_mod = match ns {
+                    Some((ns_sym, ns_span)) => match self.resolve_ns_alias(*ns_sym) {
+                        Some(m) => Some(m),
+                        None => {
+                            self.diags.error(
+                                "E0081",
+                                *ns_span,
+                                format!(
+                                    "unknown import namespace '{}'",
+                                    self.interner.resolve(*ns_sym)
+                                ),
+                            );
+                            return None;
+                        }
+                    },
+                    None => None,
+                };
+                let Some(found_idx) = self.lookup_struct(target_mod, *name) else {
+                    self.diags.error(
+                        "E0076",
+                        *name_span,
+                        format!("unknown struct '{}'", self.interner.resolve(*name)),
+                    );
+                    return None;
+                };
+                if found_idx != *struct_idx {
+                    self.diags.error(
+                        "E0073",
+                        span,
+                        format!(
+                            "type mismatch: expected '{}', found '{}'",
+                            expected.display(),
+                            Ty::Struct(found_idx).display()
+                        ),
+                    );
+                    return None;
+                }
+                let st_fields = self.structs[found_idx].fields.clone();
+                let st_index = self.structs[found_idx].field_index.clone();
+                let mut resolved: Vec<Option<ConstValue>> = vec![None; st_fields.len()];
+                for &(f_sym, f_span, f_expr) in fields {
+                    let Some(&fi) = st_index.get(&f_sym) else {
+                        self.diags.error(
+                            "E0063",
+                            f_span,
+                            format!(
+                                "struct '{}' has no field '{}'",
+                                self.interner.resolve(*name),
+                                self.interner.resolve(f_sym)
+                            ),
+                        );
+                        return None;
+                    };
+                    if resolved[fi].is_some() {
+                        self.diags.error(
+                            "E0077",
+                            f_span,
+                            format!(
+                                "duplicate field '{}' in struct literal",
+                                self.interner.resolve(f_sym)
+                            ),
+                        );
+                        return None;
+                    }
+                    let fval = self.eval_const_value(f_expr, &st_fields[fi].1)?;
+                    resolved[fi] = Some(fval);
+                }
+                let mut out_fields = Vec::with_capacity(st_fields.len());
+                for (i, item) in resolved.into_iter().enumerate() {
+                    let Some(v) = item else {
+                        self.diags.error(
+                            "E0078",
+                            span,
+                            format!(
+                                "missing field '{}' in struct '{}' literal",
+                                self.interner.resolve(st_fields[i].0),
+                                self.interner.resolve(*name)
+                            ),
+                        );
+                        return None;
+                    };
+                    out_fields.push(v);
+                }
+                Some(ConstValue::Struct {
+                    struct_idx: found_idx,
+                    fields: out_fields,
+                })
+            }
+            Ty::Array { elem, len } => match &node.kind {
+                ExprKind::ArrayLit(elems) => {
+                    if elems.len() as u64 != *len {
+                        self.diags.error(
+                            "E0073",
+                            span,
+                            format!(
+                                "type mismatch: expected array of length {len}, found {}",
+                                elems.len()
+                            ),
+                        );
+                        return None;
+                    }
+                    let mut out = Vec::with_capacity(elems.len());
+                    for &e in elems {
+                        out.push(self.eval_const_value(e, elem)?);
+                    }
+                    Some(ConstValue::Array {
+                        elem_ty: (**elem).clone(),
+                        elems: out,
+                    })
+                }
+                ExprKind::ArrayRepeat { value, len: rlen } => {
+                    if *rlen != *len {
+                        self.diags.error(
+                            "E0073",
+                            span,
+                            format!("type mismatch: expected array of length {len}, found {rlen}"),
+                        );
+                        return None;
+                    }
+                    let val = self.eval_const_value(*value, elem)?;
+                    Some(ConstValue::ArrayRepeat {
+                        elem_ty: (**elem).clone(),
+                        value: Box::new(val),
+                        len: *len,
+                    })
+                }
+                _ => {
+                    self.diags.error(
+                        "E0042",
+                        span,
+                        "static array initializer must be an array literal or repeat '[val; N]'",
+                    );
+                    None
+                }
+            },
+            Ty::Ptr { .. } => {
+                // Allow null / fixed-address integer cast: `0 as *u8`
+                if let ExprKind::Cast { expr, .. } = &node.kind
+                    && let Some(addr) = self.eval_const_int(*expr, &Ty::Usize)
+                {
+                    return Some(ConstValue::Int(addr, expected.clone()));
+                }
+                self.diags.error(
+                    "E0042",
+                    span,
+                    "static pointer initializer must be a constant address cast (e.g. '0 as *u8')",
+                );
+                None
+            }
+            _ => {
+                self.diags.error(
+                    "E0042",
+                    span,
+                    format!(
+                        "unsupported static initializer for type '{}'",
+                        expected.display()
+                    ),
+                );
+                None
+            }
         }
     }
 
@@ -1000,15 +1670,28 @@ impl<'a> Checker<'a> {
 
             self.current_mod = sig.module;
             self.current_fn = Some(fn_id);
+            self.current_ret_ty = sig.ret_ty.clone();
             self.call_graph.entry(fn_id).or_default();
             self.fn_reads_volatile.entry(fn_id).or_insert(false);
 
-            // @naked rule: body may only contain asm(...) statements
+            // @naked rule: body may only contain operand-free asm(...) statements
             if sig.meta.is_naked {
                 let mut has_asm = false;
                 for &stmt_id in &f.body {
                     match &self.ast.stmt(stmt_id).kind {
-                        StmtKind::Asm { .. } => has_asm = true,
+                        StmtKind::Asm { operands, .. } => {
+                            has_asm = true;
+                            if !operands.is_empty() {
+                                self.diags.error(
+                                    "E0301",
+                                    self.ast.stmt(stmt_id).span,
+                                    format!(
+                                        "'@naked' function '{}' cannot use 'asm' operands (must emit zero allocas)",
+                                        self.interner.resolve(f.name)
+                                    ),
+                                );
+                            }
+                        }
                         _ => {
                             self.diags.error(
                                 "E0301",
@@ -1145,6 +1828,18 @@ impl<'a> Checker<'a> {
                     Some(e) => {
                         let ty = self.check_expr(*e, Some(ret_ty));
                         self.expect_assignable(ret_ty, &ty, self.ast.expr(*e).span);
+                        if self.expr_escapes_local(*e) {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    "E0501",
+                                    self.ast.expr(*e).span,
+                                    "cannot return pointer or slice referencing a local stack variable",
+                                )
+                                .with_note(
+                                    "returning a reference to stack memory would dangle after return; use a 'static' global or caller-provided buffer instead",
+                                ),
+                            );
+                        }
                     }
                     None => {
                         if *ret_ty != Ty::Unit && *ret_ty != Ty::Error {
@@ -1202,6 +1897,11 @@ impl<'a> Checker<'a> {
                     false
                 };
                 then_div && else_div
+            }
+            StmtKind::Match { scrutinee, arms } => {
+                let (resolved, diverges) = self.check_match_stmt(*scrutinee, arms, ret_ty, span);
+                self.match_stmts.insert(stmt_id, resolved);
+                diverges
             }
             StmtKind::While { cond, body } => {
                 let ty = self.check_expr(*cond, Some(&Ty::Bool));
@@ -1262,7 +1962,760 @@ impl<'a> Checker<'a> {
                 }
                 true
             }
-            StmtKind::Asm { options, .. } => options.iter().any(|o| o == "noreturn"),
+            StmtKind::Asm {
+                template,
+                operands,
+                clobbers,
+                options,
+            } => self.check_asm_stmt(stmt_id, template, operands, clobbers, options, span),
+        }
+    }
+
+    fn expr_escapes_local(&self, id: ExprId) -> bool {
+        match &self.expr_res[id.0 as usize] {
+            ExprResolution::AddrOf(place) => place.is_local_root,
+            ExprResolution::Slice { is_local_root, .. } => *is_local_root,
+            _ => match &self.ast.expr(id).kind {
+                ExprKind::Cast { expr, .. } => self.expr_escapes_local(*expr),
+                _ => false,
+            },
+        }
+    }
+
+    fn check_asm_stmt(
+        &mut self,
+        stmt_id: StmtId,
+        template: &str,
+        operands: &[AsmOperand],
+        clobbers: &[(String, Span)],
+        options: &[(String, Span)],
+        stmt_span: Span,
+    ) -> bool {
+        let mut noreturn = false;
+        let mut nomem = false;
+        let mut pure_asm = false;
+        for (opt, ospan) in options {
+            match opt.as_str() {
+                "noreturn" => noreturn = true,
+                "nomem" => nomem = true,
+                "pure" => pure_asm = true,
+                other => {
+                    self.diags.error(
+                        "E0310",
+                        *ospan,
+                        format!(
+                            "unknown asm option '{other}' (supported: 'noreturn', 'nomem', 'pure')"
+                        ),
+                    );
+                }
+            }
+        }
+
+        let mut clean_clobbers = Vec::new();
+        for (c, cspan) in clobbers {
+            if c.is_empty() {
+                self.diags
+                    .error("E0310", *cspan, "asm clobber name cannot be empty");
+            } else {
+                clean_clobbers.push(c.clone());
+            }
+        }
+
+        // Resolve operands in declaration order, tracking their LLVM constraint slots.
+        // LLVM inline asm requires all outputs before inputs, so we compute the slot map:
+        //   outputs: 0 .. num_outputs
+        //   inputs:  num_outputs .. num_outputs + num_inputs
+        // For inout(reg), the operand occupies an output slot AND a tied input slot;
+        // `{name}` in the template always maps to its output slot index.
+        let mut resolved_ops = Vec::with_capacity(operands.len());
+        let mut out_indices: Vec<usize> = Vec::new();
+        let mut in_indices: Vec<usize> = Vec::new();
+        let mut has_outputs = false;
+
+        for (i, op) in operands.iter().enumerate() {
+            match op.kind {
+                AsmOperandKind::OutReg | AsmOperandKind::LateOutReg | AsmOperandKind::InOutReg => {
+                    has_outputs = true;
+                    out_indices.push(i);
+                    let Some(place) = self.resolve_place(op.expr, true) else {
+                        resolved_ops.push(ResolvedAsmOperand::InImm {
+                            value: 0,
+                            ty: Ty::U64,
+                        });
+                        continue;
+                    };
+                    if !place.ty.is_scalar_asm_ty() && place.ty != Ty::Error {
+                        self.diags.error(
+                            "E0311",
+                            self.ast.expr(op.expr).span,
+                            format!(
+                                "asm output operand must have integer, bool, enum, or pointer type, found '{}'",
+                                place.ty.display()
+                            ),
+                        );
+                    }
+                    if matches!(op.kind, AsmOperandKind::InOutReg)
+                        && let PlaceBase::Static(sid) = place.base
+                    {
+                        self.record_static_read(sid);
+                    }
+                    if let PlaceBase::Static(sid) = place.base {
+                        self.record_static_write(sid);
+                    }
+                    match op.kind {
+                        AsmOperandKind::OutReg => resolved_ops.push(ResolvedAsmOperand::OutReg {
+                            place,
+                            early_clobber: true,
+                        }),
+                        AsmOperandKind::LateOutReg => {
+                            resolved_ops.push(ResolvedAsmOperand::OutReg {
+                                place,
+                                early_clobber: false,
+                            })
+                        }
+                        AsmOperandKind::InOutReg => {
+                            resolved_ops.push(ResolvedAsmOperand::InOutReg { place })
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                AsmOperandKind::InReg => {
+                    in_indices.push(i);
+                    let ty = self.check_expr(op.expr, None);
+                    if ty == Ty::IntLit {
+                        self.expr_types[op.expr.0 as usize] = Ty::U64;
+                    } else if !ty.is_scalar_asm_ty() && ty != Ty::Error {
+                        self.diags.error(
+                            "E0311",
+                            self.ast.expr(op.expr).span,
+                            format!(
+                                "asm input operand must have integer, bool, enum, or pointer type, found '{}'",
+                                ty.display()
+                            ),
+                        );
+                    }
+                    resolved_ops.push(ResolvedAsmOperand::InReg { expr: op.expr });
+                }
+                AsmOperandKind::InImm => {
+                    in_indices.push(i);
+                    let ty = self.check_expr(op.expr, Some(&Ty::I64));
+                    let eff_ty = if ty == Ty::IntLit || ty == Ty::Error {
+                        Ty::I64
+                    } else {
+                        ty
+                    };
+                    if let Some(val) = self.eval_const_int(op.expr, &eff_ty) {
+                        resolved_ops.push(ResolvedAsmOperand::InImm {
+                            value: val,
+                            ty: eff_ty,
+                        });
+                    } else {
+                        self.diags.error(
+                            "E0312",
+                            self.ast.expr(op.expr).span,
+                            "'in(imm)' asm operand must be a compile-time constant integer",
+                        );
+                        resolved_ops.push(ResolvedAsmOperand::InImm {
+                            value: 0,
+                            ty: Ty::I64,
+                        });
+                    }
+                }
+            }
+        }
+
+        if has_outputs && let Some(cur) = self.current_fn {
+            self.fn_reads_volatile.insert(cur, true);
+        }
+
+        // Build operand index -> LLVM $N mapping (outputs first, then inputs).
+        let mut op_to_llvm_slot: Vec<usize> = vec![0; operands.len()];
+        let mut next_slot = 0usize;
+        for &oi in &out_indices {
+            op_to_llvm_slot[oi] = next_slot;
+            next_slot += 1;
+        }
+        for &ii in &in_indices {
+            op_to_llvm_slot[ii] = next_slot;
+            next_slot += 1;
+        }
+
+        let mut name_to_slot: HashMap<&str, usize> = HashMap::new();
+        for (i, op) in operands.iter().enumerate() {
+            if let Some((sym, sym_span)) = op.name {
+                let s = self.interner.resolve(sym);
+                if name_to_slot.insert(s, op_to_llvm_slot[i]).is_some() {
+                    self.diags.error(
+                        "E0313",
+                        sym_span,
+                        format!("duplicate asm operand name '{s}'"),
+                    );
+                }
+            }
+        }
+
+        // Translate `{name}` / `{index}` placeholders into LLVM `$N`, escaping literal `$` as `$$`.
+        let mut llvm_template = String::with_capacity(template.len() + 8);
+        let bytes = template.as_bytes();
+        let mut p = 0usize;
+        while p < bytes.len() {
+            match bytes[p] {
+                b'$' => {
+                    llvm_template.push_str("$$");
+                    p += 1;
+                }
+                b'{' => {
+                    if p + 1 < bytes.len() && bytes[p + 1] == b'{' {
+                        llvm_template.push('{');
+                        p += 2;
+                        continue;
+                    }
+                    let start = p + 1;
+                    let mut end = start;
+                    while end < bytes.len() && bytes[end] != b'}' {
+                        end += 1;
+                    }
+                    if end >= bytes.len() {
+                        self.diags.error(
+                            "E0313",
+                            stmt_span,
+                            "unclosed '{' in inline asm template (use '{{' for a literal '{')",
+                        );
+                        break;
+                    }
+                    let placeholder = &template[start..end];
+                    if placeholder.is_empty() {
+                        self.diags.error(
+                            "E0313",
+                            stmt_span,
+                            "empty '{}' placeholder in inline asm template",
+                        );
+                    } else if let Some(&slot) = name_to_slot.get(placeholder) {
+                        llvm_template.push('$');
+                        llvm_template.push_str(&slot.to_string());
+                    } else if let Ok(pos_idx) = placeholder.parse::<usize>() {
+                        if pos_idx < operands.len() {
+                            llvm_template.push('$');
+                            llvm_template.push_str(&op_to_llvm_slot[pos_idx].to_string());
+                        } else {
+                            self.diags.error(
+                                "E0313",
+                                stmt_span,
+                                format!(
+                                    "asm placeholder '{{{placeholder}}}' is out of range ({} operand(s) provided)",
+                                    operands.len()
+                                ),
+                            );
+                        }
+                    } else {
+                        self.diags.error(
+                            "E0313",
+                            stmt_span,
+                            format!("unknown asm operand placeholder '{{{placeholder}}}'"),
+                        );
+                    }
+                    p = end + 1;
+                }
+                b'}' => {
+                    if p + 1 < bytes.len() && bytes[p + 1] == b'}' {
+                        llvm_template.push('}');
+                        p += 2;
+                    } else {
+                        self.diags.error(
+                            "E0313",
+                            stmt_span,
+                            "unmatched '}' in inline asm template (use '}}' for a literal '}')",
+                        );
+                        p += 1;
+                    }
+                }
+                ch => {
+                    llvm_template.push(ch as char);
+                    p += 1;
+                }
+            }
+        }
+
+        // Order resolved operands to match LLVM slots: outputs first, then inputs.
+        let mut ordered_ops = Vec::with_capacity(resolved_ops.len());
+        let mut slots: Vec<Option<ResolvedAsmOperand>> =
+            resolved_ops.into_iter().map(Some).collect();
+        for &oi in &out_indices {
+            if let Some(op) = slots[oi].take() {
+                ordered_ops.push(op);
+            }
+        }
+        for &ii in &in_indices {
+            if let Some(op) = slots[ii].take() {
+                ordered_ops.push(op);
+            }
+        }
+
+        self.resolved_asms.insert(
+            stmt_id,
+            ResolvedAsm {
+                llvm_template,
+                raw_template: template.to_owned(),
+                operands: ordered_ops,
+                clobbers: clean_clobbers,
+                noreturn,
+                nomem,
+                pure_asm,
+            },
+        );
+        noreturn
+    }
+
+    /// Resolves an expression into an addressable memory `ResolvedPlace`.
+    /// If `require_mut` is true, reports an error when the place is not mutable.
+    fn resolve_place(&mut self, expr_id: ExprId, require_mut: bool) -> Option<ResolvedPlace> {
+        let node = self.ast.expr(expr_id);
+        let span = node.span;
+        match &node.kind {
+            ExprKind::Ident(sym) => {
+                if let Some(info) = self.lookup_var(*sym) {
+                    let ty = info.ty.clone();
+                    let mutable = info.mutable;
+                    if require_mut && !mutable {
+                        self.diags.error(
+                            "E0061",
+                            span,
+                            format!(
+                                "cannot mutate immutable variable '{}' (declare with 'let mut')",
+                                self.interner.resolve(*sym)
+                            ),
+                        );
+                    }
+                    self.expr_types[expr_id.0 as usize] = ty.clone();
+                    return Some(ResolvedPlace {
+                        base: PlaceBase::Local(*sym),
+                        projs: Vec::new(),
+                        ty,
+                        mutable,
+                        is_local_root: true,
+                    });
+                }
+                if let Some(sid) = self.lookup_static(None, *sym) {
+                    let st = &self.statics[sid];
+                    let ty = st.ty.clone();
+                    let mutable = st.mutable;
+                    if require_mut && !mutable {
+                        self.diags.error(
+                            "E0061",
+                            span,
+                            format!(
+                                "cannot mutate immutable static '{}' (declare with 'static mut')",
+                                self.interner.resolve(*sym)
+                            ),
+                        );
+                    }
+                    self.expr_types[expr_id.0 as usize] = ty.clone();
+                    self.expr_res[expr_id.0 as usize] = ExprResolution::Static(sid);
+                    return Some(ResolvedPlace {
+                        base: PlaceBase::Static(sid),
+                        projs: Vec::new(),
+                        ty,
+                        mutable,
+                        is_local_root: false,
+                    });
+                }
+                if self.lookup_mmio(None, *sym).is_some() {
+                    self.diags.error(
+                        "E0114",
+                        span,
+                        format!(
+                            "cannot take address of or alias MMIO block '{}'",
+                            self.interner.resolve(*sym)
+                        ),
+                    );
+                    return None;
+                }
+                self.diags.error(
+                    "E0060",
+                    span,
+                    format!("unknown variable '{}'", self.interner.resolve(*sym)),
+                );
+                None
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Deref,
+                expr,
+            } => {
+                let ptr_ty = self.check_expr(*expr, None);
+                match ptr_ty {
+                    Ty::Ptr { mutable, elem } => {
+                        if require_mut && !mutable {
+                            self.diags.error(
+                                "E0061",
+                                span,
+                                format!(
+                                    "cannot mutate through immutable pointer '*const {}'",
+                                    elem.display()
+                                ),
+                            );
+                        }
+                        self.expr_types[expr_id.0 as usize] = (*elem).clone();
+                        Some(ResolvedPlace {
+                            base: PlaceBase::Deref(*expr, (*elem).clone()),
+                            projs: Vec::new(),
+                            ty: (*elem).clone(),
+                            mutable,
+                            is_local_root: false,
+                        })
+                    }
+                    Ty::Error => None,
+                    other => {
+                        self.diags.error(
+                            "E0064",
+                            span,
+                            format!("cannot dereference non-pointer type '{}'", other.display()),
+                        );
+                        None
+                    }
+                }
+            }
+            ExprKind::Field {
+                base,
+                field,
+                field_span,
+            } => {
+                // Check for namespaced static (`ns.STATIC`) or MMIO block/register
+                if let ExprKind::Ident(ns_sym) = self.ast.expr(*base).kind
+                    && let Some(target_mod) = self.resolve_ns_alias(ns_sym)
+                {
+                    if let Some(sid) = self.lookup_static(Some(target_mod), *field) {
+                        let st = &self.statics[sid];
+                        let ty = st.ty.clone();
+                        let mutable = st.mutable;
+                        if require_mut && !mutable {
+                            self.diags.error(
+                                "E0061",
+                                span,
+                                format!(
+                                    "cannot mutate immutable static '{}' (declare with 'static mut')",
+                                    self.interner.resolve(*field)
+                                ),
+                            );
+                        }
+                        self.expr_types[expr_id.0 as usize] = ty.clone();
+                        self.expr_res[expr_id.0 as usize] = ExprResolution::Static(sid);
+                        return Some(ResolvedPlace {
+                            base: PlaceBase::Static(sid),
+                            projs: Vec::new(),
+                            ty,
+                            mutable,
+                            is_local_root: false,
+                        });
+                    }
+                    if self.lookup_mmio(Some(target_mod), *field).is_some() {
+                        self.diags.error(
+                            "E0114",
+                            span,
+                            "cannot take pointer to MMIO block or register",
+                        );
+                        return None;
+                    }
+                }
+                if self.is_mmio_expr(*base) {
+                    self.diags.error(
+                        "E0114",
+                        span,
+                        "cannot take pointer to MMIO block or register",
+                    );
+                    return None;
+                }
+
+                // Resolve base: either a place of Struct, OR an expression of `*Struct` / `*const Struct` (auto-deref).
+                let base_place_opt = self.try_resolve_place_or_ptr(*base, require_mut);
+                let mut place = base_place_opt?;
+                match place.ty.clone() {
+                    Ty::Struct(struct_idx) => {
+                        let st = &self.structs[struct_idx];
+                        let Some(&field_idx) = st.field_index.get(field) else {
+                            self.diags.error(
+                                "E0063",
+                                *field_span,
+                                format!(
+                                    "struct '{}' has no field '{}'",
+                                    self.interner.resolve(st.name),
+                                    self.interner.resolve(*field)
+                                ),
+                            );
+                            return None;
+                        };
+                        let field_ty = st.fields[field_idx].1.clone();
+                        place.projs.push(PlaceProj::Field {
+                            struct_idx,
+                            field_idx,
+                            field_ty: field_ty.clone(),
+                        });
+                        place.ty = field_ty.clone();
+                        self.expr_types[expr_id.0 as usize] = field_ty;
+                        Some(place)
+                    }
+                    Ty::Ptr { mutable, elem } => {
+                        if let Ty::Struct(struct_idx) = *elem {
+                            if require_mut && !mutable {
+                                self.diags.error(
+                                    "E0061",
+                                    span,
+                                    "cannot mutate field through immutable pointer '*const ...'",
+                                );
+                            }
+                            let st = &self.structs[struct_idx];
+                            let Some(&field_idx) = st.field_index.get(field) else {
+                                self.diags.error(
+                                    "E0063",
+                                    *field_span,
+                                    format!(
+                                        "struct '{}' has no field '{}'",
+                                        self.interner.resolve(st.name),
+                                        self.interner.resolve(*field)
+                                    ),
+                                );
+                                return None;
+                            };
+                            let field_ty = st.fields[field_idx].1.clone();
+                            self.check_expr(*base, None);
+                            self.expr_types[expr_id.0 as usize] = field_ty.clone();
+                            Some(ResolvedPlace {
+                                base: PlaceBase::Deref(*base, Ty::Struct(struct_idx)),
+                                projs: vec![PlaceProj::Field {
+                                    struct_idx,
+                                    field_idx,
+                                    field_ty: field_ty.clone(),
+                                }],
+                                ty: field_ty,
+                                mutable,
+                                is_local_root: false,
+                            })
+                        } else {
+                            self.diags.error(
+                                "E0063",
+                                *field_span,
+                                format!(
+                                    "type '{}' has no field '{}'",
+                                    place.ty.display(),
+                                    self.interner.resolve(*field)
+                                ),
+                            );
+                            None
+                        }
+                    }
+                    Ty::Error => None,
+                    other => {
+                        self.diags.error(
+                            "E0063",
+                            *field_span,
+                            format!(
+                                "type '{}' has no field '{}'",
+                                other.display(),
+                                self.interner.resolve(*field)
+                            ),
+                        );
+                        None
+                    }
+                }
+            }
+            ExprKind::Index { base, index } => {
+                let idx_ty = self.check_expr(*index, Some(&Ty::Usize));
+                self.expect_assignable(&Ty::Usize, &idx_ty, self.ast.expr(*index).span);
+
+                // First see if base is a Slice or Ptr expression (which doesn't need base itself to be a `mut` place)
+                if let Some(mut place) = self.try_resolve_place_no_err(*base) {
+                    match place.ty.clone() {
+                        Ty::Array { elem, len } => {
+                            if require_mut && !place.mutable {
+                                self.diags.error(
+                                    "E0061",
+                                    span,
+                                    "cannot mutate element of immutable array",
+                                );
+                            }
+                            place.projs.push(PlaceProj::Index {
+                                index: *index,
+                                elem_ty: (*elem).clone(),
+                                len,
+                            });
+                            place.ty = (*elem).clone();
+                            self.expr_types[expr_id.0 as usize] = (*elem).clone();
+                            return Some(place);
+                        }
+                        Ty::Slice { mutable, elem } => {
+                            if require_mut && !mutable {
+                                self.diags.error(
+                                    "E0061",
+                                    span,
+                                    "cannot mutate element of immutable slice '[]const ...'",
+                                );
+                            }
+                            place.projs.push(PlaceProj::SliceIndex {
+                                index: *index,
+                                elem_ty: (*elem).clone(),
+                            });
+                            place.ty = (*elem).clone();
+                            place.mutable = mutable;
+                            place.is_local_root = false;
+                            self.expr_types[expr_id.0 as usize] = (*elem).clone();
+                            return Some(place);
+                        }
+                        Ty::Ptr { mutable, elem } => {
+                            if require_mut && !mutable {
+                                self.diags.error(
+                                    "E0061",
+                                    span,
+                                    "cannot mutate through immutable pointer '*const ...'",
+                                );
+                            }
+                            place.projs.push(PlaceProj::PtrIndex {
+                                index: *index,
+                                elem_ty: (*elem).clone(),
+                            });
+                            place.ty = (*elem).clone();
+                            place.mutable = mutable;
+                            place.is_local_root = false;
+                            self.expr_types[expr_id.0 as usize] = (*elem).clone();
+                            return Some(place);
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Otherwise evaluate base as a value expression (e.g. function returning `[]u8` or `*u8`)
+                let base_ty = self.check_expr(*base, None);
+                match base_ty {
+                    Ty::Ptr { mutable, elem } => {
+                        if require_mut && !mutable {
+                            self.diags.error(
+                                "E0061",
+                                span,
+                                "cannot mutate through immutable pointer '*const ...'",
+                            );
+                        }
+                        self.expr_types[expr_id.0 as usize] = (*elem).clone();
+                        Some(ResolvedPlace {
+                            base: PlaceBase::PtrElem {
+                                ptr: *base,
+                                index: *index,
+                                elem_ty: (*elem).clone(),
+                            },
+                            projs: Vec::new(),
+                            ty: (*elem).clone(),
+                            mutable,
+                            is_local_root: false,
+                        })
+                    }
+                    Ty::Slice { mutable, elem } => {
+                        if require_mut && !mutable {
+                            self.diags.error(
+                                "E0061",
+                                span,
+                                "cannot mutate element of immutable slice '[]const ...'",
+                            );
+                        }
+                        self.expr_types[expr_id.0 as usize] = (*elem).clone();
+                        Some(ResolvedPlace {
+                            base: PlaceBase::SliceElem {
+                                slice: *base,
+                                index: *index,
+                                elem_ty: (*elem).clone(),
+                            },
+                            projs: Vec::new(),
+                            ty: (*elem).clone(),
+                            mutable,
+                            is_local_root: false,
+                        })
+                    }
+                    Ty::Error => None,
+                    other => {
+                        self.diags.error(
+                            "E0062",
+                            span,
+                            format!("cannot assign by index into type '{}'", other.display()),
+                        );
+                        None
+                    }
+                }
+            }
+            _ => {
+                self.diags.error(
+                    "E0062",
+                    span,
+                    "expression is not an addressable memory location",
+                );
+                None
+            }
+        }
+    }
+
+    fn try_resolve_place_or_ptr(
+        &mut self,
+        expr_id: ExprId,
+        require_mut: bool,
+    ) -> Option<ResolvedPlace> {
+        // Check if `expr_id` itself is a pointer value (not needing `mut` on the pointer binding itself)
+        if let Some(p) = self.try_resolve_place_no_err(expr_id) {
+            if matches!(p.ty, Ty::Ptr { .. }) {
+                return Some(p);
+            }
+            if require_mut && !p.mutable {
+                self.diags.error(
+                    "E0061",
+                    self.ast.expr(expr_id).span,
+                    "cannot mutate field of immutable value",
+                );
+            }
+            return Some(p);
+        }
+        // Fallback: evaluate expression; if it yields `*Struct` / `*const Struct`, deref it
+        let ty = self.check_expr(expr_id, None);
+        if let Ty::Ptr { mutable, elem } = ty {
+            return Some(ResolvedPlace {
+                base: PlaceBase::Deref(expr_id, (*elem).clone()),
+                projs: Vec::new(),
+                ty: *elem,
+                mutable,
+                is_local_root: false,
+            });
+        }
+        None
+    }
+
+    /// Quietly resolves a place without mutability errors (used when checking if the place's type is a Ptr/Slice).
+    fn try_resolve_place_no_err(&mut self, expr_id: ExprId) -> Option<ResolvedPlace> {
+        match &self.ast.expr(expr_id).kind {
+            ExprKind::Ident(_)
+            | ExprKind::Field { .. }
+            | ExprKind::Index { .. }
+            | ExprKind::Unary {
+                op: UnaryOp::Deref, ..
+            } => {
+                if self.is_mmio_expr(expr_id) {
+                    return None;
+                }
+                self.resolve_place(expr_id, false)
+            }
+            _ => None,
+        }
+    }
+
+    fn is_mmio_expr(&self, id: ExprId) -> bool {
+        match &self.ast.expr(id).kind {
+            ExprKind::Ident(sym) => {
+                self.lookup_var(*sym).is_none()
+                    && self.lookup_static(None, *sym).is_none()
+                    && self.lookup_mmio(None, *sym).is_some()
+            }
+            ExprKind::Field { base, field, .. } => {
+                if let ExprKind::Ident(ns_sym) = self.ast.expr(*base).kind
+                    && let Some(target_mod) = self.resolve_ns_alias(ns_sym)
+                    && self.lookup_mmio(Some(target_mod), *field).is_some()
+                {
+                    return true;
+                }
+                self.is_mmio_expr(*base)
+            }
+            _ => false,
         }
     }
 
@@ -1275,274 +2728,173 @@ impl<'a> Checker<'a> {
         stmt_span: Span,
     ) {
         let target_node = self.ast.expr(target);
-        match &target_node.kind {
-            ExprKind::Ident(sym) => {
-                let Some(info) = self.lookup_var(*sym) else {
-                    self.diags.error(
-                        "E0060",
-                        target_node.span,
-                        format!("unknown variable '{}'", self.interner.resolve(*sym)),
-                    );
-                    return;
-                };
-                let var_ty = info.ty.clone();
-                if !info.mutable {
-                    self.diags.error(
-                        "E0061",
-                        target_node.span,
-                        format!(
-                            "cannot assign to immutable variable '{}' (declare with 'let mut')",
-                            self.interner.resolve(*sym)
-                        ),
-                    );
-                }
-                let val_ty = self.check_expr(value, Some(&var_ty));
-                self.expect_assignable(&var_ty, &val_ty, self.ast.expr(value).span);
-                self.assign_targets
-                    .insert(stmt_id, AssignTarget::Local(*sym));
-            }
-            ExprKind::Field {
-                base,
-                field,
-                field_span,
-            } => {
-                // Check for Mmio.reg or Mmio.reg.bitfield
-                let base_ty = self.check_expr_raw(*base, None);
-                match base_ty {
-                    Ty::MmioBlock(block_idx) => {
-                        let block = &self.mmio_blocks[block_idx];
-                        let Some(&reg_idx) = block.reg_by_name.get(field) else {
-                            self.diags.error(
-                                "E0110",
-                                *field_span,
-                                format!(
-                                    "MMIO block '{}' has no register '{}'",
-                                    self.interner.resolve(block.name),
-                                    self.interner.resolve(*field)
-                                ),
-                            );
-                            return;
-                        };
-                        let reg = &block.regs[reg_idx];
-                        let reg_name = format!(
-                            "{}.{}",
-                            self.interner.resolve(block.name),
-                            self.interner.resolve(reg.name)
+        // Handle MMIO register / bitfield writes first
+        if let ExprKind::Field {
+            base,
+            field,
+            field_span,
+        } = &target_node.kind
+            && self.is_mmio_expr(*base)
+        {
+            let base_ty = self.check_expr_raw(*base, None);
+            match base_ty {
+                Ty::MmioBlock(block_idx) => {
+                    let block = &self.mmio_blocks[block_idx];
+                    let Some(&reg_idx) = block.reg_by_name.get(field) else {
+                        self.diags.error(
+                            "E0110",
+                            *field_span,
+                            format!(
+                                "MMIO block '{}' has no register '{}'",
+                                self.interner.resolve(block.name),
+                                self.interner.resolve(*field)
+                            ),
                         );
-                        if reg.access == MmioAccess::Ro {
+                        return;
+                    };
+                    let reg = &block.regs[reg_idx];
+                    let reg_name = format!(
+                        "{}.{}",
+                        self.interner.resolve(block.name),
+                        self.interner.resolve(reg.name)
+                    );
+                    if reg.access == MmioAccess::Ro {
+                        self.diags.error(
+                            "E0101",
+                            target_node.span,
+                            format!("cannot write read-only MMIO register '{reg_name}'"),
+                        );
+                        return;
+                    }
+                    if op != AssignOp::Assign && reg.access == MmioAccess::Wo {
+                        self.diags.error(
+                            "E0103",
+                            stmt_span,
+                            format!(
+                                "cannot perform read-modify-write on write-only MMIO register '{reg_name}'"
+                            ),
+                        );
+                        return;
+                    }
+                    let reg_ty = Ty::from_reg_width(reg.width);
+                    let addr = reg.addr;
+                    let width = reg.width;
+                    let val_ty = self.check_expr(value, Some(&reg_ty));
+                    self.expect_assignable(&reg_ty, &val_ty, self.ast.expr(value).span);
+                    self.assign_targets
+                        .insert(stmt_id, AssignTarget::MmioReg { addr, width });
+                    return;
+                }
+                Ty::MmioRegRef { block, reg } => {
+                    let b = &self.mmio_blocks[block];
+                    let r = &b.regs[reg];
+                    let reg_name = format!(
+                        "{}.{}",
+                        self.interner.resolve(b.name),
+                        self.interner.resolve(r.name)
+                    );
+                    let Some(&bf) = r.bitfields.get(field) else {
+                        self.diags.error(
+                            "E0111",
+                            *field_span,
+                            format!(
+                                "MMIO register '{reg_name}' has no bitfield '{}'",
+                                self.interner.resolve(*field)
+                            ),
+                        );
+                        return;
+                    };
+                    match r.access {
+                        MmioAccess::Ro => {
                             self.diags.error(
                                 "E0101",
                                 target_node.span,
-                                format!("cannot write read-only MMIO register '{reg_name}'"),
-                            );
-                            return;
-                        }
-                        if op != AssignOp::Assign && reg.access == MmioAccess::Wo {
-                            self.diags.error(
-                                "E0103",
-                                stmt_span,
                                 format!(
-                                    "cannot perform read-modify-write on write-only MMIO register '{reg_name}'"
-                                ),
-                            );
-                            return;
-                        }
-                        let reg_ty = Ty::from_reg_width(reg.width);
-                        let addr = reg.addr;
-                        let width = reg.width;
-                        let val_ty = self.check_expr(value, Some(&reg_ty));
-                        self.expect_assignable(&reg_ty, &val_ty, self.ast.expr(value).span);
-                        self.assign_targets
-                            .insert(stmt_id, AssignTarget::MmioReg { addr, width });
-                    }
-                    Ty::MmioRegRef { block, reg } => {
-                        let b = &self.mmio_blocks[block];
-                        let r = &b.regs[reg];
-                        let reg_name = format!(
-                            "{}.{}",
-                            self.interner.resolve(b.name),
-                            self.interner.resolve(r.name)
-                        );
-                        let Some(&bf) = r.bitfields.get(field) else {
-                            self.diags.error(
-                                "E0111",
-                                *field_span,
-                                format!(
-                                    "MMIO register '{reg_name}' has no bitfield '{}'",
+                                    "cannot write read-only MMIO register '{reg_name}.{}'",
                                     self.interner.resolve(*field)
                                 ),
                             );
                             return;
-                        };
-                        match r.access {
-                            MmioAccess::Ro => {
-                                self.diags.error(
-                                    "E0101",
+                        }
+                        MmioAccess::Wo => {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    "E0103",
                                     target_node.span,
                                     format!(
-                                        "cannot write read-only MMIO register '{reg_name}.{}'",
+                                        "cannot write bitfield '{reg_name}.{}' on write-only register",
                                         self.interner.resolve(*field)
                                     ),
-                                );
-                                return;
-                            }
-                            MmioAccess::Wo => {
-                                self.diags.push(
-                                    Diagnostic::error(
-                                        "E0103",
-                                        target_node.span,
-                                        format!(
-                                            "cannot write bitfield '{reg_name}.{}' on write-only register",
-                                            self.interner.resolve(*field)
-                                        ),
-                                    )
-                                    .with_note(
-                                        "bitfield updates require reading the register first; write the full register value instead",
-                                    ),
-                                );
-                                return;
-                            }
-                            MmioAccess::Rw | MmioAccess::W1c => {}
-                        }
-                        if op != AssignOp::Assign {
-                            self.diags.error(
-                                "E0112",
-                                stmt_span,
-                                "compound assignment is not supported on MMIO bitfields; use '='",
-                            );
-                            return;
-                        }
-                        let expected_ty = if bf.is_single_bit {
-                            Ty::Bool
-                        } else {
-                            Ty::from_reg_width(r.width)
-                        };
-                        let addr = r.addr;
-                        let width = r.width;
-                        let access = r.access;
-                        let val_ty = self.check_expr(value, Some(&expected_ty));
-                        self.expect_assignable(&expected_ty, &val_ty, self.ast.expr(value).span);
-                        self.assign_targets.insert(
-                            stmt_id,
-                            AssignTarget::MmioBitfield {
-                                addr,
-                                width,
-                                access,
-                                lo: bf.lo,
-                                hi: bf.hi,
-                                is_single_bit: bf.is_single_bit,
-                            },
-                        );
-                    }
-                    Ty::Struct(struct_idx) => {
-                        let ExprKind::Ident(var_sym) = self.ast.expr(*base).kind else {
-                            self.diags.error(
-                                "E0062",
-                                target_node.span,
-                                "struct field assignment requires a mutable local variable",
-                            );
-                            return;
-                        };
-                        let Some(info) = self.lookup_var(var_sym) else {
-                            return;
-                        };
-                        if !info.mutable {
-                            self.diags.error(
-                                "E0061",
-                                target_node.span,
-                                format!(
-                                    "cannot assign to field of immutable variable '{}' (declare with 'let mut')",
-                                    self.interner.resolve(var_sym)
-                                ),
-                            );
-                        }
-                        let st = &self.structs[struct_idx];
-                        let Some(&field_idx) = st.field_index.get(field) else {
-                            self.diags.error(
-                                "E0063",
-                                *field_span,
-                                format!(
-                                    "struct '{}' has no field '{}'",
-                                    self.interner.resolve(st.name),
-                                    self.interner.resolve(*field)
+                                )
+                                .with_note(
+                                    "bitfield updates require reading the register first; write the full register value instead",
                                 ),
                             );
                             return;
-                        };
-                        let field_ty = st.fields[field_idx].1.clone();
-                        let val_ty = self.check_expr(value, Some(&field_ty));
-                        self.expect_assignable(&field_ty, &val_ty, self.ast.expr(value).span);
-                        self.assign_targets.insert(
-                            stmt_id,
-                            AssignTarget::StructField {
-                                var: var_sym,
-                                struct_idx,
-                                field_idx,
-                                field_ty,
-                            },
+                        }
+                        MmioAccess::Rw | MmioAccess::W1c => {}
+                    }
+                    if op != AssignOp::Assign {
+                        self.diags.error(
+                            "E0112",
+                            stmt_span,
+                            "compound assignment is not supported on MMIO bitfields; use '='",
                         );
+                        return;
                     }
-                    _ => {
-                        self.diags
-                            .error("E0062", target_node.span, "invalid assignment target");
-                    }
+                    let expected_ty = if bf.is_single_bit {
+                        Ty::Bool
+                    } else {
+                        Ty::from_reg_width(r.width)
+                    };
+                    let addr = r.addr;
+                    let width = r.width;
+                    let access = r.access;
+                    let val_ty = self.check_expr(value, Some(&expected_ty));
+                    self.expect_assignable(&expected_ty, &val_ty, self.ast.expr(value).span);
+                    self.assign_targets.insert(
+                        stmt_id,
+                        AssignTarget::MmioBitfield {
+                            addr,
+                            width,
+                            access,
+                            lo: bf.lo,
+                            hi: bf.hi,
+                            is_single_bit: bf.is_single_bit,
+                        },
+                    );
+                    return;
                 }
-            }
-            ExprKind::Index { base, index } => {
-                let ExprKind::Ident(var_sym) = self.ast.expr(*base).kind else {
-                    self.diags.error(
-                        "E0062",
-                        target_node.span,
-                        "indexed assignment requires a mutable array variable",
-                    );
-                    return;
-                };
-                let Some(info) = self.lookup_var(var_sym) else {
-                    self.diags.error(
-                        "E0060",
-                        self.ast.expr(*base).span,
-                        format!("unknown variable '{}'", self.interner.resolve(var_sym)),
-                    );
-                    return;
-                };
-                let var_ty = info.ty.clone();
-                if !info.mutable {
-                    self.diags.error(
-                        "E0061",
-                        target_node.span,
-                        format!(
-                            "cannot assign into immutable array '{}' (declare with 'let mut')",
-                            self.interner.resolve(var_sym)
-                        ),
-                    );
-                }
-                let Ty::Array { elem, len } = var_ty else {
-                    self.diags.error(
-                        "E0062",
-                        target_node.span,
-                        format!("cannot assign by index into type '{}'", var_ty.display()),
-                    );
-                    return;
-                };
-                let idx_ty = self.check_expr(*index, Some(&Ty::Usize));
-                self.expect_assignable(&Ty::Usize, &idx_ty, self.ast.expr(*index).span);
-                let val_ty = self.check_expr(value, Some(&elem));
-                self.expect_assignable(&elem, &val_ty, self.ast.expr(value).span);
-                self.assign_targets.insert(
-                    stmt_id,
-                    AssignTarget::ArrayIndex {
-                        var: var_sym,
-                        index: *index,
-                        elem_ty: *elem,
-                        len,
-                    },
-                );
-            }
-            _ => {
-                self.diags
-                    .error("E0062", target_node.span, "invalid assignment target");
+                _ => {}
             }
         }
+
+        // General unified Place assignment (locals, static mut, *ptr, ptr.field, slice[i], nested fields/arrays)
+        let Some(place) = self.resolve_place(target, true) else {
+            self.check_expr(value, None);
+            return;
+        };
+        if let PlaceBase::Static(sid) = place.base {
+            self.record_static_write(sid);
+            if op != AssignOp::Assign {
+                self.record_static_read(sid);
+            }
+        }
+        let target_ty = place.ty.clone();
+        if op != AssignOp::Assign && !target_ty.is_int() && target_ty != Ty::Error {
+            self.diags.error(
+                "E0071",
+                stmt_span,
+                format!(
+                    "compound assignment requires integer target, found '{}'",
+                    target_ty.display()
+                ),
+            );
+        }
+        let val_ty = self.check_expr(value, Some(&target_ty));
+        self.expect_assignable(&target_ty, &val_ty, self.ast.expr(value).span);
+        self.assign_targets
+            .insert(stmt_id, AssignTarget::Place(place));
     }
 
     /// Type-check an expression in value position (decays `MmioRegRef` to a volatile read).
@@ -1623,6 +2975,10 @@ impl<'a> Checker<'a> {
             ExprKind::Ident(sym) => {
                 if let Some(v) = self.lookup_var(*sym) {
                     v.ty.clone()
+                } else if let Some(sid) = self.lookup_static(None, *sym) {
+                    self.record_static_read(sid);
+                    self.expr_res[id.0 as usize] = ExprResolution::Static(sid);
+                    self.statics[sid].ty.clone()
                 } else if let Some(target_mod) = self.resolve_ns_alias(*sym) {
                     Ty::Module(target_mod)
                 } else if let Some(block_idx) = self.lookup_mmio(None, *sym) {
@@ -1649,6 +3005,10 @@ impl<'a> Checker<'a> {
                     Ty::Module(target_mod) => {
                         if let Some(block_idx) = self.lookup_mmio(Some(target_mod), *field) {
                             Ty::MmioBlock(block_idx)
+                        } else if let Some(sid) = self.lookup_static(Some(target_mod), *field) {
+                            self.record_static_read(sid);
+                            self.expr_res[id.0 as usize] = ExprResolution::Static(sid);
+                            self.statics[sid].ty.clone()
                         } else if let Some((cty, cval)) =
                             self.lookup_const(Some(target_mod), *field)
                         {
@@ -1759,6 +3119,47 @@ impl<'a> Checker<'a> {
                             Ty::Error
                         }
                     }
+                    Ty::Ptr { elem, .. } => match *elem {
+                        Ty::Struct(struct_idx) => {
+                            let st = &self.structs[struct_idx];
+                            if let Some(&field_idx) = st.field_index.get(field) {
+                                self.expr_res[id.0 as usize] = ExprResolution::DerefStructField {
+                                    struct_idx,
+                                    field_idx,
+                                };
+                                self.expr_volatile[id.0 as usize] =
+                                    self.expr_volatile[base.0 as usize];
+                                st.fields[field_idx].1.clone()
+                            } else {
+                                self.diags.error(
+                                    "E0063",
+                                    *field_span,
+                                    format!(
+                                        "struct '{}' has no field '{}'",
+                                        self.interner.resolve(st.name),
+                                        self.interner.resolve(*field)
+                                    ),
+                                );
+                                Ty::Error
+                            }
+                        }
+                        Ty::Array { len, .. } if self.interner.resolve(*field) == "len" => {
+                            self.expr_res[id.0 as usize] = ExprResolution::ConstInt(len as u128);
+                            Ty::Usize
+                        }
+                        other => {
+                            self.diags.error(
+                                "E0063",
+                                *field_span,
+                                format!(
+                                    "type '*{}' has no field '{}'",
+                                    other.display(),
+                                    self.interner.resolve(*field)
+                                ),
+                            );
+                            Ty::Error
+                        }
+                    },
                     Ty::Error => Ty::Error,
                     other => {
                         self.diags.error(
@@ -1781,7 +3182,7 @@ impl<'a> Checker<'a> {
                 self.expr_volatile[id.0 as usize] =
                     self.expr_volatile[base.0 as usize] || self.expr_volatile[index.0 as usize];
                 match base_ty {
-                    Ty::Slice { elem, .. } | Ty::Array { elem, .. } => *elem,
+                    Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::Ptr { elem, .. } => *elem,
                     Ty::Error => Ty::Error,
                     other => {
                         self.diags.error(
@@ -1792,6 +3193,119 @@ impl<'a> Checker<'a> {
                         Ty::Error
                     }
                 }
+            }
+            ExprKind::Slice { base, start, end } => {
+                let mut any_vol = false;
+                let start_const = if let Some(s) = *start {
+                    let st = self.check_expr(s, Some(&Ty::Usize));
+                    self.expect_assignable(&Ty::Usize, &st, self.ast.expr(s).span);
+                    any_vol |= self.expr_volatile[s.0 as usize];
+                    self.eval_const_int(s, &Ty::Usize)
+                } else {
+                    Some(0)
+                };
+                let end_const = if let Some(e) = *end {
+                    let et = self.check_expr(e, Some(&Ty::Usize));
+                    self.expect_assignable(&Ty::Usize, &et, self.ast.expr(e).span);
+                    any_vol |= self.expr_volatile[e.0 as usize];
+                    self.eval_const_int(e, &Ty::Usize)
+                } else {
+                    None
+                };
+
+                let base_place = self.try_resolve_place_no_err(*base);
+                let base_ty = if let Some(ref p) = base_place {
+                    if let PlaceBase::Static(sid) = p.base {
+                        self.record_static_read(sid);
+                    }
+                    p.ty.clone()
+                } else {
+                    self.check_expr(*base, None)
+                };
+                any_vol |= self.expr_volatile[base.0 as usize];
+                self.expr_volatile[id.0 as usize] = any_vol;
+
+                match base_ty {
+                    Ty::Array { elem, len } => {
+                        let s_val = start_const;
+                        let e_val = end_const.or(Some(len as u128));
+                        if let Some(sv) = s_val
+                            && sv > len as u128
+                        {
+                            self.diags.error(
+                                "E0502",
+                                span,
+                                format!("slice start index {sv} exceeds array length {len}"),
+                            );
+                        }
+                        if let Some(ev) = e_val
+                            && ev > len as u128
+                        {
+                            self.diags.error(
+                                "E0502",
+                                span,
+                                format!("slice end index {ev} exceeds array length {len}"),
+                            );
+                        }
+                        if let (Some(sv), Some(ev)) = (s_val, e_val)
+                            && sv > ev
+                        {
+                            self.diags.error(
+                                "E0502",
+                                span,
+                                format!("slice start index {sv} exceeds end index {ev}"),
+                            );
+                        }
+                        let mutable = base_place.as_ref().map(|p| p.mutable).unwrap_or(false);
+                        let is_local_root =
+                            base_place.as_ref().map(|p| p.is_local_root).unwrap_or(true);
+                        if mutable
+                            && let Some(ref p) = base_place
+                            && let PlaceBase::Static(sid) = p.base
+                        {
+                            self.record_static_write(sid);
+                        }
+                        self.expr_res[id.0 as usize] = ExprResolution::Slice {
+                            base_place,
+                            elem_ty: (*elem).clone(),
+                            array_len: Some(len),
+                            is_local_root,
+                        };
+                        Ty::Slice { mutable, elem }
+                    }
+                    Ty::Slice { mutable, elem } => {
+                        if let (Some(sv), Some(ev)) = (start_const, end_const)
+                            && sv > ev
+                        {
+                            self.diags.error(
+                                "E0502",
+                                span,
+                                format!("slice start index {sv} exceeds end index {ev}"),
+                            );
+                        }
+                        self.expr_res[id.0 as usize] = ExprResolution::Slice {
+                            base_place: None,
+                            elem_ty: (*elem).clone(),
+                            array_len: None,
+                            is_local_root: false,
+                        };
+                        Ty::Slice { mutable, elem }
+                    }
+                    Ty::Error => Ty::Error,
+                    other => {
+                        self.diags.error(
+                            "E0064",
+                            span,
+                            format!("cannot slice type '{}'", other.display()),
+                        );
+                        Ty::Error
+                    }
+                }
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                let (resolved, res_ty) = self.check_match_expr(*scrutinee, arms, expected, span);
+                self.match_exprs.insert(id, resolved);
+                res_ty
             }
             ExprKind::Call {
                 callee,
@@ -1859,7 +3373,55 @@ impl<'a> Checker<'a> {
                         }
                         Ty::Bool
                     }
-                    UnaryOp::Neg | UnaryOp::BitNot => {
+                    UnaryOp::Neg => {
+                        if let ExprKind::IntLit(val) = self.ast.expr(*expr).kind {
+                            if let Some(exp) = expected.filter(|t| t.is_int() && **t != Ty::IntLit)
+                            {
+                                let bits = exp.int_bits().unwrap_or(64);
+                                if exp.is_signed() {
+                                    let max_neg = 1u128 << (bits - 1);
+                                    if val > max_neg {
+                                        self.diags.error(
+                                            "E0041",
+                                            span,
+                                            format!(
+                                                "integer literal -{val} does not fit in type '{}'",
+                                                exp.display()
+                                            ),
+                                        );
+                                    }
+                                    let mask = if bits == 64 {
+                                        u64::MAX as u128
+                                    } else {
+                                        (1u128 << bits) - 1
+                                    };
+                                    self.expr_types[expr.0 as usize] = exp.clone();
+                                    self.expr_res[id.0 as usize] =
+                                        ExprResolution::ConstInt(0u128.wrapping_sub(val) & mask);
+                                    exp.clone()
+                                } else {
+                                    self.check_expr(*expr, expected)
+                                }
+                            } else {
+                                self.expr_types[expr.0 as usize] = Ty::IntLit;
+                                Ty::IntLit
+                            }
+                        } else {
+                            let t = self.check_expr(*expr, expected);
+                            if !t.is_int() && t != Ty::Error {
+                                self.diags.error(
+                                    "E0068",
+                                    span,
+                                    format!(
+                                        "unary operator requires integer, found '{}'",
+                                        t.display()
+                                    ),
+                                );
+                            }
+                            t
+                        }
+                    }
+                    UnaryOp::BitNot => {
                         let t = self.check_expr(*expr, expected);
                         if !t.is_int() && t != Ty::Error {
                             self.diags.error(
@@ -1869,6 +3431,55 @@ impl<'a> Checker<'a> {
                             );
                         }
                         t
+                    }
+                    UnaryOp::Deref => {
+                        let t = self.check_expr(*expr, None);
+                        match t {
+                            Ty::Ptr { elem, .. } => *elem,
+                            Ty::Error => Ty::Error,
+                            other => {
+                                self.diags.error(
+                                    "E0064",
+                                    span,
+                                    format!(
+                                        "cannot dereference non-pointer type '{}'",
+                                        other.display()
+                                    ),
+                                );
+                                Ty::Error
+                            }
+                        }
+                    }
+                    UnaryOp::AddrOf | UnaryOp::AddrOfMut => {
+                        let req_mut = *op == UnaryOp::AddrOfMut;
+                        if self.is_mmio_expr(*expr) {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    "E0114",
+                                    span,
+                                    "cannot take pointer to MMIO block or register",
+                                )
+                                .with_note(
+                                    "raw pointers would bypass Mantle's volatile, width, and ro/wo/w1c MMIO guarantees",
+                                ),
+                            );
+                            Ty::Error
+                        } else if let Some(place) = self.resolve_place(*expr, req_mut) {
+                            if let PlaceBase::Static(sid) = place.base {
+                                self.record_static_read(sid);
+                                if req_mut {
+                                    self.record_static_write(sid);
+                                }
+                            }
+                            let elem_ty = place.ty.clone();
+                            self.expr_res[id.0 as usize] = ExprResolution::AddrOf(place);
+                            Ty::Ptr {
+                                mutable: req_mut,
+                                elem: Box::new(elem_ty),
+                            }
+                        } else {
+                            Ty::Error
+                        }
                     }
                 };
                 self.expr_volatile[id.0 as usize] = self.expr_volatile[expr.0 as usize];
@@ -1893,21 +3504,24 @@ impl<'a> Checker<'a> {
                         let rt =
                             self.check_expr(*rhs, if lt != Ty::IntLit { Some(&lt) } else { None });
                         let resolved = self.unify_numeric(&lt, &rt, *lhs, *rhs);
+                        let both_ptrs = matches!((&lt, &rt), (Ty::Ptr { .. }, Ty::Ptr { .. }));
                         if matches!(
                             op,
                             BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
                         ) && !resolved.is_int()
+                            && !both_ptrs
                             && resolved != Ty::Error
                         {
                             self.diags.error(
                                 "E0069",
                                 span,
                                 format!(
-                                    "ordering comparison requires integer operands, found '{}'",
+                                    "ordering comparison requires integer or pointer operands, found '{}'",
                                     resolved.display()
                                 ),
                             );
-                        } else if lt != rt
+                        } else if !both_ptrs
+                            && lt != rt
                             && lt != Ty::IntLit
                             && rt != Ty::IntLit
                             && lt != Ty::Error
@@ -1928,6 +3542,12 @@ impl<'a> Checker<'a> {
                     BinaryOp::Add
                     | BinaryOp::Sub
                     | BinaryOp::Mul
+                    | BinaryOp::WrapAdd
+                    | BinaryOp::WrapSub
+                    | BinaryOp::WrapMul
+                    | BinaryOp::SatAdd
+                    | BinaryOp::SatSub
+                    | BinaryOp::SatMul
                     | BinaryOp::Div
                     | BinaryOp::Rem
                     | BinaryOp::BitAnd
@@ -1965,12 +3585,28 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Cast { expr, ty } => {
                 let target = self.resolve_type(*ty);
-                let src_ty = self.check_expr(*expr, None);
+                let hint = if target.is_int()
+                    && matches!(
+                        &self.ast.expr(*expr).kind,
+                        ExprKind::IntLit(_)
+                            | ExprKind::Unary {
+                                op: UnaryOp::Neg,
+                                ..
+                            }
+                    ) {
+                    Some(&target)
+                } else {
+                    None
+                };
+                let src_ty = self.check_expr(*expr, hint);
                 self.expr_volatile[id.0 as usize] = self.expr_volatile[expr.0 as usize];
-                let valid =
+                let scalar_cast =
                     (src_ty.is_int() || src_ty == Ty::Bool || matches!(src_ty, Ty::Enum(_)))
                         && (target.is_int() || target == Ty::Bool || matches!(target, Ty::Enum(_)));
-                if !valid && src_ty != Ty::Error && target != Ty::Error {
+                let ptr_cast = matches!(&src_ty, Ty::Ptr { .. })
+                    && (matches!(&target, Ty::Ptr { .. }) || target.is_int())
+                    || (src_ty.is_int() && matches!(&target, Ty::Ptr { .. }));
+                if !scalar_cast && !ptr_cast && src_ty != Ty::Error && target != Ty::Error {
                     self.diags.error(
                         "E0072",
                         span,
@@ -2206,6 +3842,35 @@ impl<'a> Checker<'a> {
         if *actual == Ty::IntLit && expected.is_int() {
             return;
         }
+        // Safe mut -> const widening for pointers and slices
+        if let (
+            Ty::Ptr {
+                mutable: false,
+                elem: exp_e,
+            },
+            Ty::Ptr {
+                mutable: true,
+                elem: act_e,
+            },
+        ) = (expected, actual)
+            && exp_e == act_e
+        {
+            return;
+        }
+        if let (
+            Ty::Slice {
+                mutable: false,
+                elem: exp_e,
+            },
+            Ty::Slice {
+                mutable: true,
+                elem: act_e,
+            },
+        ) = (expected, actual)
+            && exp_e == act_e
+        {
+            return;
+        }
         self.diags.error(
             "E0073",
             span,
@@ -2312,6 +3977,459 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn check_match_stmt(
+        &mut self,
+        scrutinee: ExprId,
+        arms: &[MatchArm],
+        ret_ty: &Ty,
+        span: Span,
+    ) -> (ResolvedMatch, bool) {
+        let resolved = self.check_match_patterns(scrutinee, arms, span);
+        let mut all_diverge = !arms.is_empty();
+        for arm in arms {
+            self.push_scope();
+            let arm_div = match &arm.body {
+                MatchBody::Expr(e) => self.check_expr(*e, None) == Ty::Never,
+                MatchBody::Block { stmts, tail } => {
+                    let s_div = self.check_block(stmts, ret_ty);
+                    let t_div = tail
+                        .map(|t| self.check_expr(t, None) == Ty::Never)
+                        .unwrap_or(false);
+                    s_div || t_div
+                }
+            };
+            self.pop_scope();
+            if !arm_div {
+                all_diverge = false;
+            }
+        }
+        (resolved, all_diverge)
+    }
+
+    fn check_match_expr(
+        &mut self,
+        scrutinee: ExprId,
+        arms: &[MatchArm],
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> (ResolvedMatch, Ty) {
+        let resolved = self.check_match_patterns(scrutinee, arms, span);
+        let ret_ty = self.current_ret_ty.clone();
+        let mut unified: Option<Ty> = expected.cloned();
+        let mut arm_exprs: Vec<ExprId> = Vec::new();
+        let mut any_non_diverging = false;
+
+        for arm in arms {
+            self.push_scope();
+            let arm_ty = match &arm.body {
+                MatchBody::Expr(e) => {
+                    arm_exprs.push(*e);
+                    self.check_expr(*e, unified.as_ref())
+                }
+                MatchBody::Block { stmts, tail } => {
+                    let s_div = self.check_block(stmts, &ret_ty);
+                    match tail {
+                        Some(t) => {
+                            arm_exprs.push(*t);
+                            self.check_expr(*t, unified.as_ref())
+                        }
+                        None => {
+                            if s_div {
+                                Ty::Never
+                            } else {
+                                Ty::Unit
+                            }
+                        }
+                    }
+                }
+            };
+            self.pop_scope();
+
+            if arm_ty != Ty::Never {
+                any_non_diverging = true;
+                match &unified {
+                    None => {
+                        if arm_ty != Ty::IntLit && arm_ty != Ty::Error {
+                            unified = Some(arm_ty.clone());
+                        }
+                    }
+                    Some(exp) => {
+                        self.expect_assignable(exp, &arm_ty, arm.span);
+                    }
+                }
+            }
+        }
+
+        let final_ty = if !any_non_diverging {
+            Ty::Never
+        } else {
+            let t = unified.unwrap_or(Ty::U64);
+            // Resolve any untyped IntLit arm expressions to final_ty
+            for e in arm_exprs {
+                if self.expr_types[e.0 as usize] == Ty::IntLit && t.is_int() {
+                    self.expr_types[e.0 as usize] = t.clone();
+                }
+            }
+            t
+        };
+
+        (resolved, final_ty)
+    }
+
+    fn check_match_patterns(
+        &mut self,
+        scrutinee: ExprId,
+        arms: &[MatchArm],
+        span: Span,
+    ) -> ResolvedMatch {
+        let mut scrut_ty = self.check_expr(scrutinee, None);
+        if scrut_ty == Ty::IntLit {
+            scrut_ty = Ty::U64;
+            self.expr_types[scrutinee.0 as usize] = Ty::U64;
+        }
+        let valid_scrut = matches!(scrut_ty, Ty::Enum(_) | Ty::Bool | Ty::Error)
+            || (scrut_ty.is_int() && scrut_ty != Ty::IntLit);
+        if !valid_scrut {
+            self.diags.error(
+                "E0090",
+                self.ast.expr(scrutinee).span,
+                format!(
+                    "'match' scrutinee must be an enum, 'bool', or integer, found '{}'",
+                    scrut_ty.display()
+                ),
+            );
+            return ResolvedMatch {
+                scrutinee_ty: scrut_ty,
+                arms: arms
+                    .iter()
+                    .map(|_| ResolvedMatchArm {
+                        patterns: Vec::new(),
+                    })
+                    .collect(),
+            };
+        }
+
+        let mut resolved_arms = Vec::with_capacity(arms.len());
+        let mut seen_wildcard = false;
+        let mut covered_enum: HashSet<u128> = HashSet::new();
+        let mut covered_bool = [false, false];
+        let mut covered_intervals: Vec<(i128, i128)> = Vec::new();
+
+        let int_bounds = ty_int_bounds(&scrut_ty);
+
+        for arm in arms {
+            let mut r_pats = Vec::with_capacity(arm.patterns.len());
+            for pat in &arm.patterns {
+                let pspan = match pat {
+                    Pattern::Wildcard(s)
+                    | Pattern::IntLit(_, s)
+                    | Pattern::BoolLit(_, s)
+                    | Pattern::EnumVariant { span: s, .. }
+                    | Pattern::Range { span: s, .. } => *s,
+                };
+                if seen_wildcard {
+                    self.diags.error(
+                        "E0092",
+                        pspan,
+                        "unreachable match pattern (already covered by earlier '_' wildcard)",
+                    );
+                }
+
+                match pat {
+                    Pattern::Wildcard(_) => {
+                        let already_full = match &scrut_ty {
+                            Ty::Bool => covered_bool[0] && covered_bool[1],
+                            Ty::Enum(idx) => {
+                                let total = self.enums[*idx].variants.len();
+                                total > 0 && covered_enum.len() >= total
+                            }
+                            _ => int_bounds
+                                .map(|(lo, hi)| intervals_cover(&covered_intervals, lo, hi))
+                                .unwrap_or(false),
+                        };
+                        if already_full && !seen_wildcard {
+                            self.diags.error(
+                                "E0092",
+                                pspan,
+                                "unreachable '_' wildcard pattern (all possible values already covered)",
+                            );
+                        }
+                        seen_wildcard = true;
+                        r_pats.push(ResolvedPattern::Wildcard);
+                    }
+                    Pattern::BoolLit(b, _) => {
+                        if scrut_ty != Ty::Bool && scrut_ty != Ty::Error {
+                            self.diags.error(
+                                "E0093",
+                                pspan,
+                                format!(
+                                    "boolean pattern does not match scrutinee type '{}'",
+                                    scrut_ty.display()
+                                ),
+                            );
+                        } else {
+                            let idx = usize::from(*b);
+                            if covered_bool[idx] && !seen_wildcard {
+                                self.diags.error(
+                                    "E0092",
+                                    pspan,
+                                    format!("duplicate match pattern '{b}'"),
+                                );
+                            }
+                            covered_bool[idx] = true;
+                        }
+                        r_pats.push(ResolvedPattern::Value(u128::from(*b)));
+                    }
+                    Pattern::EnumVariant {
+                        ns,
+                        base,
+                        base_span,
+                        member,
+                        member_span,
+                        ..
+                    } => {
+                        let target_mod = match ns {
+                            Some((ns_sym, ns_span)) => match self.resolve_ns_alias(*ns_sym) {
+                                Some(m) => Some(m),
+                                None => {
+                                    self.diags.error(
+                                        "E0081",
+                                        *ns_span,
+                                        format!(
+                                            "unknown import namespace '{}'",
+                                            self.interner.resolve(*ns_sym)
+                                        ),
+                                    );
+                                    continue;
+                                }
+                            },
+                            None => None,
+                        };
+                        let Some(found_idx) = self.lookup_enum(target_mod, *base) else {
+                            self.diags.error(
+                                "E0074",
+                                *base_span,
+                                format!("unknown enum '{}'", self.interner.resolve(*base)),
+                            );
+                            continue;
+                        };
+                        if let Ty::Enum(exp_idx) = scrut_ty
+                            && found_idx != exp_idx
+                        {
+                            self.diags.error(
+                                "E0093",
+                                pspan,
+                                format!(
+                                    "pattern enum '{}' does not match scrutinee type '{}'",
+                                    self.interner.resolve(self.enums[found_idx].name),
+                                    self.interner.resolve(self.enums[exp_idx].name)
+                                ),
+                            );
+                            continue;
+                        } else if !matches!(scrut_ty, Ty::Enum(_) | Ty::Error) {
+                            self.diags.error(
+                                "E0093",
+                                pspan,
+                                format!(
+                                    "enum pattern does not match scrutinee type '{}'",
+                                    scrut_ty.display()
+                                ),
+                            );
+                            continue;
+                        }
+                        let en = &self.enums[found_idx];
+                        let Some(&val) = en.variants.get(member) else {
+                            self.diags.error(
+                                "E0075",
+                                *member_span,
+                                format!(
+                                    "enum '{}' has no variant '{}'",
+                                    self.interner.resolve(en.name),
+                                    self.interner.resolve(*member)
+                                ),
+                            );
+                            continue;
+                        };
+                        if !covered_enum.insert(val) && !seen_wildcard {
+                            self.diags.error(
+                                "E0092",
+                                pspan,
+                                format!(
+                                    "duplicate match pattern '{}::{}'",
+                                    self.interner.resolve(en.name),
+                                    self.interner.resolve(*member)
+                                ),
+                            );
+                        }
+                        r_pats.push(ResolvedPattern::Value(val));
+                    }
+                    Pattern::IntLit(pi, _) => {
+                        let Some((min_v, max_v)) = int_bounds else {
+                            if scrut_ty != Ty::Error {
+                                self.diags.error(
+                                    "E0093",
+                                    pspan,
+                                    format!(
+                                        "integer pattern does not match scrutinee type '{}'",
+                                        scrut_ty.display()
+                                    ),
+                                );
+                            }
+                            continue;
+                        };
+                        let Some(val_i128) = pat_int_to_i128(*pi, min_v, max_v) else {
+                            self.diags.error(
+                                "E0041",
+                                pspan,
+                                format!(
+                                    "pattern value does not fit in type '{}'",
+                                    scrut_ty.display()
+                                ),
+                            );
+                            continue;
+                        };
+                        if intervals_cover(&covered_intervals, val_i128, val_i128) && !seen_wildcard
+                        {
+                            self.diags.error(
+                                "E0092",
+                                pspan,
+                                format!("unreachable/duplicate match pattern '{val_i128}'"),
+                            );
+                        }
+                        insert_interval(&mut covered_intervals, val_i128, val_i128);
+                        r_pats.push(ResolvedPattern::Value(i128_to_raw_bits(
+                            val_i128, &scrut_ty,
+                        )));
+                    }
+                    Pattern::Range { lo, hi, .. } => {
+                        let Some((min_v, max_v)) = int_bounds else {
+                            if scrut_ty != Ty::Error {
+                                self.diags.error(
+                                    "E0093",
+                                    pspan,
+                                    format!(
+                                        "range pattern requires integer scrutinee, found '{}'",
+                                        scrut_ty.display()
+                                    ),
+                                );
+                            }
+                            continue;
+                        };
+                        let Some(lo_i) = pat_int_to_i128(*lo, min_v, max_v) else {
+                            self.diags.error(
+                                "E0041",
+                                pspan,
+                                format!(
+                                    "range start does not fit in type '{}'",
+                                    scrut_ty.display()
+                                ),
+                            );
+                            continue;
+                        };
+                        let Some(hi_i) = pat_int_to_i128(*hi, min_v, max_v) else {
+                            self.diags.error(
+                                "E0041",
+                                pspan,
+                                format!("range end does not fit in type '{}'", scrut_ty.display()),
+                            );
+                            continue;
+                        };
+                        if lo_i > hi_i {
+                            self.diags.error(
+                                "E0093",
+                                pspan,
+                                format!("empty match range '{lo_i}..={hi_i}' (start > end)"),
+                            );
+                            continue;
+                        }
+                        if intervals_cover(&covered_intervals, lo_i, hi_i) && !seen_wildcard {
+                            self.diags.error(
+                                "E0092",
+                                pspan,
+                                format!("unreachable match range '{lo_i}..={hi_i}'"),
+                            );
+                        }
+                        insert_interval(&mut covered_intervals, lo_i, hi_i);
+                        r_pats.push(ResolvedPattern::Range {
+                            lo: lo_i,
+                            hi: hi_i,
+                            signed: scrut_ty.is_signed(),
+                        });
+                    }
+                }
+            }
+            resolved_arms.push(ResolvedMatchArm { patterns: r_pats });
+        }
+
+        // Exhaustiveness check
+        if !seen_wildcard && scrut_ty != Ty::Error {
+            match &scrut_ty {
+                Ty::Bool => {
+                    let mut missing = Vec::new();
+                    if !covered_bool[0] {
+                        missing.push("false");
+                    }
+                    if !covered_bool[1] {
+                        missing.push("true");
+                    }
+                    if !missing.is_empty() {
+                        self.diags.error(
+                            "E0091",
+                            span,
+                            format!(
+                                "non-exhaustive match on 'bool': missing {}",
+                                missing.join(", ")
+                            ),
+                        );
+                    }
+                }
+                Ty::Enum(idx) => {
+                    let en = &self.enums[*idx];
+                    let ename = self.interner.resolve(en.name);
+                    let mut missing: Vec<String> = en
+                        .variants
+                        .iter()
+                        .filter(|(_, val)| !covered_enum.contains(val))
+                        .map(|(v_sym, _)| format!("{ename}::{}", self.interner.resolve(*v_sym)))
+                        .collect();
+                    missing.sort();
+                    if !missing.is_empty() {
+                        self.diags.error(
+                            "E0091",
+                            span,
+                            format!(
+                                "non-exhaustive match on enum '{ename}': missing {}",
+                                missing.join(", ")
+                            ),
+                        );
+                    }
+                }
+                _ => {
+                    if let Some((min_v, max_v)) = int_bounds
+                        && !intervals_cover(&covered_intervals, min_v, max_v)
+                    {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E0091",
+                                span,
+                                format!(
+                                    "non-exhaustive match on integer type '{}'",
+                                    scrut_ty.display()
+                                ),
+                            )
+                            .with_note("add a '_' wildcard arm to handle remaining values"),
+                        );
+                    }
+                }
+            }
+        }
+
+        ResolvedMatch {
+            scrutinee_ty: scrut_ty,
+            arms: resolved_arms,
+        }
+    }
+
     fn expr_reads_volatile(&self, id: ExprId) -> bool {
         if self.expr_volatile[id.0 as usize] {
             return true;
@@ -2334,6 +4452,20 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Index { base, index } => {
                 self.expr_reads_volatile(*base) || self.expr_reads_volatile(*index)
+            }
+            ExprKind::Slice { base, start, end } => {
+                self.expr_reads_volatile(*base)
+                    || start.map(|s| self.expr_reads_volatile(s)).unwrap_or(false)
+                    || end.map(|e| self.expr_reads_volatile(e)).unwrap_or(false)
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.expr_reads_volatile(*scrutinee)
+                    || arms.iter().any(|a| match &a.body {
+                        MatchBody::Expr(e) => self.expr_reads_volatile(*e),
+                        MatchBody::Block { tail, .. } => {
+                            tail.map(|t| self.expr_reads_volatile(t)).unwrap_or(false)
+                        }
+                    })
             }
             ExprKind::Field { base, .. } => self.expr_reads_volatile(*base),
             _ => false,
@@ -2441,6 +4573,74 @@ impl<'a> Checker<'a> {
     }
 }
 
+fn ty_int_bounds(ty: &Ty) -> Option<(i128, i128)> {
+    Some(match ty {
+        Ty::U8 => (0, u8::MAX as i128),
+        Ty::U16 => (0, u16::MAX as i128),
+        Ty::U32 => (0, u32::MAX as i128),
+        Ty::U64 | Ty::Usize => (0, u64::MAX as i128),
+        Ty::I8 => (i8::MIN as i128, i8::MAX as i128),
+        Ty::I16 => (i16::MIN as i128, i16::MAX as i128),
+        Ty::I32 => (i32::MIN as i128, i32::MAX as i128),
+        Ty::I64 | Ty::Isize => (i64::MIN as i128, i64::MAX as i128),
+        _ => return None,
+    })
+}
+
+fn pat_int_to_i128(pi: PatInt, min_v: i128, max_v: i128) -> Option<i128> {
+    let val = if pi.neg {
+        if min_v >= 0 {
+            return None;
+        }
+        if pi.val > min_v.unsigned_abs() {
+            return None;
+        }
+        -(pi.val as i128)
+    } else {
+        if pi.val > max_v as u128 {
+            return None;
+        }
+        pi.val as i128
+    };
+    if val < min_v || val > max_v {
+        None
+    } else {
+        Some(val)
+    }
+}
+
+fn i128_to_raw_bits(val: i128, ty: &Ty) -> u128 {
+    let bits = ty.int_bits().unwrap_or(64);
+    let mask = if bits == 64 {
+        u64::MAX as u128
+    } else {
+        (1u128 << bits) - 1
+    };
+    (val as u128) & mask
+}
+
+fn insert_interval(intervals: &mut Vec<(i128, i128)>, lo: i128, hi: i128) {
+    intervals.push((lo, hi));
+    intervals.sort_unstable_by_key(|&(a, _)| a);
+    let mut merged: Vec<(i128, i128)> = Vec::with_capacity(intervals.len());
+    for (a, b) in intervals.drain(..) {
+        if let Some(last) = merged.last_mut()
+            && a <= last.1.saturating_add(1)
+        {
+            if b > last.1 {
+                last.1 = b;
+            }
+            continue;
+        }
+        merged.push((a, b));
+    }
+    *intervals = merged;
+}
+
+fn intervals_cover(intervals: &[(i128, i128)], lo: i128, hi: i128) -> bool {
+    intervals.iter().any(|&(a, b)| a <= lo && b >= hi)
+}
+
 fn block_has_break(ast: &Ast, stmts: &[StmtId]) -> bool {
     for &s in stmts {
         match &ast.stmt(s).kind {
@@ -2454,6 +4654,14 @@ fn block_has_break(ast: &Ast, stmts: &[StmtId]) -> bool {
                     .as_ref()
                     .map(|eb| block_has_break(ast, eb))
                     .unwrap_or(false) =>
+            {
+                return true;
+            }
+            StmtKind::Match { arms, .. }
+                if arms.iter().any(|a| match &a.body {
+                    MatchBody::Block { stmts, .. } => block_has_break(ast, stmts),
+                    MatchBody::Expr(_) => false,
+                }) =>
             {
                 return true;
             }

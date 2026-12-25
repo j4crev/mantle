@@ -64,7 +64,7 @@ fn uart_puts(s: []const u8) {
 @entry
 @naked
 fn _start() -> ! {
-    asm("la sp, __stack_top; tail kmain" : : : "noreturn");
+    asm("la sp, __stack_top; tail kmain", options(noreturn));
 }
 
 fn kmain() -> ! {
@@ -92,7 +92,7 @@ Source files use the `.mantle` extension.
 ### 3.1 Primitive & Compound Types
 | Category | Types | Notes |
 |---|---|---|
-| Unsigned ints | `u8`, `u16`, `u32`, `u64`, `usize` | Fixed width; two's-complement arithmetic, no hidden overflow traps |
+| Unsigned ints | `u8`, `u16`, `u32`, `u64`, `usize` | Fixed width; `+`/`-`/`*`/`/`/`%` trap via `@llvm.trap()` on overflow/div-by-zero; explicit `+%`/`-%`/`*%` wrap and `+|`/`-|`/`*|` saturate |
 | Signed ints | `i8`, `i16`, `i32`, `i64`, `isize` | Explicit `as` casts only (no implicit widening/narrowing) |
 | Core scalars | `bool`, `()`, `!` | `!` is the diverging (never) type |
 | Slices | `[]const T`, `[]T` | Fat pointer `{ ptr: *const T, len: usize }`; string literals have type `[]const u8` in `.rodata` |
@@ -160,13 +160,14 @@ Semantics & static guarantees:
 ### 3.4 Inline Assembly
 
 ```rust
-asm("la sp, __stack_top; tail kmain" : : : "noreturn");
+asm("la sp, __stack_top; tail kmain", options(noreturn));
+asm("csrr {val}, mstatus", val = out(reg) status);
+asm("addi {x}, {x}, {k}", x = inout(reg) acc, k = in(imm) 4, clobber("memory"));
 asm("wfi");
 ```
 
-- Always treated as side-effecting (`sideeffect`) in LLVM IR so the optimizer never deletes hardware barrier/sleep instructions like `wfi`.
-- Supports options `"noreturn"` (allows use in `-> !` functions without trailing `unreachable` errors) and `"nomem"`.
-- In v1, string-template `asm("...")` with optional clobbers/options covers startup, `wfi`, CSR access, and fences; typed input/output operand bindings follow immediately as needed.
+- Always treated as side-effecting (`sideeffect`) in LLVM IR unless `options(pure)` is set, so the optimizer never deletes hardware barrier/sleep instructions like `wfi`.
+- Supports named `{placeholder}` operands (`out(reg)` early-clobber by default, `lateout(reg)`, `inout(reg)`, `in(reg)`, `in(imm)`), `clobber(...)`, and `options(noreturn, nomem, pure)` with compile-time placeholder and type validation.
 
 ### 3.5 Attributes & Bare-Metal Effects
 
@@ -207,7 +208,7 @@ Bare-metal stack overflows silently corrupt memory. Mantle combats this in two s
 1. **Compile-time call-graph check (v1):**
    - Build the static call graph rooted at `@entry` (and future `@irq` handlers).
    - Detect any cycle (direct or mutual recursion) and emit a diagnostic unless the user explicitly annotates `@allow(recursion)` (or `@allow(recursion; max_depth = N)` for bounded recursion).
-2. **Exact worst-case stack-depth verification (v1.1 / Milestone 4):**
+2. **Exact worst-case stack-depth verification:**
    - Pass `-fstack-size-section` (via LLVM function attributes / `clang` codegen flags) so the object file contains a `.stack_sizes` section with exact machine frame sizes per function.
    - Sum the heaviest path through the call graph (`max_path_bytes`) and fail the build if `max_path_bytes > layout.stack_size` (with a clear call-chain trace showing each function's frame bytes).
 
@@ -355,41 +356,35 @@ Diagnostics include file, line/column, underlined source snippet, and concrete f
 
 ---
 
-## 8. Implementation Milestones
+## 8. Roadmap
 
-### Milestone 0 — Toolchain & Project Scaffold *(Done)*
-- Initialize Cargo crate, CLI argument parsing (`check` / `build` / `run`), diagnostic renderer.
-- Verify external tools (`clang`, `ld.lld`, `qemu-system-riscv64`) with clear actionable error messages if any is missing.
+The core compiler, static safety passes, `.stack_sizes` / zero-runtime-call audits, multi-file namespaced imports, `@irq` handlers, `.bin`/`.hex` output, multi-arch board profiles, `mantle svd` importer, and core firmware primitives (`static`/`static mut` globals, pointers + sub-slicing with `@llvm.trap()` dynamic bounds, exhaustive `match` → LLVM `switch`, and named inline `asm` operands) are implemented. The next milestones focus on making Mantle a daily-driver firmware language for real hardware:
 
-### Milestone 1 — Frontend & Static Safety Checks *(Done)*
-- Zero-copy lexer, arena-indexed parser, and type checker covering v1 core (`mmio`, `fn`, `wait`, `for` over slices, `while`, `loop`, `if`/`else`, `asm`, primitive types, string literals, attributes).
-- Static checks:
-  - MMIO access modes (`ro`/`wo`/`rw`/`w1c`), width/alignment, bitfield range validation.
-  - `wait` volatile-dependency enforcement.
-  - `@entry`, `@naked`, `@no_fp`, `@irq_safe` enforcement.
-  - Static call-graph cycle detection (`@allow(recursion[; max_depth = N])`).
-- Comprehensive unit test suite (valid programs + compile-fail diagnostics).
+### 1. Compile-Time Main-vs-IRQ Shared State Safety
+- Leverage Mantle's existing `@irq` / `@irq_safe` call-graph tracking and per-function `static` read/write sets to statically prevent data races between main execution and interrupt handlers—without requiring a borrow checker.
+- Reject unsynchronized access to mutable globals shared across main and `@irq` contexts unless guarded by atomics or an explicit compiler-checked critical-section block.
 
-### Milestone 2 — MIR, LLVM `.ll` Codegen & Linker Generation *(Done)*
-- Lower typed HIR into Mantle IR (MIR) with explicit basic blocks and typed volatile MMIO ops.
-- Emit valid `riscv64-unknown-none-elf` textual LLVM IR (`.ll`) with `nobuiltin` hygiene.
-- Generate `link.ld` for `riscv64-qemu-virt` placing `.text.entry` at `0x8000_0000` and exporting `__stack_top`.
+### 2. Reusable Drivers: Parameterized `mmio` & Register Arrays
+- Allow `mmio` definitions to act as reusable register-block templates instantiated at multiple base addresses (or passed as driver handles) so a single UART/SPI/timer driver can serve multiple peripheral instances.
+- Support indexed register arrays within `mmio` blocks (e.g., PLIC priority tables, DMA channel banks, GPIO ports) with static bounds and stride/alignment checks.
 
-### Milestone 3 — v1 Vertical Slice: Boot Hello UART in QEMU *(Done)*
-- Compile `examples/hello_uart.mantle` through `mantle run examples/hello_uart.mantle`.
-- Boot in `qemu-system-riscv64` (`virt`, `-bios none`), verify exact `"hello from mantle\n"` UART output and clean exit code `0` via `Power.finisher = 0x5555`.
-- Add automated end-to-end integration test.
+### 3. Preemptive Interrupt Stack-Budget Accounting
+- Upgrade `.stack_sizes` verification from checking `@entry` and `@irq` roots independently (`max(entry, irq)`) to computing true preemptive worst-case depth (`worst_main_path + worst_irq_path`).
+- Account for hardware trap-frame pushes and optional nested interrupt priority levels so stack budgets remain sound under real interrupt preemption.
 
-### Milestone 4 — Static Safety Depth & Polish *(Done)*
-- Exact stack-depth budget check by combining Mantle's static call graph with LLVM `.stack_sizes` ELF data.
-- Post-link ELF symbol audit verifying zero hidden runtime calls.
-- Structs, enums, fixed arrays, `w1c` bitfield write lowering, explicit `import "path.mantle";`, and `mantle.toml` multi-file project support.
-- Benchmark compile latency and `-O2` vs `-Oz` binary size.
+### 4. Turnkey Multi-Arch Boot & Vector Tables (Cortex-M4 & AArch64)
+- Add declarative interrupt vector table generation (`.vectors`) and automatic `.data` copy / `.bss` zeroing startup support for Flash-based MCUs like `arm-cortex-m4`.
+- Tailor `mantle run` QEMU launch arguments per board profile (e.g., Cortex-M4 `lm3s6965evb`/`mps2-an385` without `-bios none`) so `riscv64-qemu-virt`, `aarch64-qemu-virt`, and `arm-cortex-m4` all boot out of the box.
 
-### Milestone 5 — Firmware Ergonomics & Ecosystem Expansion *(Done)*
-- **`mantle build --format <elf|bin|hex>`:** Emit raw flat binary (`.bin`) and Intel HEX (`.hex`) flash images directly from the linked ELF64/ELF32 segments without requiring a manual `objcopy` step.
-- **Namespaced imports:** Support `import uart from "drivers/uart.mantle";` enabling `uart.puts(...)`, `uart.Uart0.thr = c`, and qualified types/constants alongside flat `import "path.mantle";`.
-- **Bounded hardware polling (`wait <cond> or <timeout> { ... }`):** Timeout-bounded `wait` loops that execute a recovery block if a hardware bit never asserts within `<timeout>` iterations (preserving volatile-dependency enforcement).
-- **First-class `@irq` handlers:** Enforce `@irq_safe` + `() -> ()` and lower to hardware interrupt calling conventions (e.g., RISC-V `"interrupt"="machine"` emitting full register save/restore + `mret`).
-- **Additional board profiles:** Add `aarch64-qemu-virt` and `arm-cortex-m4` (`thumbv7em-none-eabi`) board profiles with tailored linker scripts and codegen flags.
-- **SVD → `mmio` generator (`mantle svd <file.svd>`):** Pure-Rust CMSIS-SVD XML importer emitting idiomatic Mantle `mmio` register & bitfield blocks directly from vendor microcontroller descriptions.
+### 5. Bare-Metal Testing & Diagnostics (`mantle test`, DWARF/GDB, and `mantle size`)
+- Add `mantle test` to compile and run `@test` functions headlessly in QEMU with per-test pass/fail reporting.
+- Emit DWARF debug metadata (`-g`) and support `mantle run --gdb` (launching QEMU with `-s -S`) for source-level debugging.
+- Add `mantle size` to display Flash/RAM section breakdowns alongside a call-graph stack-frame tree.
+
+### 6. DMA, Volatile Pointers, and Linker Symbol Access
+- Provide typed access to linker-exported symbols (`__bss_start`, `__data_load`, `__stack_top`, etc.) directly from Mantle code.
+- Support explicit volatile pointer/slice operations for DMA descriptor rings and shared hardware buffers outside fixed `mmio` blocks.
+
+### 7. Editor Tooling (`mantle lsp`, `mantle fmt`) & Reference Firmware Examples
+- Build a lightweight, zero-dependency LSP (`mantle lsp`) and formatter (`mantle fmt`) reusing Mantle's fast frontend for inline diagnostics, go-to-definition, and hardware-aware hover info (computed MMIO addresses, bitfield ranges, and stack frame sizes).
+- Expand `examples/` beyond `hello_uart.mantle` with real-world reference firmware—such as an interrupt-driven UART shell, a timer-IRQ cooperative scheduler, and turnkey AArch64 / Cortex-M4 boot demos.

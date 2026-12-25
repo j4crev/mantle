@@ -87,9 +87,21 @@ pub enum Item {
     Mmio(MmioDecl),
     Fn(FnDecl),
     Const(ConstDecl),
+    Static(StaticDecl),
     Struct(StructDecl),
     Enum(EnumDecl),
     Import(ImportDecl),
+}
+
+#[derive(Debug, Clone)]
+pub struct StaticDecl {
+    pub attrs: Vec<Attr>,
+    pub mutable: bool,
+    pub name: SymbolId,
+    pub name_span: Span,
+    pub ty: TypeId,
+    pub init: ExprId,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -311,9 +323,75 @@ pub enum AssignOp {
     Assign,
     AddAssign,
     SubAssign,
+    MulAssign,
+    WrapAddAssign,
+    WrapSubAssign,
+    WrapMulAssign,
+    SatAddAssign,
+    SatSubAssign,
+    SatMulAssign,
     BitAndAssign,
     BitOrAssign,
     BitXorAssign,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsmOperandKind {
+    InReg,
+    InImm,
+    OutReg,
+    LateOutReg,
+    InOutReg,
+}
+
+#[derive(Debug, Clone)]
+pub struct AsmOperand {
+    pub name: Option<(SymbolId, Span)>,
+    pub kind: AsmOperandKind,
+    pub expr: ExprId,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PatInt {
+    pub neg: bool,
+    pub val: u128,
+}
+
+#[derive(Debug, Clone)]
+pub enum Pattern {
+    Wildcard(Span),
+    IntLit(PatInt, Span),
+    BoolLit(bool, Span),
+    EnumVariant {
+        ns: Option<(SymbolId, Span)>,
+        base: SymbolId,
+        base_span: Span,
+        member: SymbolId,
+        member_span: Span,
+        span: Span,
+    },
+    Range {
+        lo: PatInt,
+        hi: PatInt,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum MatchBody {
+    Expr(ExprId),
+    Block {
+        stmts: Vec<StmtId>,
+        tail: Option<ExprId>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct MatchArm {
+    pub patterns: Vec<Pattern>,
+    pub body: MatchBody,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -341,6 +419,10 @@ pub enum StmtKind {
         then_body: Vec<StmtId>,
         else_body: Option<Vec<StmtId>>,
     },
+    Match {
+        scrutinee: ExprId,
+        arms: Vec<MatchArm>,
+    },
     While {
         cond: ExprId,
         body: Vec<StmtId>,
@@ -358,7 +440,9 @@ pub enum StmtKind {
     Continue,
     Asm {
         template: String,
-        options: Vec<String>,
+        operands: Vec<AsmOperand>,
+        clobbers: Vec<(String, Span)>,
+        options: Vec<(String, Span)>,
     },
 }
 
@@ -373,6 +457,9 @@ pub enum UnaryOp {
     Not,
     Neg,
     BitNot,
+    Deref,
+    AddrOf,
+    AddrOfMut,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -380,6 +467,12 @@ pub enum BinaryOp {
     Add,
     Sub,
     Mul,
+    WrapAdd,
+    WrapSub,
+    WrapMul,
+    SatAdd,
+    SatSub,
+    SatMul,
     Div,
     Rem,
     BitAnd,
@@ -411,6 +504,15 @@ pub enum ExprKind {
     Index {
         base: ExprId,
         index: ExprId,
+    },
+    Slice {
+        base: ExprId,
+        start: Option<ExprId>,
+        end: Option<ExprId>,
+    },
+    Match {
+        scrutinee: ExprId,
+        arms: Vec<MatchArm>,
     },
     Call {
         callee: SymbolId,

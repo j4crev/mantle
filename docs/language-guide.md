@@ -11,7 +11,11 @@ This guide covers the Mantle syntax and semantics implemented in the current com
 - **Signed integers:** `i8`, `i16`, `i32`, `i64`, `isize`
 - **Core scalars:** `bool`, `()` (unit), `!` (never / diverging)
 
-Arithmetic uses deterministic two's-complement wrap with no hidden panic runtime calls. Implicit widening or narrowing is rejected; convert explicitly with `as`:
+Arithmetic operators (`+`, `-`, `*`, `+=`, `-=`, `*=`, unary `-`) trap via `@llvm.trap()` (single hardware trap instruction, zero runtime calls) on integer overflow, as do `/` and `%` on division by zero or signed `INT_MIN / -1`. Use explicit wrapping or saturating operators when wrap-around or clamping is intended:
+- **Wrapping (two's-complement):** `+%`, `-%`, `*%`, `+%=`, `-%=`, `*%=` (e.g., timer deltas `now -% start` or ring-buffer indices)
+- **Saturating (clamped to min/max):** `+|`, `-|`, `*|`, `+|=`, `-|=`, `*|=`, e.g., PWM duty cycles or sensor counters
+
+Implicit widening or narrowing is rejected; convert explicitly with `as`:
 
 ```rust
 let byte: u8 = (value & 0xff) as u8;
@@ -20,10 +24,17 @@ let wide: u64 = byte as u64;
 
 Untyped integer literals (`42`, `0x1000_0000`, `0b1010_0101`, `0o755`, `'A'`, `'\n'`) coerce to their contextual integer type and are range-checked against it.
 
-### Slices & String Literals
-- Slices: `[]const T` and `[]T`, represented as `{ ptr, len: usize }`.
+### Slices, Sub-Slicing & String Literals
+- Slices: `[]const T` and `[]T`, represented as `{ ptr, len: usize }`. Mutable slices (`[]T`) implicitly widen to `[]const T` when passed to read-only parameters.
 - String literals (`"hello from mantle\n"`) have type `[]const u8` stored in `.rodata` (no implicit NUL terminator).
-- Access length with `s.len`, index with `s[i]`, or iterate with `for b in s { ... }`.
+- Access length with `s.len`, index with `s[i]`, iterate with `for b in s { ... }`, and sub-slice arrays or slices with `buf[lo..hi]`, `buf[..hi]`, `buf[lo..]`, or `buf[..]`.
+- Literal sub-slice bounds against `[T; N]` are checked at compile time (`E0502`); dynamic out-of-bounds slices trap via `@llvm.trap()` (single target trap instruction, zero runtime calls).
+
+### Pointers (`*const T`, `*T`)
+- Take addresses with `&place` (`*const T`) and `&mut place` (`*T`, requires mutable base); dereference with `*p`.
+- Mutable pointers (`*T`) implicitly widen to `*const T`. Auto-deref field access (`p.field`) works on `*Struct` and `*const Struct`, and element indexing (`p[i]`) works on `*T` / `*const T`.
+- Pointer casts use explicit `as` (`*T` ↔ `*U`, `*T` / `*const T` ↔ `usize`).
+- Taking `&` of an `mmio` block or register is a compile error (`E0114`), and directly returning `&local` or `local[..]` is rejected (`E0501`).
 
 ### Fixed-Size Arrays (`[T; N]`)
 Fixed-size stack arrays have compile-time length `N >= 1`:
@@ -85,12 +96,21 @@ fn code(m: Mode) -> u8 {
 }
 ```
 
-### Constants (`const`)
-Top-level integer constants:
+### Constants (`const`) & Statics (`static` / `static mut`)
+Top-level compile-time integer constants (`const`) and fixed-address globals (`static` in `.rodata`, `static mut` in `.data` or `.bss`):
 
 ```rust
 const UART_BAUD_DIV: u16 = 3;
+
+static LUT: [u8; 4] = ['0', '1', '2', '3'];          // .rodata
+static mut TICKS: u64 = 0;                          // .bss (zeroinitializer)
+@section(".dma")
+static mut RING: [u8; 256] = [0; 256];              // custom section, 0 bytes in image
 ```
+
+- `static` initializers must be compile-time constant expressions (zero runtime `.init_array` constructors).
+- All-zero `static mut` initializers emit LLVM `zeroinitializer` so `ld.lld` places them in `.bss`.
+- Optional `@section(".name")` and `@no_mangle` attributes are supported on `static` declarations.
 
 ---
 
@@ -134,9 +154,29 @@ mmio Irq at 0x2000_0000 {
 
 ---
 
-## 3. Control Flow & `wait`
+## 3. Control Flow, `match`, & `wait`
 
-Standard statements: `let`, `let mut`, `if` / `else if` / `else`, `while`, `for x in slice_or_array`, `loop`, `break`, `continue`, `return`, and compound assignments (`+=`, `-=`, `&=`, `|=`, `^=`).
+Standard statements: `let`, `let mut`, `if` / `else if` / `else`, `match`, `while`, `for x in slice_or_array`, `loop`, `break`, `continue`, `return`, and compound assignments (`+=`, `-=`, `&=`, `|=`, `^=`).
+
+### Exhaustive `match`
+`match` works as both a statement and an expression on enums, `bool`, and integers, supporting OR patterns (`|`), inclusive ranges (`lo..=hi`), and wildcards (`_`):
+
+```rust
+let kind: u8 = match byte {
+    '0'..='9' => 1,
+    'a'..='z' | 'A'..='Z' => 2,
+    _ => 0,
+};
+
+match mode {
+    Mode::Off => return,
+    Mode::Read | Mode::Write => handle(mode),
+    Mode::Flush => { flush_fifo(); }
+}
+```
+
+- Missing enum variants, uncovered integer/bool cases (`E0091`), and duplicate/unreachable patterns (`E0092`) are compile errors.
+- Lowers to native LLVM `switch` (jump tables / binary search), with compact range guards for wide integer ranges.
 
 ### Hardware Polling with `wait`
 Use `wait <cond>;` to busy-wait on a hardware condition without empty `{}` braces, or `wait <cond> or <max_iters> { ... }` to bound the poll loop and run a recovery block on timeout:
@@ -167,18 +207,27 @@ Logical negation `!` works normally in any boolean expression (e.g. `wait !Dev.s
 @entry
 @naked
 fn _start() -> ! {
-    asm("la sp, __stack_top; tail kmain" : : : "noreturn");
+    asm("la sp, __stack_top; tail kmain", options(noreturn));
 }
 
-fn halt() -> ! {
-    loop {
-        asm("wfi");
-    }
+fn read_hart_id() -> u64 {
+    let mut hart: u64 = 0;
+    asm("csrr {h}, mhartid", h = out(reg) hart);
+    return hart;
+}
+
+fn atomic_add(x: u64) -> u64 {
+    let mut acc: u64 = x;
+    asm("addi {a}, {a}, {k}", a = inout(reg) acc, k = in(imm) 4, clobber("memory"));
+    return acc;
 }
 ```
 
-- `asm(...)` always lowers with `sideeffect` so the optimizer never deletes barriers or `wfi`.
-- Pass `"noreturn"` in the options section when control never returns past the instruction (required in `@entry` / `-> !` trampolines).
+- Named `{placeholder}` operands map cleanly to CPU registers and are validated at compile time (`E0313` for unknown placeholders, `E0312` for non-constant `in(imm)`):
+  - `out(reg)` defaults to **early-clobber** (`=&r`) to prevent silent output/input register aliasing; use `lateout(reg)` for `"=r"`.
+  - `inout(reg)` reads and writes the same register; `in(reg)` passes a register value; `in(imm)` passes a compile-time constant immediate.
+- Use `clobber("memory", ...)` for memory/register clobbers and `options(noreturn, nomem, pure)` for control-flow/memory options (`sideeffect` is emitted by default unless `pure` is set).
+- `@naked` functions may only contain operand-free `asm(...)` statements (`E0301`).
 
 ---
 

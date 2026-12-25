@@ -25,7 +25,7 @@ fn uart_puts(s: []const u8) {
 @entry
 @naked
 fn _start() -> ! {
-    asm("la sp, __stack_top; tail kmain" : : : "noreturn");
+    asm("la sp, __stack_top; tail kmain", options(noreturn));
 }
 
 fn kmain() -> ! {

@@ -15,6 +15,7 @@ Enforced at compile time:
 - **`E0106` (Misaligned register):** `(base + offset) % width_bytes != 0` is rejected so hardware never sees unaligned MMIO bus transactions.
 - **`E0107` (Overlapping offset conflict):** Two registers at the same offset are only permitted if one is `ro` and the other is `wo`.
 - **`E0109` (Bitfield out of range):** `bit k` requires `k < width_bits`; `bits lo..=hi` requires `lo <= hi < width_bits`.
+- **`E0114` (No raw pointers to MMIO):** Taking `&` or `&mut` of an `mmio` block or register is rejected so raw pointers can never bypass `ro`/`wo`/`w1c` or exact-width volatile guarantees.
 
 ### Why `w1c` (Write-1-to-Clear) Is First-Class
 Interrupt status registers on real hardware clear latched flags when software writes `1` to a bit. A naive C read-modify-write (`*IRQ_STATUS |= (1 << 3)`) accidentally writes `1` back to *every other pending interrupt bit*, silently dropping interrupts.
@@ -33,7 +34,12 @@ In Mantle, writing a bitfield on a `w1c` register (`Irq.status.tx_done = true;`)
 
 ## 3. Effect Tracking & Structural Attributes
 
-- **`E0301` (`@naked`):** A `@naked` function must contain only `asm(...)` statements and emits zero `alloca` or frame setup in LLVM IR.
+- **`E0301` (`@naked`):** A `@naked` function must contain only operand-free `asm(...)` statements and emits zero `alloca` or frame setup in LLVM IR.
+- **`E0310`–`E0313` (Typed inline `asm` validation):** Validates options, clobbers, scalar/pointer operand types, mutable output targets, compile-time constant `in(imm)` operands, and `{placeholder}` names at compile time; `out(reg)` defaults to early-clobber (`=&r`).
+- **`E0501` (No dangling stack returns):** Returning `&local`, `&mut local`, or `local_arr[lo..hi]` directly from a function is rejected at compile time.
+- **`E0502` (Sub-slice bounds):** Literal slice bounds against `[T; N]` are checked at compile time; dynamic out-of-bounds slices trap via `@llvm.trap()` (single hardware trap instruction, zero runtime calls).
+- **Checked-by-default integer arithmetic:** `+`, `-`, `*`, unary `-`, `/`, and `%` trap via `@llvm.trap()` on overflow, divide-by-zero, or signed `INT_MIN / -1` (zero runtime calls). Intentional wrap-around uses `+%`/`-%`/`*%` (`+%=`/`-%=`/`*%=`) and clamping uses `+|`/`-|`/`*|` (`+|=`/`-|=`/`*|=`).
+- **`E0091` / `E0092` (Exhaustive `match`):** Missing enum variants or uncovered cases and unreachable/duplicate patterns are compile errors.
 - **`E0302` (`@entry`):** At most one `@entry` per program; must take zero parameters and return `!`. Automatically placed in `.text.entry` at the start of RAM/Flash.
 - **`E0303` (Effect propagation):**
   - `@irq` and `@irq_safe` imply `@no_fp` and `@no_alloc`.

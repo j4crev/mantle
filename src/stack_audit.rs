@@ -262,8 +262,9 @@ fn compute_stack_usage(
                             callees.push(callee.clone());
                         }
                     }
-                    MirStmt::Asm { template, .. } => {
-                        for tok in template
+                    MirStmt::Asm(asm) => {
+                        for tok in asm
+                            .raw_template
                             .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
                             .filter(|s| !s.is_empty())
                         {

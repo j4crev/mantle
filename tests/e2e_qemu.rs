@@ -97,7 +97,7 @@ fn sum_up_to(n: u64) -> u64 {
 @entry
 @naked
 fn _start() -> ! {
-    asm("la sp, __stack_top; tail kmain" : : : "noreturn");
+    asm("la sp, __stack_top; tail kmain", options(noreturn));
 }
 
 @no_fp
@@ -173,7 +173,7 @@ fn uart_puts(s: []const u8) {
 @entry
 @naked
 fn _start() -> ! {
-    asm("la sp, __stack_top; tail kmain" : : : "noreturn");
+    asm("la sp, __stack_top; tail kmain", options(noreturn));
 }
 
 fn kmain() -> ! {
@@ -250,7 +250,7 @@ fn heavy() -> u8 {
 @entry
 @naked
 fn _start() -> ! {
-    asm("la sp, __stack_top; tail kmain" : : : "noreturn");
+    asm("la sp, __stack_top; tail kmain", options(noreturn));
 }
 
 fn kmain() -> ! {
@@ -370,7 +370,7 @@ mmio Power at 0x0010_0000 {
 @entry
 @naked
 fn _start() -> ! {
-    asm("la sp, __stack_top; tail kmain" : : : "noreturn");
+    asm("la sp, __stack_top; tail kmain", options(noreturn));
 }
 
 fn kmain() -> ! {
@@ -516,7 +516,7 @@ mmio Power at 0x0010_0000 {
 @entry
 @naked
 fn _start() -> ! {
-    asm("la sp, __stack_top; tail kmain" : : : "noreturn");
+    asm("la sp, __stack_top; tail kmain", options(noreturn));
 }
 
 fn kmain() -> ! {
@@ -594,7 +594,7 @@ fn rx_poll_times_out() -> bool {
 @entry
 @naked
 fn _start() -> ! {
-    asm("la sp, __stack_top; tail kmain" : : : "noreturn");
+    asm("la sp, __stack_top; tail kmain", options(noreturn));
 }
 
 fn kmain() -> ! {
@@ -707,6 +707,309 @@ fn _start() -> ! {
     let hex = fs::read_to_string(&cm4.artifact_path).unwrap();
     assert!(hex.starts_with(":020000040800F2\n"));
     assert!(hex.ends_with(":00000001FF\n"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_static_pointers_match_slice_and_named_asm_in_qemu() {
+    let dir = temp_build_dir("core_primitives");
+    let src_path = dir.join("primitives.mantle");
+    fs::write(
+        &src_path,
+        r#"
+mmio Uart0 at 0x1000_0000 {
+    thr: wo u8 @ 0x00,
+    lsr: ro u8 @ 0x05 { tx_empty: bit 5 },
+}
+
+mmio Power at 0x0010_0000 {
+    finisher: wo u32 @ 0x00,
+}
+
+enum Tag: u8 {
+    Digit,
+    Lower,
+    Other,
+}
+
+struct RingBuf {
+    len: usize,
+    buf: [u8; 32],
+}
+
+static DIGITS: [u8; 10] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
+static mut SEED: u64 = 10;
+static mut RING: RingBuf = RingBuf { len: 0, buf: [0; 32] };
+
+fn putc(c: u8) {
+    wait Uart0.lsr.tx_empty;
+    Uart0.thr = c;
+}
+
+fn puts(s: []const u8) {
+    for b in s {
+        putc(b);
+    }
+}
+
+@allow(recursion; max_depth = 20)
+fn put_dec(n: u64) {
+    if n >= 10 {
+        put_dec(n / 10);
+    }
+    putc(DIGITS[(n % 10) as usize]);
+}
+
+fn ring_push(r: *RingBuf, c: u8) {
+    r.buf[r.len] = c;
+    r.len += 1;
+}
+
+fn classify(c: u8) -> Tag {
+    return match c {
+        '0'..='9' => Tag::Digit,
+        'a'..='z' => Tag::Lower,
+        _ => Tag::Other,
+    };
+}
+
+fn tag_char(t: Tag) -> u8 {
+    return match t {
+        Tag::Digit => 'D',
+        Tag::Lower => 'L',
+        Tag::Other => 'O',
+    };
+}
+
+fn bucket(v: u64) -> u64 {
+    return match v {
+        0 => 0,
+        1..=5 => 1,
+        100..=500 => {
+            let bonus: u64 = 42;
+            bonus
+        }
+        _ => 99,
+    };
+}
+
+@entry
+@naked
+fn _start() -> ! {
+    asm("la sp, __stack_top; tail kmain", options(noreturn));
+}
+
+fn kmain() -> ! {
+    // 1. Static mut + pointer driver + auto-deref + sub-slicing
+    let r: *RingBuf = &mut RING;
+    ring_push(r, 'o');
+    ring_push(r, 'k');
+    ring_push(r, ':');
+    let msg: []const u8 = RING.buf[0..RING.len];
+    puts(msg);
+
+    // 2. Pointer deref + ptr <-> usize round-trip
+    let p_seed: *u64 = &mut SEED;
+    let addr: usize = p_seed as usize;
+    let p_back: *u64 = addr as *u64;
+    *p_back += 5;
+    put_dec(SEED);
+    putc(' ');
+
+    // 3. Exhaustive match (enum + ranges + large range)
+    putc(tag_char(classify('7')));
+    putc(tag_char(classify('m')));
+    putc(tag_char(classify('!')));
+    putc(' ');
+    put_dec(bucket(250));
+    putc(' ');
+
+    // 4. Named inline asm: out(reg) CSR read, in(reg)+in(imm)+lateout(reg), inout(reg)+clobber("memory")
+    let mut hart: u64 = 99;
+    asm("csrr {h}, mhartid", h = out(reg) hart);
+    let mut sum: u64 = 0;
+    asm("addi {dst}, {src}, {k}", dst = lateout(reg) sum, src = in(reg) SEED, k = in(imm) 7);
+    asm("addi {x}, {x}, {k}", x = inout(reg) sum, k = in(imm) 3, clobber("memory"));
+    put_dec(hart);
+    putc('/');
+    put_dec(sum);
+    putc('\n');
+
+    Power.finisher = 0x5555;
+    loop {
+        asm("wfi");
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("build"),
+        ..CompileOptions::default()
+    };
+
+    let built = build_file(&src_path, &opts).expect("core_primitives build failed");
+    let res = qemu::run_captured(&opts.board, &built.elf_path, Duration::from_secs(10))
+        .expect("qemu run failed");
+    assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+    assert_eq!(res.stdout, "ok:15 DLO 42 0/25\n");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_cortex_m4_statics_ptrs_and_match_build() {
+    let dir = temp_build_dir("cm4_primitives");
+    let src_path = dir.join("cm4_prim.mantle");
+    fs::write(
+        &src_path,
+        r#"
+enum State: u8 { Idle, Active }
+
+static mut STATE: State = State::Idle;
+static mut BUF: [u8; 16] = [0; 16];
+
+@entry
+fn _start() -> ! {
+    let p: *State = &mut STATE;
+    let addr: usize = p as usize;
+    let p2: *State = addr as *State;
+    *p2 = State::Active;
+    let s: []u8 = BUF[0..4];
+    s[0] = match STATE {
+        State::Idle => 0,
+        State::Active => 1,
+    };
+    loop {
+        asm("wfi");
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let opts = CompileOptions {
+        board: BoardProfile::arm_cortex_m4(),
+        opt: OptLevel::Oz,
+        build_dir: dir.join("build"),
+        ..CompileOptions::default()
+    };
+
+    let built = build_file(&src_path, &opts).expect("cm4 primitives build failed");
+    assert!(built.audit.text_bytes > 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_overflow_trap_wrapping_and_saturating_in_qemu() {
+    let dir = temp_build_dir("checked_math");
+    let src_path = dir.join("checked_math.mantle");
+    fs::write(
+        &src_path,
+        r#"
+mmio Uart0 at 0x1000_0000 {
+    thr: wo u8 @ 0x00,
+    lsr: ro u8 @ 0x05 { tx_empty: bit 5 },
+}
+
+mmio Power at 0x0010_0000 {
+    finisher: wo u32 @ 0x00,
+}
+
+static mut VAL_U8: u8 = 255;
+
+@irq_safe
+fn putc(c: u8) {
+    wait Uart0.lsr.tx_empty;
+    Uart0.thr = c;
+}
+
+@irq_safe
+fn puts(s: []const u8) {
+    for b in s {
+        putc(b);
+    }
+}
+
+@irq
+fn trap_handler() {
+    let mut cause: u64 = 0;
+    asm("csrr {c}, mcause", c = out(reg) cause);
+    if cause == 2 {
+        puts("trap=ok\n");
+    } else {
+        puts("trap=bad\n");
+    }
+    Power.finisher = 0x5555;
+    loop {
+        asm("wfi");
+    }
+}
+
+@entry
+@naked
+fn _start() -> ! {
+    asm("la sp, __stack_top; tail kmain", options(noreturn));
+}
+
+fn kmain() -> ! {
+    // 1. Wrapping arithmetic (+%, -%, *%, +%=, -%=, *%=)
+    let mut w: u8 = 255;
+    w +%= 2; // 1
+    w -%= 3; // 254
+    w *%= 2; // 252
+    let w2: u8 = (0 as u8) -% 1; // 255
+    if w == 252 && w2 == 255 {
+        puts("wrap=ok ");
+    } else {
+        puts("wrap=fail ");
+    }
+
+    // 2. Saturating arithmetic (+|, -|, *|, +|=, -|=, *|=)
+    let mut su: u8 = 250;
+    su +|= 20; // 255
+    let su2: u8 = (3 as u8) -| 10; // 0
+    let su3: u8 = (100 as u8) *| 5; // 255
+    let mut si: i8 = -100;
+    si -|= 50; // -128
+    let si2: i8 = (-20 as i8) *| 10; // -128
+    let si3: i8 = (20 as i8) *| 10; // 127
+    if su == 255 && su2 == 0 && su3 == 255 && si == -128 && si2 == -128 && si3 == 127 {
+        puts("sat=ok ");
+    } else {
+        puts("sat=fail ");
+    }
+
+    // 3. Install trap_handler in mtvec and trigger a checked u8 overflow (`255 + 1`)
+    asm("la t0, trap_handler; csrw mtvec, t0", clobber("t0"));
+    let boom: u8 = VAL_U8 + 1;
+    // Should never reach here!
+    putc(boom);
+    Power.finisher = 0x3333;
+    loop {
+        asm("wfi");
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("build"),
+        ..CompileOptions::default()
+    };
+
+    let built = build_file(&src_path, &opts).expect("checked_math build failed");
+    let res = qemu::run_captured(&opts.board, &built.elf_path, Duration::from_secs(10))
+        .expect("qemu run failed");
+    assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+    assert_eq!(res.stdout, "wrap=ok sat=ok trap=ok\n");
 
     let _ = fs::remove_dir_all(&dir);
 }

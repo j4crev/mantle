@@ -15,8 +15,8 @@ Local CLI workflow once built (`cargo build --release`):
 
 ## Core Documentation
 
-- [Language Guide (`docs/language-guide.md`)](docs/language-guide.md): Types, `mmio` blocks (`ro`/`wo`/`rw`/`w1c` + bitfields), `wait`, `@packed`/`@repr(C)` structs, backed enums, fixed arrays `[T; N]`, inline `asm`, attributes, explicit `import "rel/path.mantle";`, and `mantle.toml`.
-- [Bare-Metal Safety & Audits (`docs/bare-metal-safety.md`)](docs/bare-metal-safety.md): Error codes (`E0101`–`E0401`), `w1c` write semantics, `wait` volatile-dependency checking, `@allow(recursion; max_depth = N)`, `.stack_sizes` budget verification, and zero-hidden-runtime-call ELF auditing.
+- [Language Guide (`docs/language-guide.md`)](docs/language-guide.md): Types, `mmio` blocks (`ro`/`wo`/`rw`/`w1c` + bitfields), `wait`, `static`/`static mut` globals, pointers & sub-slicing, exhaustive `match`, `@packed`/`@repr(C)` structs, backed enums, fixed arrays `[T; N]`, named inline `asm`, attributes, explicit `import "rel/path.mantle";`, and `mantle.toml`.
+- [Bare-Metal Safety & Audits (`docs/bare-metal-safety.md`)](docs/bare-metal-safety.md): Error codes (`E0091`–`E0502`), `w1c` write semantics, `wait` volatile-dependency checking, `&mmio` and stack-return guards, `@allow(recursion; max_depth = N)`, `.stack_sizes` budget verification, and zero-hidden-runtime-call ELF auditing.
 - [Architecture & Design (`DESIGN.md`)](DESIGN.md): Compiler pipeline, MIR/LLVM lowering design, linker layout guarantees, and roadmap.
 - [Examples (`examples/README.md`)](examples/README.md): Flagship `examples/hello_uart.mantle` and disassembly recipes.
 

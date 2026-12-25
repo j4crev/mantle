@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fmt::Write;
 
 use crate::ast::{BinaryOp, RegWidth, UnaryOp};
@@ -56,6 +57,77 @@ pub fn emit_llvm_ir(program: &MirProgram, target_triple: &str, ptr_bits: u8) -> 
         writeln!(out).unwrap();
     }
 
+    // Emit static globals (.rodata / .data / .bss)
+    for st in &program.statics {
+        let kind = if st.mutable { "global" } else { "constant" };
+        let lt = llvm_ty(&st.ty, program, ptr_bits);
+        let init_str = emit_mir_const(&st.init, &st.ty, program, ptr_bits);
+        let sec = match &st.section {
+            Some(s) => format!(", section \"{s}\""),
+            None => String::new(),
+        };
+        writeln!(out, "@{} = dso_local {kind} {lt} {init_str}{sec}", st.name).unwrap();
+    }
+    if !program.statics.is_empty() {
+        writeln!(out).unwrap();
+    }
+
+    let mut uses_trap = false;
+    let mut overflow_intrinsics: BTreeSet<(String, String)> = BTreeSet::new(); // (name, llvm_ty)
+    let mut sat_intrinsics: BTreeSet<(String, String)> = BTreeSet::new();
+
+    for f in &program.functions {
+        for b in &f.blocks {
+            for s in &b.stmts {
+                match s {
+                    MirStmt::Trap => uses_trap = true,
+                    MirStmt::CheckedArith { op, ty, .. } => {
+                        let lt = llvm_ty(ty, program, ptr_bits);
+                        let name = overflow_intrinsic_name(*op, ty.is_signed(), &lt);
+                        overflow_intrinsics.insert((name, lt));
+                    }
+                    MirStmt::Assign(_, Rvalue::Binary { op, lhs, .. }) => {
+                        let op_ty = lhs.ty();
+                        let lt = llvm_ty(&op_ty, program, ptr_bits);
+                        match op {
+                            BinaryOp::SatAdd => {
+                                let pfx = if op_ty.is_signed() { "sadd" } else { "uadd" };
+                                sat_intrinsics.insert((format!("llvm.{pfx}.sat.{lt}"), lt));
+                            }
+                            BinaryOp::SatSub => {
+                                let pfx = if op_ty.is_signed() { "ssub" } else { "usub" };
+                                sat_intrinsics.insert((format!("llvm.{pfx}.sat.{lt}"), lt));
+                            }
+                            BinaryOp::SatMul => {
+                                let name = overflow_intrinsic_name(
+                                    MirOverflowOp::Mul,
+                                    op_ty.is_signed(),
+                                    &lt,
+                                );
+                                overflow_intrinsics.insert((name, lt));
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if uses_trap {
+        writeln!(out, "declare void @llvm.trap() #5").unwrap();
+    }
+    for (name, lt) in &overflow_intrinsics {
+        writeln!(out, "declare {{ {lt}, i1 }} @{name}({lt}, {lt}) #6").unwrap();
+    }
+    for (name, lt) in &sat_intrinsics {
+        writeln!(out, "declare {lt} @{name}({lt}, {lt}) #6").unwrap();
+    }
+    if uses_trap || !overflow_intrinsics.is_empty() || !sat_intrinsics.is_empty() {
+        writeln!(out).unwrap();
+    }
+
     for func in &program.functions {
         emit_function(&mut out, program, func, ptr_bits, is_riscv);
         writeln!(out).unwrap();
@@ -77,6 +149,12 @@ pub fn emit_llvm_ir(program: &MirProgram, target_triple: &str, ptr_bits: u8) -> 
         .unwrap();
     } else {
         writeln!(out, "attributes #4 = {{ nounwind nobuiltin }}").unwrap();
+    }
+    if uses_trap {
+        writeln!(out, "attributes #5 = {{ cold noreturn nounwind }}").unwrap();
+    }
+    if !overflow_intrinsics.is_empty() || !sat_intrinsics.is_empty() {
+        writeln!(out, "attributes #6 = {{ nocallback nofree nosync nounwind speculatable willreturn memory(none) }}").unwrap();
     }
 
     out
@@ -169,12 +247,18 @@ impl<'a> FnEmitter<'a> {
             writeln!(self.out, "bb0:").unwrap();
             for bb in &self.func.blocks {
                 for stmt in &bb.stmts {
-                    if let MirStmt::Asm { template, noreturn } = stmt {
-                        let esc = escape_llvm_asm(template);
-                        let attr = if *noreturn { "#2" } else { "#3" };
+                    if let MirStmt::Asm(asm) = stmt {
+                        let esc = escape_llvm_asm(&asm.llvm_template);
+                        let clob = asm
+                            .clobbers
+                            .iter()
+                            .map(|c| format!("~{{{c}}}"))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let attr = if asm.noreturn { "#2" } else { "#3" };
                         writeln!(
                             self.out,
-                            "  call void asm sideeffect \"{esc}\", \"\"() {attr}"
+                            "  call void asm sideeffect \"{esc}\", \"{clob}\"() {attr}"
                         )
                         .unwrap();
                     }
@@ -234,7 +318,7 @@ impl<'a> FnEmitter<'a> {
                     other => other,
                 };
                 // Mask to bit-width so negative / large literals format cleanly.
-                let bits = eff_ty.int_bits().unwrap_or(64);
+                let bits = eff_ty.int_bits_for(self.ptr_bits).unwrap_or(64);
                 let masked = if bits == 64 {
                     *v as u64
                 } else {
@@ -268,6 +352,80 @@ impl<'a> FnEmitter<'a> {
         }
     }
 
+    fn emit_place_ptr(&mut self, place: &MirPlace) -> String {
+        let mut cur = match &place.base {
+            MirPlaceBase::Local(lid) => format!("%l{}", lid.0),
+            MirPlaceBase::Static(sid) => format!("@{}", self.program.statics[*sid].name),
+            MirPlaceBase::Ptr(op) => self.emit_operand(op),
+        };
+        for proj in &place.projs {
+            match proj {
+                MirProj::Field {
+                    struct_idx,
+                    field_idx,
+                    ..
+                } => {
+                    let st_name = &self.program.structs[*struct_idx].name;
+                    let next = self.next_tmp();
+                    writeln!(
+                        self.out,
+                        "  {next} = getelementptr inbounds %struct.{st_name}, ptr {cur}, i32 0, i32 {field_idx}"
+                    )
+                    .unwrap();
+                    cur = next;
+                }
+                MirProj::ArrayIndex {
+                    elem_ty,
+                    len,
+                    index,
+                } => {
+                    let idx = self.emit_operand(index);
+                    let elt = llvm_ty(elem_ty, self.program, self.ptr_bits);
+                    let next = self.next_tmp();
+                    writeln!(
+                        self.out,
+                        "  {next} = getelementptr inbounds [{len} x {elt}], ptr {cur}, {} 0, {} {idx}",
+                        self.ptr_int(),
+                        self.ptr_int()
+                    )
+                    .unwrap();
+                    cur = next;
+                }
+                MirProj::SliceIndex { elem_ty, index } => {
+                    let s = self.next_tmp();
+                    let base_ptr = self.next_tmp();
+                    let idx = self.emit_operand(index);
+                    let elt = llvm_ty(elem_ty, self.program, self.ptr_bits);
+                    let next = self.next_tmp();
+                    writeln!(self.out, "  {s} = load %Slice, ptr {cur}").unwrap();
+                    writeln!(self.out, "  {base_ptr} = extractvalue %Slice {s}, 0").unwrap();
+                    writeln!(
+                        self.out,
+                        "  {next} = getelementptr inbounds {elt}, ptr {base_ptr}, {} {idx}",
+                        self.ptr_int()
+                    )
+                    .unwrap();
+                    cur = next;
+                }
+                MirProj::PtrIndex { elem_ty, index } => {
+                    let p = self.next_tmp();
+                    let idx = self.emit_operand(index);
+                    let elt = llvm_ty(elem_ty, self.program, self.ptr_bits);
+                    let next = self.next_tmp();
+                    writeln!(self.out, "  {p} = load ptr, ptr {cur}").unwrap();
+                    writeln!(
+                        self.out,
+                        "  {next} = getelementptr inbounds {elt}, ptr {p}, {} {idx}",
+                        self.ptr_int()
+                    )
+                    .unwrap();
+                    cur = next;
+                }
+            }
+        }
+        cur
+    }
+
     fn emit_stmt(&mut self, stmt: &MirStmt) {
         match stmt {
             MirStmt::Assign(dst, rv) => {
@@ -283,49 +441,42 @@ impl<'a> FnEmitter<'a> {
                     .unwrap();
                 }
             }
-            MirStmt::StructFieldAssign {
+            MirStmt::CheckedArith {
                 dst,
-                struct_idx,
-                field_idx,
-                field_ty,
-                value,
+                overflow,
+                op,
+                lhs,
+                rhs,
+                ty,
             } => {
-                let val = self.emit_operand(value);
-                let st_name = &self.program.structs[*struct_idx].name;
-                let ptr = self.next_tmp();
+                let lv = self.emit_operand(lhs);
+                let rv_s = self.emit_operand(rhs);
+                let lt = llvm_ty(ty, self.program, self.ptr_bits);
+                let name = overflow_intrinsic_name(*op, ty.is_signed(), &lt);
+                let pair = self.next_tmp();
+                let res = self.next_tmp();
+                let ov = self.next_tmp();
                 writeln!(
                     self.out,
-                    "  {ptr} = getelementptr inbounds %struct.{st_name}, ptr %l{}, i32 0, i32 {field_idx}",
-                    dst.0
+                    "  {pair} = call {{ {lt}, i1 }} @{name}({lt} {lv}, {lt} {rv_s})"
                 )
                 .unwrap();
-                writeln!(
-                    self.out,
-                    "  store {} {val}, ptr {ptr}",
-                    llvm_ty(field_ty, self.program, self.ptr_bits)
-                )
-                .unwrap();
+                writeln!(self.out, "  {res} = extractvalue {{ {lt}, i1 }} {pair}, 0").unwrap();
+                writeln!(self.out, "  {ov} = extractvalue {{ {lt}, i1 }} {pair}, 1").unwrap();
+                writeln!(self.out, "  store {lt} {res}, ptr %l{}", dst.0).unwrap();
+                writeln!(self.out, "  store i1 {ov}, ptr %l{}", overflow.0).unwrap();
             }
-            MirStmt::ArrayIndexAssign {
-                dst,
-                elem_ty,
-                len,
-                index,
-                value,
-            } => {
-                let idx = self.emit_operand(index);
-                let val = self.emit_operand(value);
-                let elt = llvm_ty(elem_ty, self.program, self.ptr_bits);
-                let ptr = self.next_tmp();
-                writeln!(
-                    self.out,
-                    "  {ptr} = getelementptr inbounds [{len} x {elt}], ptr %l{}, {} 0, {} {idx}",
-                    dst.0,
-                    self.ptr_int(),
-                    self.ptr_int()
-                )
-                .unwrap();
-                writeln!(self.out, "  store {elt} {val}, ptr {ptr}").unwrap();
+            MirStmt::PlaceAssign { place, value } => {
+                if !is_zst(&place.ty) {
+                    let val = self.emit_operand(value);
+                    let ptr = self.emit_place_ptr(place);
+                    writeln!(
+                        self.out,
+                        "  store {} {val}, ptr {ptr}",
+                        llvm_ty(&place.ty, self.program, self.ptr_bits)
+                    )
+                    .unwrap();
+                }
             }
             MirStmt::MmioWrite { addr, width, value } => {
                 let v = self.emit_operand(value);
@@ -430,14 +581,104 @@ impl<'a> FnEmitter<'a> {
                 )
                 .unwrap();
             }
-            MirStmt::Asm { template, noreturn } => {
-                let esc = escape_llvm_asm(template);
-                let attr = if *noreturn { "#2" } else { "#3" };
-                writeln!(
-                    self.out,
-                    "  call void asm sideeffect \"{esc}\", \"\"() {attr}"
-                )
-                .unwrap();
+            MirStmt::Trap => {
+                writeln!(self.out, "  call void @llvm.trap()").unwrap();
+            }
+            MirStmt::Asm(asm) => {
+                let esc = escape_llvm_asm(&asm.llvm_template);
+                let mut constraints: Vec<String> = Vec::new();
+                let mut arg_strs: Vec<String> = Vec::new();
+
+                for out in &asm.outputs {
+                    if out.early_clobber {
+                        constraints.push("=&r".into());
+                    } else {
+                        constraints.push("=r".into());
+                    }
+                }
+                for inp in &asm.inputs {
+                    match inp {
+                        MirAsmInput::Reg(op) => {
+                            constraints.push("r".into());
+                            let v = self.emit_operand(op);
+                            let lt = llvm_ty(&op.ty(), self.program, self.ptr_bits);
+                            arg_strs.push(format!("{lt} {v}"));
+                        }
+                        MirAsmInput::Imm(val, ty) => {
+                            constraints.push("i".into());
+                            let lt = llvm_ty(ty, self.program, self.ptr_bits);
+                            let bits = ty.int_bits_for(self.ptr_bits).unwrap_or(64);
+                            let masked = if bits == 64 {
+                                *val as u64
+                            } else {
+                                (*val as u64) & ((1u64 << bits) - 1)
+                            };
+                            arg_strs.push(format!("{lt} {masked}"));
+                        }
+                    }
+                }
+                for (out_idx, out) in asm.outputs.iter().enumerate() {
+                    if let Some(tied_op) = &out.tied_input {
+                        constraints.push(out_idx.to_string());
+                        let v = self.emit_operand(tied_op);
+                        let lt = llvm_ty(&tied_op.ty(), self.program, self.ptr_bits);
+                        arg_strs.push(format!("{lt} {v}"));
+                    }
+                }
+                for clob in &asm.clobbers {
+                    constraints.push(format!("~{{{clob}}}"));
+                }
+
+                let cstr = constraints.join(",");
+                let args_joined = arg_strs.join(", ");
+                let sideeffect = if asm.pure_asm { "" } else { " sideeffect" };
+                let attr = if asm.noreturn { "#2" } else { "#3" };
+
+                match asm.outputs.len() {
+                    0 => {
+                        writeln!(
+                            self.out,
+                            "  call void asm{sideeffect} \"{esc}\", \"{cstr}\"({args_joined}) {attr}"
+                        )
+                        .unwrap();
+                    }
+                    1 => {
+                        let out_ty = llvm_ty(&asm.outputs[0].place.ty, self.program, self.ptr_bits);
+                        let res = self.next_tmp();
+                        writeln!(
+                            self.out,
+                            "  {res} = call {out_ty} asm{sideeffect} \"{esc}\", \"{cstr}\"({args_joined}) {attr}"
+                        )
+                        .unwrap();
+                        let dst_ptr = self.emit_place_ptr(&asm.outputs[0].place);
+                        writeln!(self.out, "  store {out_ty} {res}, ptr {dst_ptr}").unwrap();
+                    }
+                    _ => {
+                        let out_tys: Vec<String> = asm
+                            .outputs
+                            .iter()
+                            .map(|o| llvm_ty(&o.place.ty, self.program, self.ptr_bits))
+                            .collect();
+                        let ret_struct = format!("{{ {} }}", out_tys.join(", "));
+                        let res = self.next_tmp();
+                        writeln!(
+                            self.out,
+                            "  {res} = call {ret_struct} asm{sideeffect} \"{esc}\", \"{cstr}\"({args_joined}) {attr}"
+                        )
+                        .unwrap();
+                        for (idx, out) in asm.outputs.iter().enumerate() {
+                            let elem = self.next_tmp();
+                            writeln!(
+                                self.out,
+                                "  {elem} = extractvalue {ret_struct} {res}, {idx}"
+                            )
+                            .unwrap();
+                            let dst_ptr = self.emit_place_ptr(&out.place);
+                            writeln!(self.out, "  store {} {elem}, ptr {dst_ptr}", out_tys[idx])
+                                .unwrap();
+                        }
+                    }
+                }
             }
             MirStmt::CallVoid { callee, args } => {
                 let arg_str = self.emit_call_args(args);
@@ -475,7 +716,24 @@ impl<'a> FnEmitter<'a> {
                     UnaryOp::BitNot => {
                         writeln!(self.out, "  {res} = xor {lt} {v}, -1").unwrap();
                     }
+                    UnaryOp::Deref | UnaryOp::AddrOf | UnaryOp::AddrOfMut => {
+                        unreachable!("pointer unary ops lowered in MIR")
+                    }
                 }
+                res
+            }
+            Rvalue::SignedDivOverflow { lhs, rhs, ty } => {
+                let lv = self.emit_operand(lhs);
+                let rv_s = self.emit_operand(rhs);
+                let lt = llvm_ty(ty, self.program, self.ptr_bits);
+                let bits = ty.int_bits_for(self.ptr_bits).unwrap_or(64);
+                let int_min = -(1i128 << (bits - 1));
+                let is_min = self.next_tmp();
+                let is_neg1 = self.next_tmp();
+                let res = self.next_tmp();
+                writeln!(self.out, "  {is_min} = icmp eq {lt} {lv}, {int_min}").unwrap();
+                writeln!(self.out, "  {is_neg1} = icmp eq {lt} {rv_s}, -1").unwrap();
+                writeln!(self.out, "  {res} = and i1 {is_min}, {is_neg1}").unwrap();
                 res
             }
             Rvalue::Binary { op, lhs, rhs, ty } => {
@@ -486,9 +744,69 @@ impl<'a> FnEmitter<'a> {
                 let signed = op_ty.is_signed();
                 let res = self.next_tmp();
                 match op {
-                    BinaryOp::Add => writeln!(self.out, "  {res} = add {lt} {lv}, {rv_s}").unwrap(),
-                    BinaryOp::Sub => writeln!(self.out, "  {res} = sub {lt} {lv}, {rv_s}").unwrap(),
-                    BinaryOp::Mul => writeln!(self.out, "  {res} = mul {lt} {lv}, {rv_s}").unwrap(),
+                    BinaryOp::Add | BinaryOp::WrapAdd => {
+                        writeln!(self.out, "  {res} = add {lt} {lv}, {rv_s}").unwrap()
+                    }
+                    BinaryOp::Sub | BinaryOp::WrapSub => {
+                        writeln!(self.out, "  {res} = sub {lt} {lv}, {rv_s}").unwrap()
+                    }
+                    BinaryOp::Mul | BinaryOp::WrapMul => {
+                        writeln!(self.out, "  {res} = mul {lt} {lv}, {rv_s}").unwrap()
+                    }
+                    BinaryOp::SatAdd => {
+                        let pfx = if signed { "sadd" } else { "uadd" };
+                        writeln!(
+                            self.out,
+                            "  {res} = call {lt} @llvm.{pfx}.sat.{lt}({lt} {lv}, {lt} {rv_s})"
+                        )
+                        .unwrap();
+                    }
+                    BinaryOp::SatSub => {
+                        let pfx = if signed { "ssub" } else { "usub" };
+                        writeln!(
+                            self.out,
+                            "  {res} = call {lt} @llvm.{pfx}.sat.{lt}({lt} {lv}, {lt} {rv_s})"
+                        )
+                        .unwrap();
+                    }
+                    BinaryOp::SatMul => {
+                        let name = overflow_intrinsic_name(MirOverflowOp::Mul, signed, &lt);
+                        let pair = self.next_tmp();
+                        let prod = self.next_tmp();
+                        let ov = self.next_tmp();
+                        writeln!(
+                            self.out,
+                            "  {pair} = call {{ {lt}, i1 }} @{name}({lt} {lv}, {lt} {rv_s})"
+                        )
+                        .unwrap();
+                        writeln!(self.out, "  {prod} = extractvalue {{ {lt}, i1 }} {pair}, 0")
+                            .unwrap();
+                        writeln!(self.out, "  {ov} = extractvalue {{ {lt}, i1 }} {pair}, 1")
+                            .unwrap();
+                        if signed {
+                            let bits = op_ty.int_bits_for(self.ptr_bits).unwrap_or(64);
+                            let int_min = -(1i128 << (bits - 1));
+                            let int_max = (1i128 << (bits - 1)) - 1;
+                            let xored = self.next_tmp();
+                            let is_neg = self.next_tmp();
+                            let sat_val = self.next_tmp();
+                            writeln!(self.out, "  {xored} = xor {lt} {lv}, {rv_s}").unwrap();
+                            writeln!(self.out, "  {is_neg} = icmp slt {lt} {xored}, 0").unwrap();
+                            writeln!(
+                                self.out,
+                                "  {sat_val} = select i1 {is_neg}, {lt} {int_min}, {lt} {int_max}"
+                            )
+                            .unwrap();
+                            writeln!(
+                                self.out,
+                                "  {res} = select i1 {ov}, {lt} {sat_val}, {lt} {prod}"
+                            )
+                            .unwrap();
+                        } else {
+                            writeln!(self.out, "  {res} = select i1 {ov}, {lt} -1, {lt} {prod}")
+                                .unwrap();
+                        }
+                    }
                     BinaryOp::Div => {
                         let inst = if signed { "sdiv" } else { "udiv" };
                         writeln!(self.out, "  {res} = {inst} {lt} {lv}, {rv_s}").unwrap();
@@ -556,6 +874,17 @@ impl<'a> FnEmitter<'a> {
                     return v;
                 }
                 let res = self.next_tmp();
+                if matches!(eff_from, Ty::Ptr { .. }) && matches!(eff_to, Ty::Ptr { .. }) {
+                    return v;
+                }
+                if matches!(eff_from, Ty::Ptr { .. }) {
+                    writeln!(self.out, "  {res} = ptrtoint ptr {v} to {dst_lt}").unwrap();
+                    return res;
+                }
+                if matches!(eff_to, Ty::Ptr { .. }) {
+                    writeln!(self.out, "  {res} = inttoptr {src_lt} {v} to ptr").unwrap();
+                    return res;
+                }
                 if *eff_to == Ty::Bool {
                     writeln!(self.out, "  {res} = icmp ne {src_lt} {v}, 0").unwrap();
                     return res;
@@ -564,8 +893,8 @@ impl<'a> FnEmitter<'a> {
                     writeln!(self.out, "  {res} = zext i1 {v} to {dst_lt}").unwrap();
                     return res;
                 }
-                let from_bits = eff_from.int_bits().unwrap_or(64);
-                let to_bits = eff_to.int_bits().unwrap_or(64);
+                let from_bits = eff_from.int_bits_for(self.ptr_bits).unwrap_or(64);
+                let to_bits = eff_to.int_bits_for(self.ptr_bits).unwrap_or(64);
                 let op = if to_bits < from_bits {
                     "trunc"
                 } else if eff_from.is_signed() {
@@ -640,6 +969,43 @@ impl<'a> FnEmitter<'a> {
                 writeln!(self.out, "  {res} = extractvalue %Slice {s}, 1").unwrap();
                 res
             }
+            Rvalue::SlicePtr(op) => {
+                let s = self.emit_operand(op);
+                let res = self.next_tmp();
+                writeln!(self.out, "  {res} = extractvalue %Slice {s}, 0").unwrap();
+                res
+            }
+            Rvalue::MakeSlice { ptr, len } => {
+                let p = self.emit_operand(ptr);
+                let l = self.emit_operand(len);
+                let t0 = self.next_tmp();
+                let t1 = self.next_tmp();
+                writeln!(self.out, "  {t0} = insertvalue %Slice undef, ptr {p}, 0").unwrap();
+                writeln!(
+                    self.out,
+                    "  {t1} = insertvalue %Slice {t0}, {} {l}, 1",
+                    self.ptr_int()
+                )
+                .unwrap();
+                t1
+            }
+            Rvalue::PtrAdd {
+                ptr,
+                index,
+                elem_ty,
+            } => {
+                let p = self.emit_operand(ptr);
+                let idx = self.emit_operand(index);
+                let elt = llvm_ty(elem_ty, self.program, self.ptr_bits);
+                let res = self.next_tmp();
+                writeln!(
+                    self.out,
+                    "  {res} = getelementptr inbounds {elt}, ptr {p}, {} {idx}",
+                    self.ptr_int()
+                )
+                .unwrap();
+                res
+            }
             Rvalue::SliceIndex {
                 slice,
                 index,
@@ -661,46 +1027,14 @@ impl<'a> FnEmitter<'a> {
                 writeln!(self.out, "  {val} = load {elt}, ptr {elem_ptr}").unwrap();
                 val
             }
-            Rvalue::StructFieldRead {
-                base,
-                struct_idx,
-                field_idx,
-                field_ty,
-            } => {
-                let st_name = &self.program.structs[*struct_idx].name;
-                let fty = llvm_ty(field_ty, self.program, self.ptr_bits);
-                let ptr = self.next_tmp();
+            Rvalue::PlaceRead(place) => {
+                let ptr = self.emit_place_ptr(place);
+                let lt = llvm_ty(&place.ty, self.program, self.ptr_bits);
                 let val = self.next_tmp();
-                writeln!(
-                    self.out,
-                    "  {ptr} = getelementptr inbounds %struct.{st_name}, ptr %l{}, i32 0, i32 {field_idx}",
-                    base.0
-                )
-                .unwrap();
-                writeln!(self.out, "  {val} = load {fty}, ptr {ptr}").unwrap();
+                writeln!(self.out, "  {val} = load {lt}, ptr {ptr}").unwrap();
                 val
             }
-            Rvalue::ArrayIndexRead {
-                base,
-                elem_ty,
-                len,
-                index,
-            } => {
-                let idx = self.emit_operand(index);
-                let elt = llvm_ty(elem_ty, self.program, self.ptr_bits);
-                let ptr = self.next_tmp();
-                let val = self.next_tmp();
-                writeln!(
-                    self.out,
-                    "  {ptr} = getelementptr inbounds [{len} x {elt}], ptr %l{}, {} 0, {} {idx}",
-                    base.0,
-                    self.ptr_int(),
-                    self.ptr_int()
-                )
-                .unwrap();
-                writeln!(self.out, "  {val} = load {elt}, ptr {ptr}").unwrap();
-                val
-            }
+            Rvalue::AddrOf(place) => self.emit_place_ptr(place),
             Rvalue::Call {
                 callee,
                 args,
@@ -737,6 +1071,32 @@ impl<'a> FnEmitter<'a> {
                 )
                 .unwrap();
             }
+            Terminator::Switch {
+                value,
+                targets,
+                otherwise,
+            } => {
+                let v = self.emit_operand(value);
+                let val_ty = value.ty();
+                let eff_ty = match &val_ty {
+                    Ty::Enum(idx) => &self.program.enums[*idx].backing_ty,
+                    other => other,
+                };
+                let lt = llvm_ty(eff_ty, self.program, self.ptr_bits);
+                let bits = eff_ty.int_bits_for(self.ptr_bits).unwrap_or(64);
+                writeln!(self.out, "  switch {lt} {v}, label %bb{} [", otherwise.0).unwrap();
+                for (cval, bb) in targets {
+                    let masked = if *eff_ty == Ty::Bool {
+                        *cval & 1
+                    } else if bits == 64 {
+                        *cval as u64 as u128
+                    } else {
+                        *cval & ((1u128 << bits) - 1)
+                    };
+                    writeln!(self.out, "    {lt} {masked}, label %bb{}", bb.0).unwrap();
+                }
+                writeln!(self.out, "  ]").unwrap();
+            }
             Terminator::Return(opt) => match opt {
                 Some(op) if !is_zst(&op.ty()) => {
                     let v = self.emit_operand(op);
@@ -756,6 +1116,88 @@ impl<'a> FnEmitter<'a> {
             }
         }
     }
+}
+
+fn emit_mir_const(c: &MirConst, ty: &Ty, program: &MirProgram, ptr_bits: u8) -> String {
+    let ptr_int = if ptr_bits == 32 { "i32" } else { "i64" };
+    match c {
+        MirConst::Zero => "zeroinitializer".into(),
+        MirConst::Int(v, cty) => {
+            if matches!(cty, Ty::Ptr { .. }) || matches!(ty, Ty::Ptr { .. }) {
+                if *v == 0 {
+                    "null".into()
+                } else {
+                    format!("inttoptr ({ptr_int} {} to ptr)", *v as u64)
+                }
+            } else {
+                let eff_ty = match cty {
+                    Ty::Enum(idx) => &program.enums[*idx].backing_ty,
+                    other => other,
+                };
+                let bits = eff_ty.int_bits_for(ptr_bits).unwrap_or(64);
+                let masked = if bits == 64 {
+                    *v as u64
+                } else {
+                    (*v as u64) & ((1u64 << bits) - 1)
+                };
+                format!("{masked}")
+            }
+        }
+        MirConst::Bool(b) => if *b { "true" } else { "false" }.into(),
+        MirConst::Str { id, len } => {
+            format!("{{ ptr @.str.{id}, {ptr_int} {len} }}")
+        }
+        MirConst::Struct { struct_idx, fields } => {
+            let st = &program.structs[*struct_idx];
+            let items: Vec<String> = fields
+                .iter()
+                .zip(st.fields.iter())
+                .map(|(fc, ft)| {
+                    format!(
+                        "{} {}",
+                        llvm_ty(ft, program, ptr_bits),
+                        emit_mir_const(fc, ft, program, ptr_bits)
+                    )
+                })
+                .collect();
+            if st.packed {
+                format!("<{{ {} }}>", items.join(", "))
+            } else {
+                format!("{{ {} }}", items.join(", "))
+            }
+        }
+        MirConst::Array { elem_ty, elems } => {
+            let elt = llvm_ty(elem_ty, program, ptr_bits);
+            let items: Vec<String> = elems
+                .iter()
+                .map(|e| format!("{elt} {}", emit_mir_const(e, elem_ty, program, ptr_bits)))
+                .collect();
+            format!("[{}]", items.join(", "))
+        }
+        MirConst::ArrayRepeat {
+            elem_ty,
+            value,
+            len,
+        } => {
+            let elt = llvm_ty(elem_ty, program, ptr_bits);
+            let one = format!(
+                "{elt} {}",
+                emit_mir_const(value, elem_ty, program, ptr_bits)
+            );
+            let items: Vec<&str> = std::iter::repeat_n(one.as_str(), *len as usize).collect();
+            format!("[{}]", items.join(", "))
+        }
+    }
+}
+
+fn overflow_intrinsic_name(op: MirOverflowOp, signed: bool, lt: &str) -> String {
+    let s = if signed { "s" } else { "u" };
+    let o = match op {
+        MirOverflowOp::Add => "add",
+        MirOverflowOp::Sub => "sub",
+        MirOverflowOp::Mul => "mul",
+    };
+    format!("llvm.{s}{o}.with.overflow.{lt}")
 }
 
 fn is_zst(ty: &Ty) -> bool {
