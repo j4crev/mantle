@@ -1283,8 +1283,8 @@ struct DmaDesc { uint64_t addr; uint32_t len; uint32_t flags; };
 
 static uint8_t BUF[4096];
 static uint8_t RING_BUF[64];
-static _Atomic size_t RING_HEAD = 0;
-static _Atomic size_t RING_TAIL = 0;
+_Atomic size_t RING_HEAD = 0;
+_Atomic size_t RING_TAIL = 0;
 static size_t CRIT_HEAD = 0;
 static size_t CRIT_TAIL = 0;
 static struct DmaDesc DMA_RING[4];
