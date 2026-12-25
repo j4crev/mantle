@@ -11,3 +11,8 @@ path = "src/main.rs"
 [lib]
 name = "mantle"
 path = "src/lib.rs"
+
+[[bench]]
+name = "bench"
+path = "benches/bench.rs"
+harness = false

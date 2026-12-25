@@ -56,15 +56,29 @@ mantle run examples/hello_uart.mantle
 # hello from mantle
 ```
 
-## Measured Compile & Binary Size (`examples/hello_uart.mantle`)
+## Measured Benchmarks (`cargo bench`)
 
-Release build of `mantle` targeting `riscv64-qemu-virt` (`rv64imac`, `-mcmodel=medany`, `clang 19.1.7`, `ld.lld 23.1.5`, QEMU `9.2.4`):
+Reproducible zero-dependency benchmarks live in [benches/bench.rs](benches/bench.rs) (`cargo bench`, or `cargo bench -- --suite compile|size|runtime`). Measured on `riscv64-qemu-virt` & `arm-cortex-m4` (`clang 19.1.7`, `ld.lld 23.1.5`, QEMU `9.2.4` with `-icount shift=0` for exact retired instruction counts):
 
-| Mode | End-to-End Time | `.text` Size | Worst-Case Stack (`.stack_sizes`) |
+### Compiler & Developer Loop
+
+| Metric | Measured |
+| :--- | ---: |
+| `hello_uart` frontend + MIR + `.ll` emit | **0.15 ms** (`58 ms` total build w/ `clang` + `ld.lld`) |
+| `hello_uart` edit → QEMU boot (`mantle run --opt 2`) | **107 ms** (`72 B` `.text`, `0 B` stack) |
+| Frontend throughput (`5,514 LOC` synthetic firmware) | **472 kLOC/s** (`11.7 ms` check, `4.2 ms` fmt, `6.3 ms` LSP diag+hover) |
+| `mantle svd` (200 registers, 57 KB XML) | **0.81 ms** (`72 MB/s`) |
+
+### Mantle vs. Freestanding C (Same `clang -O2` + `ld.lld` Backend, QEMU `minstret`)
+
+| Benchmark | Mantle `.text` / `minstret` | C `.text` / `minstret` | Ratio / Delta |
 | :--- | ---: | ---: | ---: |
-| `mantle build --opt 2` | **53 ms** | **72 B** | **0 / 65536 B** |
-| `mantle build --opt z` | **53 ms** | **84 B** | **16 / 65536 B** |
-| `mantle run --opt 2` *(compile + link + audit + QEMU boot)* | **83 ms** | **72 B** | **0 / 65536 B** |
+| `hello_uart` (`riscv64`, `-O2`) | `72 B` (`0 B` stack) | `72 B` (`0 B` stack) | **+0 B** |
+| `crc32` code size (`riscv64`, `-O2`, checked math) | `184 B` (`0 B` stack) | `184 B` (`0 B` stack) | **+0 B** |
+| CRC32 4 KiB (`minstret`, checked math) | `180,228` | `180,235` | **1.00x** |
+| FSM `match` / `switch` 2 KiB (`minstret`) | `16,389` | `16,394` | **1.00x** |
+| Volatile DMA ring + 1 KiB slice (`minstret`) | `4,108` | `4,112` | **1.00x** |
+| Ring buffer 1k `critical` IRQ mask (`minstret`) | `18,438` | `17,420` | **1.06x** |
 
 ## Prerequisites & Building
 
