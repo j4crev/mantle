@@ -623,7 +623,7 @@ impl<'a> Parser<'a> {
         let kw = self.expect(TokenKind::KwImport, "'import'")?;
         let p_tok = self.expect(
             TokenKind::StrLit,
-            "relative file path string (e.g. \"drivers/uart.mt\")",
+            "relative file path string (e.g. \"drivers/uart.mantle\")",
         )?;
         let bytes = match decode_string_literal(self.slice(p_tok)) {
             Ok(b) => b,

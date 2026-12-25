@@ -3,14 +3,14 @@
 A bare-metal systems programming language built from scratch in Rust. Mantle gives you compile-time hardware safety and a sub-100ms edit → QEMU boot loop without a borrow checker, linker-script boilerplate, or C++ `libLLVM` build dependencies.
 
 - **Static bare-metal safety without a borrow checker:** Compile-time effect tracking (`@no_fp`, `@irq_safe`, `@no_alloc`, `@naked`), static call-graph recursion checking, exact `.stack_sizes` stack-budget enforcement, and a post-link ELF64 audit guaranteeing zero hidden runtime calls (`memcpy`/`memset`/soft-float).
-- **Hardware-first & ruthlessly simple:** First-class `mmio` register & bitfield blocks (`ro`/`wo`/`rw`/`w1c`) with width and alignment checks, first-class `wait <cond>;` volatile polling, `@packed`/`@repr(C)` structs, integer-backed enums, fixed arrays `[T; N]`, and explicit file-path imports (`import "drivers/uart.mt";`).
+- **Hardware-first & ruthlessly simple:** First-class `mmio` register & bitfield blocks (`ro`/`wo`/`rw`/`w1c`) with width and alignment checks, first-class `wait <cond>;` volatile polling, `@packed`/`@repr(C)` structs, integer-backed enums, fixed arrays `[T; N]`, and explicit file-path imports (`import "drivers/uart.mantle";`).
 - **Zero-boilerplate DX:** Built-in board profiles (`riscv64-qemu-virt`) generate `link.ld` automatically (exporting `__stack_top`, `__bss_start`, etc.) and boot straight into QEMU with UART streamed to your terminal via `mantle run`.
 - **Fast pure-Rust compiler:** Zero external crate dependencies, zero-copy lexer, arena-indexed AST/HIR/MIR, and clean textual LLVM IR (`.ll`) compiled with `clang` + `ld.lld`.
 
 ## Example: Bare-Metal UART Hello (`riscv64` QEMU `virt`)
 
 ```rust
-// examples/hello_uart.mt
+// examples/hello_uart.mantle
 
 mmio Uart0 at 0x1000_0000 {
     thr: wo u8 @ 0x00,
@@ -52,11 +52,11 @@ fn kmain() -> ! {
 Run it directly—no linker script or QEMU flags required:
 
 ```sh
-mantle run examples/hello_uart.mt
+mantle run examples/hello_uart.mantle
 # hello from mantle
 ```
 
-## Measured Compile & Binary Size (`examples/hello_uart.mt`)
+## Measured Compile & Binary Size (`examples/hello_uart.mantle`)
 
 Release build of `mantle` targeting `riscv64-qemu-virt` (`rv64imac`, `-mcmodel=medany`, `clang 19.1.7`, `ld.lld 23.1.5`, QEMU `9.2.4`):
 
@@ -89,7 +89,7 @@ mantle build [target] [options]        # Compile, link, and run ELF64 + .stack_s
 mantle run   [target] [options]        # Build and boot in QEMU with UART streamed to stdout
 ```
 
-`[target]` can be a single `.mt` file, a project directory, a `mantle.toml` path, or omitted (auto-loads `./mantle.toml`).
+`[target]` can be a single `.mantle` file, a project directory, a `mantle.toml` path, or omitted (auto-loads `./mantle.toml`).
 
 Common options:
 - `--board <name>` — target board profile (default: `riscv64-qemu-virt`)
@@ -106,7 +106,7 @@ Create a `mantle.toml` at your project root:
 ```toml
 [package]
 name = "my_firmware"
-entry = "src/main.mt"
+entry = "src/main.mantle"
 
 [target]
 board = "riscv64-qemu-virt"
@@ -118,11 +118,11 @@ stack = "64K"
 # linker_script = "custom.ld"
 ```
 
-Include other source files using explicit relative paths (no `mod.mt` convention or implicit directory discovery):
+Include other source files using explicit relative paths (no `mod.mantle` convention or implicit directory discovery):
 
 ```rust
-import "drivers/uart.mt";
-import "arch/riscv64/trap.mt";
+import "drivers/uart.mantle";
+import "arch/riscv64/trap.mantle";
 ```
 
 Then run `mantle check`, `mantle build`, or `mantle run` from the project directory.

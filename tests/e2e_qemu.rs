@@ -15,7 +15,7 @@ fn temp_build_dir(name: &str) -> PathBuf {
 
 #[test]
 fn e2e_hello_uart_boots_in_qemu_o2_and_oz() {
-    let example = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/hello_uart.mt");
+    let example = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/hello_uart.mantle");
 
     for (label, opt) in [("o2", OptLevel::O2), ("oz", OptLevel::Oz)] {
         let dir = temp_build_dir(label);
@@ -45,7 +45,7 @@ fn e2e_hello_uart_boots_in_qemu_o2_and_oz() {
 #[test]
 fn e2e_arithmetic_control_flow_and_decimal_uart() {
     let dir = temp_build_dir("arith");
-    let src_path = dir.join("arith.mt");
+    let src_path = dir.join("arith.mantle");
     fs::write(
         &src_path,
         r#"
@@ -135,7 +135,7 @@ fn kmain() -> ! {
 #[test]
 fn e2e_structs_enums_and_arrays_in_qemu() {
     let dir = temp_build_dir("aggregates");
-    let src_path = dir.join("aggregates.mt");
+    let src_path = dir.join("aggregates.mantle");
     fs::write(
         &src_path,
         r#"
@@ -222,7 +222,7 @@ fn e2e_stack_budget_enforced_from_stack_sizes() {
     use mantle::stack_audit::StackUsage;
 
     let dir = temp_build_dir("stack_budget");
-    let src_path = dir.join("stack_budget.mt");
+    let src_path = dir.join("stack_budget.mantle");
     // Use -O0 so the 2048-byte array definitely stays allocated in the stack frame.
     fs::write(
         &src_path,
@@ -323,7 +323,7 @@ fn e2e_mantle_toml_multifile_project() {
         r#"
 [package]
 name = "multi_demo"
-entry = "src/main.mt"
+entry = "src/main.mantle"
 
 [target]
 board = "riscv64-qemu-virt"
@@ -337,7 +337,7 @@ stack = "32K"
     .unwrap();
 
     fs::write(
-        drivers_dir.join("uart.mt"),
+        drivers_dir.join("uart.mantle"),
         r#"
 mmio Uart0 at 0x1000_0000 {
     thr: wo u8 @ 0x00,
@@ -359,9 +359,9 @@ fn uart_puts(s: []const u8) {
     .unwrap();
 
     fs::write(
-        src_dir.join("main.mt"),
+        src_dir.join("main.mantle"),
         r#"
-import "drivers/uart.mt";
+import "drivers/uart.mantle";
 
 mmio Power at 0x0010_0000 {
     finisher: wo u32 @ 0x00,

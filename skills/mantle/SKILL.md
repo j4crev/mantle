@@ -1,11 +1,11 @@
 ---
 name: mantle
-description: Write, build, debug, and test bare-metal freestanding firmware in the Mantle programming language (`.mt`), targeting `riscv64` QEMU `virt` and freestanding ELF binaries with static MMIO, effect, and `.stack_sizes` stack-depth safety.
+description: Write, build, debug, and test bare-metal freestanding firmware in the Mantle programming language (`.mantle`), targeting `riscv64` QEMU `virt` and freestanding ELF binaries with static MMIO, effect, and `.stack_sizes` stack-depth safety.
 ---
 
 # Writing Bare-Metal Code in Mantle
 
-Use this skill when authoring, porting, debugging, or verifying freestanding programs in **Mantle** (`.mt`).
+Use this skill when authoring, porting, debugging, or verifying freestanding programs in **Mantle** (`.mantle`).
 
 ## 1. Fast Edit → Boot Loop
 
@@ -15,7 +15,7 @@ mantle build <target> --emit-ll --emit-ld # compile, link, audit ELF64 + .stack_
 mantle run   <target>                     # build + boot in qemu-system-riscv64 (UART on stdout)
 ```
 
-`<target>` may be a `.mt` file, a project directory containing `mantle.toml`, a `mantle.toml` path, or omitted (auto-loads `./mantle.toml`).
+`<target>` may be a `.mantle` file, a project directory containing `mantle.toml`, a `mantle.toml` path, or omitted (auto-loads `./mantle.toml`).
 
 Options: `--board riscv64-qemu-virt`, `--opt 0|2|z` (default `2`), `--linker-script <path>`, `-o <elf>`.
 
@@ -56,7 +56,7 @@ fn kmain() -> ! {
 ```toml
 [package]
 name = "kernel"
-entry = "src/main.mt"
+entry = "src/main.mantle"
 
 [target]
 board = "riscv64-qemu-virt"
@@ -68,9 +68,9 @@ stack = "64K"
 ```
 
 ```rust
-// src/main.mt — paths are explicit and relative to the importing file
-import "drivers/uart.mt";
-import "arch/riscv64/trap.mt";
+// src/main.mantle — paths are explicit and relative to the importing file
+import "drivers/uart.mantle";
+import "arch/riscv64/trap.mantle";
 ```
 
 ### Aggregates & Enums
@@ -91,7 +91,7 @@ let mut buf: [u8; 64] = [0; 64]; // in-place loop init (no stealth memset)
 
 Avoid these frequent first-try errors:
 
-- **No `mod foo;` or `mod.mt`:** Mantle uses explicit relative file paths (`import "drivers/uart.mt";`). Directories are plain folders with no implicit submodule magic.
+- **No `mod foo;` or `mod.mantle`:** Mantle uses explicit relative file paths (`import "drivers/uart.mantle";`). Directories are plain folders with no implicit submodule magic.
 - **No reading `wo` registers or updating `wo` bitfields (`E0102` / `E0103`):** Write the full register value to a `wo` register; bitfield assignment requires RMW, which is illegal on `wo` hardware.
 - **`w1c` writes do NOT read-modify-write:** Writing `Irq.status.tx_done = true;` on a `w1c` register emits a direct volatile store of `1 << bit` so other latched interrupt bits aren't accidentally cleared.
 - **No `wait` on plain locals (`E0201`):** `wait <cond>;` statically requires `<cond>` to read an `mmio` register (directly or via a helper function). Use `while` for ordinary non-hardware loops.

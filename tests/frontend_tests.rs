@@ -3,18 +3,18 @@ use mantle::layout::BoardProfile;
 
 fn check_ok(src: &str) -> String {
     let board = BoardProfile::riscv64_qemu_virt();
-    match check_source("test.mt", src, &board) {
+    match check_source("test.mantle", src, &board) {
         Ok(out) => out.llvm_ir,
         Err(diags) => panic!(
             "expected success, got errors:\n{}",
-            diags.render_all("test.mt", src)
+            diags.render_all("test.mantle", src)
         ),
     }
 }
 
 fn check_err_code(src: &str, expected_code: &str) {
     let board = BoardProfile::riscv64_qemu_virt();
-    match check_source("test.mt", src, &board) {
+    match check_source("test.mantle", src, &board) {
         Ok(_) => panic!("expected error {expected_code}, but program checked cleanly"),
         Err(diags) => {
             let codes: Vec<&str> = diags.items().iter().map(|d| d.code).collect();
@@ -22,7 +22,7 @@ fn check_err_code(src: &str, expected_code: &str) {
                 codes.contains(&expected_code),
                 "expected error {expected_code}, got {:?}:\n{}",
                 codes,
-                diags.render_all("test.mt", src)
+                diags.render_all("test.mantle", src)
             );
         }
     }
@@ -30,7 +30,7 @@ fn check_err_code(src: &str, expected_code: &str) {
 
 #[test]
 fn flagship_hello_uart_checks_and_emits_expected_ir() {
-    let src = include_str!("../examples/hello_uart.mt");
+    let src = include_str!("../examples/hello_uart.mantle");
     let ir = check_ok(src);
     assert!(ir.contains("section \".text.entry\""));
     assert!(ir.contains("naked noreturn"));

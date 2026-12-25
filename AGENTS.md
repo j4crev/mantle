@@ -9,7 +9,7 @@
   cargo clippy --all-targets -- -D warnings
   RUSTFLAGS="-D warnings" cargo test
   cargo build --release
-  ./target/release/mantle run examples/hello_uart.mt
+  ./target/release/mantle run examples/hello_uart.mantle
   ```
 - **Compiler & bare-metal invariants:**
   - **Strict MMIO hygiene:** Every `mmio` load/store must emit exact-width LLVM `load volatile`/`store volatile` at `base + offset`. `w1c` bitfield writes MUST emit a direct volatile store without a prior read. `wo` reads and `wo` bitfield writes MUST remain compile errors (`E0102`/`E0103`).
@@ -17,14 +17,14 @@
   - **Exact `.stack_sizes` verification:** Keep `-fstack-size-section` enabled in `src/driver.rs` and preserve `.stack_sizes` parsing + call-graph stack-budget enforcement in `src/stack_audit.rs` (including `@allow(recursion; max_depth = N)` multiplication and `asm` tail/call edge discovery).
   - **RISC-V code model:** Keep `-mcmodel=medany` on `riscv64-qemu-virt` (RAM starts at `0x8000_0000`, which exceeds `medlow`'s signed 32-bit range).
   - **`@naked` functions:** Must contain only `asm(...)` statements and emit zero `alloca` instructions in `src/codegen_llvm.rs`.
-  - **Attribute & module conventions:** Safety opt-outs use stackable `@allow(<rule>[; k = v, ...])` (e.g. `@allow(recursion; max_depth = 16)`). Multi-file inclusion uses explicit relative file paths (`import "drivers/uart.mt";`) with `FileMap` per-file span diagnostics—do **not** reintroduce `mod.mt` or implicit directory-to-submodule discovery.
+  - **Attribute & module conventions:** Safety opt-outs use stackable `@allow(<rule>[; k = v, ...])` (e.g. `@allow(recursion; max_depth = 16)`). Multi-file inclusion uses explicit relative file paths (`import "drivers/uart.mantle";`) with `FileMap` per-file span diagnostics—do **not** reintroduce `mod.mantle` or implicit directory-to-submodule discovery.
   - **Docs in sync:** Whenever syntax, attributes, error codes, CLI flags, or `mantle.toml` fields change, update `docs/language-guide.md`, `docs/bare-metal-safety.md`, `skills/mantle/SKILL.md`, and `DESIGN.md`.
 - **Commit messages:** Keep commits concise and descriptive (Conventional Commits style such as `feat:`, `fix:`, `docs:`, `test:`, `refactor:` preferred).
 
 ## Writing Bare-Metal Firmware in Mantle
 
 1. **Check the environment first:** Ensure `clang`, `ld.lld`, and `qemu-system-riscv64` are on `PATH` (see `README.md` if `ld.lld` needs symlinking from the Rust sysroot).
-2. **Load authoritative docs before writing `.mt` code:** Read `skills/mantle/SKILL.md` (or `llms.txt`), `docs/language-guide.md`, and `docs/bare-metal-safety.md`.
+2. **Load authoritative docs before writing `.mantle` code:** Read `skills/mantle/SKILL.md` (or `llms.txt`), `docs/language-guide.md`, and `docs/bare-metal-safety.md`.
 3. **Iterate with the fast loop:**
    - `mantle check <target>` — millisecond frontend + MMIO/`wait`/effect/recursion checks (no linker/QEMU needed).
    - `mantle build <target> --emit-ll --emit-ld` — inspect generated LLVM IR, generated `link.ld`, `.text` size, and worst-case `.stack_sizes` stack usage.
@@ -34,4 +34,4 @@
    - Use `wait <cond>;` for hardware status polling (not `while !cond {}`); `<cond>` must read an `mmio` register directly or via a helper.
    - Put `@entry` + `@naked` on `_start() -> !` and jump to `kmain` with `asm("la sp, __stack_top; tail kmain" : : : "noreturn");`.
    - Use `@allow(recursion; max_depth = N)` for intentional bounded recursion instead of trying to hide recursion from the call graph.
-   - Use explicit `import "path/to/file.mt";` relative to the current file and configure custom RAM/stack budgets in `mantle.toml`.
+   - Use explicit `import "path/to/file.mantle";` relative to the current file and configure custom RAM/stack budgets in `mantle.toml`.

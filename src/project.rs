@@ -25,7 +25,7 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
         .to_path_buf();
 
     let mut name = String::from("mantle_app");
-    let mut entry_rel = String::from("src/main.mt");
+    let mut entry_rel = String::from("src/main.mantle");
     let mut board = BoardProfile::riscv64_qemu_virt();
     let mut opt = OptLevel::O2;
     let mut ram_origin_override: Option<u64> = None;

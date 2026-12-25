@@ -37,7 +37,7 @@ Mantle is designed around three pillars:
 Target: QEMU `riscv64` `virt` machine (`-bios none`, RAM starting at `0x8000_0000`, NS16550A UART at `0x1000_0000`, SiFive test finisher at `0x0010_0000`).
 
 ```rust
-// examples/hello_uart.mt
+// examples/hello_uart.mantle
 
 mmio Uart0 at 0x1000_0000 {
     thr: wo u8 @ 0x00,
@@ -79,7 +79,7 @@ fn kmain() -> ! {
 Running it requires zero hand-written linker scripts or QEMU flags:
 
 ```bash
-mantle run examples/hello_uart.mt
+mantle run examples/hello_uart.mantle
 # -> prints "hello from mantle" and exits with code 0
 ```
 
@@ -87,7 +87,7 @@ mantle run examples/hello_uart.mt
 
 ## 3. Language Specification (v1 Core)
 
-Source files use the `.mt` extension.
+Source files use the `.mantle` extension.
 
 ### 3.1 Primitive & Compound Types
 | Category | Types | Notes |
@@ -188,12 +188,12 @@ asm("wfi");
 Multi-file projects include other source files with explicit relative paths:
 
 ```rust
-import "drivers/uart.mt";
-import "arch/riscv64/trap.mt";
+import "drivers/uart.mantle";
+import "arch/riscv64/trap.mantle";
 ```
 
 - Paths resolve strictly relative to the importing file's directory and are deduplicated by canonical path.
-- Directories are plain folders—there is no `mod.mt` convention and no implicit directory-to-submodule discovery.
+- Directories are plain folders—there is no `mod.mantle` convention and no implicit directory-to-submodule discovery.
 
 ---
 
@@ -236,7 +236,7 @@ For projects needing custom memory regions:
 ```toml
 [package]
 name = "hello_uart"
-entry = "src/main.mt"
+entry = "src/main.mantle"
 
 [target]
 board = "riscv64-qemu-virt" # or custom arch/triple
@@ -268,7 +268,7 @@ From the active board/memory config, Mantle generates `.mantle/build/link.ld`:
 ### End-to-End Pipeline
 
 ```text
-Source (.mt)
+Source (.mantle)
   │
   ▼
 Zero-copy Lexer        ──▶ Token stream (&str spans + interned SymbolIds)
@@ -313,7 +313,7 @@ mantle/
 ├── Cargo.toml
 ├── DESIGN.md
 ├── examples/
-│   └── hello_uart.mt
+│   └── hello_uart.mantle
 ├── src/
 │   ├── main.rs            # CLI entry (check / build / run)
 │   ├── diag.rs            # Span-annotated error/warning renderer
@@ -337,14 +337,14 @@ mantle/
 ## 7. CLI Design
 
 ```bash
-mantle check <file.mt>                      # Fast frontend + static safety checks
-mantle build <file.mt> [options]            # Emit ELF binary
+mantle check <file.mantle>                      # Fast frontend + static safety checks
+mantle build <file.mantle> [options]            # Emit ELF binary
   --board <name>                            # Default: riscv64-qemu-virt
   --opt <0|2|z>                             # Default: 2
   --emit-ll                                 # Keep/print generated LLVM IR
   --emit-ld                                 # Keep/print generated link.ld
   -o <path>                                 # Output ELF path
-mantle run   <file.mt> [options]            # Build + boot in QEMU, stream UART
+mantle run   <file.mantle> [options]            # Build + boot in QEMU, stream UART
 ```
 
 Diagnostics include file, line/column, underlined source snippet, and concrete fix hints, e.g.:
@@ -377,7 +377,7 @@ Diagnostics include file, line/column, underlined source snippet, and concrete f
 - Generate `link.ld` for `riscv64-qemu-virt` placing `.text.entry` at `0x8000_0000` and exporting `__stack_top`.
 
 ### Milestone 3 — v1 Vertical Slice: Boot Hello UART in QEMU
-- Compile `examples/hello_uart.mt` through `mantle run examples/hello_uart.mt`.
+- Compile `examples/hello_uart.mantle` through `mantle run examples/hello_uart.mantle`.
 - Boot in `qemu-system-riscv64` (`virt`, `-bios none`), verify exact `"hello from mantle\n"` UART output and clean exit code `0` via `Power.finisher = 0x5555`.
 - Add automated end-to-end integration test.
 

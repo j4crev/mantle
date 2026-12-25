@@ -156,7 +156,7 @@ fn load_module_recursive(
     let prev_items = ast.items.len();
     parse_into(&src, base_offset, &tokens, interner, ast, diags);
 
-    // Discover any explicit `import "rel/path.mt";` items in this file.
+    // Discover any explicit `import "rel/path.mantle";` items in this file.
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

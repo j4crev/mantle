@@ -13,7 +13,7 @@ fn print_usage() {
         r#"mantle — bare-metal systems programming language
 
 USAGE:
-    mantle <command> [file.mt | project_dir | mantle.toml] [options]
+    mantle <command> [file.mantle | project_dir | mantle.toml] [options]
 
 COMMANDS:
     check [target]      Lex, parse, typecheck, and run static bare-metal safety checks
@@ -123,13 +123,13 @@ fn main() {
         i += 1;
     }
 
-    // Resolve target: explicit .mt file, project directory, mantle.toml, or ./mantle.toml
+    // Resolve target: explicit .mantle file, project directory, mantle.toml, or ./mantle.toml
     let (file, mut opts) = match input {
         None => {
             let manifest_path = PathBuf::from("mantle.toml");
             if !manifest_path.is_file() {
                 eprintln!(
-                    "error: missing input file (<file.mt>) and no 'mantle.toml' in current directory"
+                    "error: missing input file (<file.mantle>) and no 'mantle.toml' in current directory"
                 );
                 process::exit(2);
             }

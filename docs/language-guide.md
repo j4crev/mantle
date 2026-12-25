@@ -1,6 +1,6 @@
 # Mantle Language Guide
 
-This guide covers the Mantle syntax and semantics implemented in the current compiler (`src/`). Source files use the `.mt` extension.
+This guide covers the Mantle syntax and semantics implemented in the current compiler (`src/`). Source files use the `.mantle` extension.
 
 ---
 
@@ -192,22 +192,22 @@ fn halt() -> ! {
 
 ## 6. Explicit File-Path Imports & `mantle.toml`
 
-Multi-file projects include other `.mt` files using explicit relative paths:
+Multi-file projects include other `.mantle` files using explicit relative paths:
 
 ```rust
-import "drivers/uart.mt";
-import "arch/riscv64/trap.mt";
+import "drivers/uart.mantle";
+import "arch/riscv64/trap.mantle";
 ```
 
 - Paths resolve strictly relative to the importing file's directory and are deduplicated by canonical path.
-- Directories are ordinary folders—there is no `mod.mt` convention and no implicit submodule auto-discovery.
+- Directories are ordinary folders—there is no `mod.mantle` convention and no implicit submodule auto-discovery.
 
 Project configuration lives in an optional `mantle.toml`:
 
 ```toml
 [package]
 name = "my_firmware"
-entry = "src/main.mt"
+entry = "src/main.mantle"
 
 [target]
 board = "riscv64-qemu-virt"
