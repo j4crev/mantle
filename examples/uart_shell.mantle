@@ -1,0 +1,144 @@
+// examples/uart_shell.mantle
+//
+// Bare-metal UART command shell with lock-free ring buffer and linker-symbol inspection.
+// Demonstrates:
+// - `extern static` linker symbols (`__text_start`, `__stack_bottom`, `__stack_top`)
+// - Lock-free ring buffer using `AtomicUsize` + wrapping mask arithmetic
+// - Exhaustive `match` byte command dispatcher (`h` = help, `i` = info, `q` = quit)
+// - Built-in `@test` unit tests runnable via `mantle test examples/uart_shell.mantle`
+
+extern static __text_start: u8;
+extern static __stack_bottom: u8;
+extern static __stack_top: u8;
+
+mmio Uart0 @ 0x1000_0000 {
+    rbr: ro u8 @ 0x00,
+    thr: wo u8 @ 0x00,
+    lsr: ro u8 @ 0x05 {
+        data_ready: bit 0,
+        tx_empty: bit 5,
+    },
+}
+
+mmio Power @ 0x0010_0000 {
+    finisher: wo u32 @ 0x00,
+}
+
+static RX_HEAD: AtomicUsize = 0;
+static RX_TAIL: AtomicUsize = 0;
+static mut RX_BUF: [u8; 32] = [0; 32];
+
+fn putc(c: u8) {
+    wait Uart0.lsr.tx_empty;
+    Uart0.thr = c;
+}
+
+fn puts(s: []const u8) {
+    for b in s {
+        putc(b);
+    }
+}
+
+fn put_hex_u64(v: u64) {
+    let hex: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    ];
+    puts("0x");
+    let mut shift: u64 = 60;
+    loop {
+        let nib: usize = ((v >> shift) & 0xf) as usize;
+        putc(hex[nib]);
+        if shift == 0 {
+            break;
+        }
+        shift -= 4;
+    }
+}
+
+fn ring_push(c: u8) -> bool {
+    let head: usize = RX_HEAD.load();
+    let next: usize = (head +% 1) & 31;
+    if next == RX_TAIL.load() {
+        return false;
+    }
+    RX_BUF[head] = c;
+    RX_HEAD.store(next);
+    return true;
+}
+
+fn ring_pop() -> u8 {
+    let tail: usize = RX_TAIL.load();
+    if tail == RX_HEAD.load() {
+        return 0;
+    }
+    let c: u8 = RX_BUF[tail];
+    RX_TAIL.store((tail +% 1) & 31);
+    return c;
+}
+
+enum ShellAction: u8 {
+    Continue,
+    Quit,
+}
+
+fn dispatch_cmd(cmd: u8) -> ShellAction {
+    return match cmd {
+        'h' => {
+            puts("commands: [h]elp [i]nfo [q]uit\n");
+            ShellAction::Continue
+        }
+        'i' => {
+            puts("  .text  = ");
+            put_hex_u64(&__text_start as u64);
+            puts("\n  stack  = ");
+            put_hex_u64(&__stack_bottom as u64);
+            puts("..");
+            put_hex_u64(&__stack_top as u64);
+            puts("\n");
+            ShellAction::Continue
+        }
+        'q' => {
+            puts("bye!\n");
+            ShellAction::Quit
+        }
+        _ => ShellAction::Continue,
+    };
+}
+
+@test
+fn test_ring_buffer_fifo() {
+    assert(ring_push('h'));
+    assert(ring_push('i'));
+    assert(ring_push('q'));
+    assert_eq(ring_pop(), 'h');
+    assert_eq(ring_pop(), 'i');
+    assert_eq(ring_pop(), 'q');
+    assert_eq(ring_pop(), 0);
+}
+
+@entry
+fn kmain() -> ! {
+    puts("mantle> ");
+    // Seed a scripted session so `mantle run examples/uart_shell.mantle` executes non-interactively
+    let _ = ring_push('h');
+    let _ = ring_push('i');
+    let _ = ring_push('q');
+
+    loop {
+        let mut c: u8 = ring_pop();
+        if c == 0 {
+            wait Uart0.lsr.data_ready;
+            c = Uart0.rbr;
+        }
+        match dispatch_cmd(c) {
+            ShellAction::Continue => {}
+            ShellAction::Quit => break,
+        }
+    }
+
+    Power.finisher = 0x5555;
+    loop {
+        asm("wfi");
+    }
+}

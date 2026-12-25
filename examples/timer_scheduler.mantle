@@ -1,0 +1,139 @@
+// examples/timer_scheduler.mantle
+//
+// Turnkey bare-metal cooperative scheduler driven by the RISC-V CLINT timer IRQ.
+// Demonstrates:
+// - Turnkey non-naked `@entry fn kmain() -> !` (Mantle generates `__mantle_reset`)
+// - Reusable `mmio Uart` handle bound via `const Uart0: Uart = Uart @ 0x1000_0000;`
+// - `@irq(priority = 1)` machine timer interrupt with `AtomicU64` + `critical { ... }`
+// - Wrapping timer deltas (`now -% last`) and exhaustive `match` task states
+// - Co-located `@test` unit tests runnable via `mantle test examples/timer_scheduler.mantle`
+
+mmio Uart {
+    thr: wo u8 @ 0x00,
+    lsr: ro u8 @ 0x05 {
+        tx_empty: bit 5,
+    },
+}
+
+mmio Clint @ 0x0200_0000 {
+    mtimecmp: rw u64 @ 0x4000,
+    mtime: ro u64 @ 0xBFF8,
+}
+
+mmio Power @ 0x0010_0000 {
+    finisher: wo u32 @ 0x00,
+}
+
+const Uart0: Uart = Uart @ 0x1000_0000;
+const TICK_INTERVAL: u64 = 50000;
+
+enum TaskState: u8 {
+    Ready,
+    Running,
+    Done,
+}
+
+struct TaskStats {
+    heartbeats: u32,
+    sensor_samples: u32,
+}
+
+static TICKS: AtomicU64 = 0;
+static mut STATS: TaskStats = TaskStats {
+    heartbeats: 0,
+    sensor_samples: 0,
+};
+
+@irq_safe
+fn putc(u: Uart, c: u8) {
+    wait u.lsr.tx_empty;
+    u.thr = c;
+}
+
+@irq_safe
+fn puts(u: Uart, s: []const u8) {
+    for b in s {
+        putc(u, b);
+    }
+}
+
+@irq(priority = 1)
+fn timer_isr() {
+    let now: u64 = Clint.mtime;
+    Clint.mtimecmp = now +% TICK_INTERVAL;
+    let _ = TICKS.add(1);
+    STATS.heartbeats += 1;
+}
+
+fn enable_machine_timer() {
+    let now: u64 = Clint.mtime;
+    Clint.mtimecmp = now +% TICK_INTERVAL;
+    asm(
+    "la t0, timer_isr; csrw mtvec, t0; li t1, 128; csrs mie, t1; csrsi mstatus, 8",
+    clobber("t0", "t1", "memory"),
+    );
+}
+
+fn step_task(state: TaskState, elapsed: u64, period: u64) -> TaskState {
+    match state {
+        TaskState::Ready => {
+            if elapsed >= period {
+                return TaskState::Running;
+            }
+            return TaskState::Ready;
+        }
+        TaskState::Running => return TaskState::Done,
+        TaskState::Done => return TaskState::Done,
+    }
+}
+
+@test
+fn test_scheduler_state_transitions() {
+    let s0: TaskState = step_task(TaskState::Ready, 1, 2);
+    let s1: TaskState = step_task(s0, 2, 2);
+    let s2: TaskState = step_task(s1, 3, 2);
+    assert(match s0 { TaskState::Ready => true, _ => false });
+    assert(match s1 { TaskState::Running => true, _ => false });
+    assert(match s2 { TaskState::Done => true, _ => false });
+}
+
+@entry
+fn kmain() -> ! {
+    puts(Uart0, "mantle timer scheduler boot\n");
+    enable_machine_timer();
+
+    let mut last_tick: u64 = TICKS.load();
+    let mut sensor_state: TaskState = TaskState::Ready;
+
+    while TICKS.load() < 4 {
+        wait TICKS.load() != last_tick;
+        let now: u64 = TICKS.load();
+        let delta: u64 = now -% last_tick;
+        last_tick = now;
+
+        sensor_state = step_task(sensor_state, delta, 1);
+        match sensor_state {
+            TaskState::Running => {
+                critical {
+                    STATS.sensor_samples += 1;
+                }
+                puts(Uart0, "  [task] sensor sampled\n");
+                sensor_state = TaskState::Ready;
+            }
+            TaskState::Ready | TaskState::Done => {}
+        }
+    }
+
+    let mut hb: u32 = 0;
+    critical {
+        hb = STATS.heartbeats;
+    }
+    if hb >= 4 {
+        puts(Uart0, "scheduler complete\n");
+    }
+
+    Power.finisher = 0x5555;
+    loop {
+        asm("wfi");
+    }
+}

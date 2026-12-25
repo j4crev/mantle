@@ -2080,3 +2080,118 @@ fn kmain() -> ! {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_reference_examples_build_test_and_boot() {
+    use mantle::driver::test_file;
+    use mantle::objfmt::OutputFormat;
+    use mantle::qemu::run_captured;
+    use mantle::stack_audit::StackUsage;
+    use std::path::Path;
+
+    let dir = temp_build_dir("ref_examples");
+
+    // 1. examples/timer_scheduler.mantle: boots in QEMU + passes `mantle test`
+    let sched_path = Path::new("examples/timer_scheduler.mantle");
+    let sched_opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("sched"),
+        ..CompileOptions::default()
+    };
+    let sched_built = build_file(sched_path, &sched_opts).expect("timer_scheduler build failed");
+    let sched_run = run_captured(
+        &sched_opts.board,
+        &sched_built.elf_path,
+        Duration::from_secs(5),
+    )
+    .expect("timer_scheduler qemu failed");
+    assert_eq!(sched_run.exit_code, 0);
+    assert!(
+        sched_run.stdout.contains("mantle timer scheduler boot\n")
+            && sched_run.stdout.contains("scheduler complete\n"),
+        "unexpected stdout: {}",
+        sched_run.stdout
+    );
+    let sched_test = test_file(sched_path, &sched_opts).expect("timer_scheduler test failed");
+    assert_eq!(sched_test.passed, 1);
+    assert_eq!(sched_test.failed, 0);
+
+    // 2. examples/uart_shell.mantle: boots in QEMU + passes `mantle test`
+    let shell_path = Path::new("examples/uart_shell.mantle");
+    let shell_opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("shell"),
+        ..CompileOptions::default()
+    };
+    let shell_built = build_file(shell_path, &shell_opts).expect("uart_shell build failed");
+    let shell_run = run_captured(
+        &shell_opts.board,
+        &shell_built.elf_path,
+        Duration::from_secs(5),
+    )
+    .expect("uart_shell qemu failed");
+    assert_eq!(shell_run.exit_code, 0);
+    assert!(
+        shell_run
+            .stdout
+            .contains("commands: [h]elp [i]nfo [q]uit\n")
+            && shell_run.stdout.contains("0x0000000080000000")
+            && shell_run.stdout.contains("bye!\n"),
+        "unexpected stdout: {}",
+        shell_run.stdout
+    );
+    let shell_test = test_file(shell_path, &shell_opts).expect("uart_shell test failed");
+    assert_eq!(shell_test.passed, 1);
+    assert_eq!(shell_test.failed, 0);
+
+    // 3. examples/cortex_m4_blinky.mantle: builds for arm-cortex-m4 (.hex) & arm-cortex-m4-qemu (.bin)
+    let cm4_path = Path::new("examples/cortex_m4_blinky.mantle");
+    let cm4_built = build_file(
+        cm4_path,
+        &CompileOptions {
+            board: BoardProfile::arm_cortex_m4(),
+            opt: OptLevel::Oz,
+            format: OutputFormat::Hex,
+            build_dir: dir.join("cm4_hex"),
+            ..CompileOptions::default()
+        },
+    )
+    .expect("cortex_m4_blinky hex build failed");
+    match cm4_built.audit.stack {
+        StackUsage::Bounded { irq_layers, .. } => {
+            assert_eq!(irq_layers.len(), 2);
+            assert_eq!(irq_layers[0].hw_frame_bytes, 36);
+            assert_eq!(irq_layers[1].hw_frame_bytes, 36);
+        }
+        other => panic!("expected bounded cm4 stack, got {other:?}"),
+    }
+    let cm4_qemu_built = build_file(
+        cm4_path,
+        &CompileOptions {
+            board: BoardProfile::arm_cortex_m4_qemu(),
+            opt: OptLevel::Oz,
+            format: OutputFormat::Bin,
+            build_dir: dir.join("cm4_bin"),
+            ..CompileOptions::default()
+        },
+    )
+    .expect("cortex_m4_blinky qemu bin build failed");
+    assert!(cm4_qemu_built.artifact_bytes >= 17 * 4);
+
+    // 4. examples/aarch64_uart.mantle: builds cleanly at 0x4000_0000
+    let aa64_built = build_file(
+        Path::new("examples/aarch64_uart.mantle"),
+        &CompileOptions {
+            board: BoardProfile::aarch64_qemu_virt(),
+            opt: OptLevel::O2,
+            build_dir: dir.join("aa64"),
+            ..CompileOptions::default()
+        },
+    )
+    .expect("aarch64_uart build failed");
+    assert_eq!(aa64_built.entry_addr, 0x4000_0000);
+
+    let _ = fs::remove_dir_all(&dir);
+}

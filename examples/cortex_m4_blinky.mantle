@@ -1,0 +1,65 @@
+// examples/cortex_m4_blinky.mantle
+//
+// Turnkey ARM Cortex-M4 Flash firmware (zero startup assembly, zero manual linker script).
+// Build & inspect:
+//   mantle build examples/cortex_m4_blinky.mantle --board arm-cortex-m4 --format hex
+//   mantle size  examples/cortex_m4_blinky.mantle --board arm-cortex-m4
+//   mantle build examples/cortex_m4_blinky.mantle --board arm-cortex-m4-qemu --format bin
+
+mmio GpioA @ 0x4002_0000 {
+    moder: rw u32 @ 0x00,
+    odr: rw u32 @ 0x14 {
+        led: bit 5,
+    },
+}
+
+mmio SysTick @ 0xE000_E010 {
+    csr: rw u32 @ 0x00 {
+        enable: bit 0,
+        tickint: bit 1,
+        clksource: bit 2,
+    },
+    rvr: rw u32 @ 0x04,
+}
+
+@repr(C)
+struct DmaPacket {
+    len: u16,
+    flags: u16,
+}
+
+static TICKS: AtomicU32 = 0;
+static mut LED_STATE: bool = false;
+static mut DMA_SLOT: DmaPacket = DmaPacket { len: 0, flags: 0 };
+
+@irq(vector = "systick", priority = 1)
+fn systick_handler() {
+    let _ = TICKS.add(1);
+}
+
+@irq(vector = "irq0", priority = 2)
+fn dma_complete_isr() {
+    GpioA.odr.led = true;
+}
+
+@entry
+fn kmain() -> ! {
+    // Configure SysTick for periodic interrupts
+    SysTick.rvr = 16000 - 1;
+    SysTick.csr.clksource = true;
+    SysTick.csr.tickint = true;
+    SysTick.csr.enable = true;
+
+    let pkt: *volatile DmaPacket = &mut DMA_SLOT as *volatile DmaPacket;
+    pkt.len = 64;
+    pkt.flags = 1;
+    wait pkt.flags != 0;
+
+    let mut next_toggle: u32 = 500;
+    loop {
+        wait TICKS.load() >= next_toggle;
+        LED_STATE = !LED_STATE;
+        GpioA.odr.led = LED_STATE;
+        next_toggle +%= 500;
+    }
+}

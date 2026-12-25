@@ -1643,3 +1643,188 @@ fn bad(p: *volatile u8) -> []volatile u8 {
         "E0502",
     );
 }
+
+#[test]
+fn formatter_idempotency_and_lsp_diagnostics_hover_definition_format() {
+    use mantle::fmt::format_source;
+    use mantle::lsp::{JsonVal, LspServer, parse_json};
+
+    // 1. Formatter normalizes indentation, spacing, comments, and is idempotent
+    let messy = "mmio Uart0@0x1000_0000{\nthr:wo u8@0x00, // tx\nlsr:ro u8@0x05{tx_empty:bit 5,},\n}\n\n\n@entry\nfn kmain()->!{\nlet mut x:u32=1+2*3;\nif x==7{\nUart0.thr=(x&0xff)as u8;\n}\nloop{\nasm(\"wfi\");\n}\n}\n";
+    let once = format_source(messy).expect("format failed");
+    let twice = format_source(&once).expect("second format failed");
+    assert_eq!(once, twice, "formatter must be idempotent");
+    assert!(once.contains("mmio Uart0 @ 0x1000_0000 {"), "{once}");
+    assert!(once.contains("    thr: wo u8 @ 0x00, // tx"), "{once}");
+    assert!(once.contains("fn kmain() -> ! {"), "{once}");
+    assert!(once.contains("    let mut x: u32 = 1 + 2 * 3;"), "{once}");
+    assert!(
+        once.contains("        Uart0.thr = (x & 0xff) as u8;"),
+        "{once}"
+    );
+
+    // Formatted code still passes full Mantle typechecking!
+    let _ = check_ok(&once);
+
+    // Every example file in `examples/` formats cleanly and idempotently
+    for entry in std::fs::read_dir("examples").unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) == Some("mantle") {
+            let src = std::fs::read_to_string(&path).unwrap();
+            let f1 = format_source(&src).expect("example format failed");
+            let f2 = format_source(&f1).expect("example second format failed");
+            assert_eq!(f1, f2, "non-idempotent formatting on {}", path.display());
+        }
+    }
+
+    // 2. LSP server: initialize -> didOpen (error E0102) -> didChange (fixed) -> hover -> definition -> formatting
+    let mut server = LspServer::default();
+    let init_req =
+        parse_json(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#).unwrap();
+    let (resps, exit) = server.handle_message(&init_req);
+    assert!(!exit);
+    assert_eq!(resps.len(), 1);
+    assert_eq!(
+        resps[0]
+            .get("result")
+            .and_then(|r| r.get("capabilities"))
+            .and_then(|c| c.get("hoverProvider")),
+        Some(&JsonVal::Bool(true))
+    );
+
+    let uri = "file:///tmp/lsp_demo.mantle";
+    let bad_src = "mmio Uart0 @ 0x1000_0000 {\n    thr: wo u8 @ 0x00,\n    lsr: ro u8 @ 0x05 { tx_empty: bit 5 },\n}\nfn bad() -> u8 {\n    return Uart0.thr;\n}\n";
+    let open_msg = JsonVal::Obj(vec![
+        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+        ("method".into(), JsonVal::Str("textDocument/didOpen".into())),
+        (
+            "params".into(),
+            JsonVal::Obj(vec![(
+                "textDocument".into(),
+                JsonVal::Obj(vec![
+                    ("uri".into(), JsonVal::Str(uri.into())),
+                    ("text".into(), JsonVal::Str(bad_src.into())),
+                ]),
+            )]),
+        ),
+    ]);
+    let (diags_resps, _) = server.handle_message(&open_msg);
+    let diag_str = diags_resps[0].serialize();
+    assert!(
+        diag_str.contains("E0102"),
+        "expected E0102 diagnostic: {diag_str}"
+    );
+
+    let good_src = "mmio Uart0 @ 0x1000_0000 {\n    thr: wo u8 @ 0x00,\n    lsr: ro u8 @ 0x05 { tx_empty: bit 5 },\n}\nfn putc(c: u8) {\n    wait Uart0.lsr.tx_empty;\n    Uart0.thr = c;\n}\n";
+    let change_msg = JsonVal::Obj(vec![
+        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+        (
+            "method".into(),
+            JsonVal::Str("textDocument/didChange".into()),
+        ),
+        (
+            "params".into(),
+            JsonVal::Obj(vec![
+                (
+                    "textDocument".into(),
+                    JsonVal::Obj(vec![("uri".into(), JsonVal::Str(uri.into()))]),
+                ),
+                (
+                    "contentChanges".into(),
+                    JsonVal::Arr(vec![JsonVal::Obj(vec![(
+                        "text".into(),
+                        JsonVal::Str(good_src.into()),
+                    )])]),
+                ),
+            ]),
+        ),
+    ]);
+    let (clean_resps, _) = server.handle_message(&change_msg);
+    assert!(
+        clean_resps[0].serialize().contains("\"diagnostics\":[]"),
+        "expected zero diagnostics after fix: {}",
+        clean_resps[0].serialize()
+    );
+
+    // Hardware-aware hover on `Uart0.lsr` (line 5, char 16 -> inside `lsr`)
+    let hover_req = JsonVal::Obj(vec![
+        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+        ("id".into(), JsonVal::Num(2)),
+        ("method".into(), JsonVal::Str("textDocument/hover".into())),
+        (
+            "params".into(),
+            JsonVal::Obj(vec![
+                (
+                    "textDocument".into(),
+                    JsonVal::Obj(vec![("uri".into(), JsonVal::Str(uri.into()))]),
+                ),
+                (
+                    "position".into(),
+                    JsonVal::Obj(vec![
+                        ("line".into(), JsonVal::Num(5)),
+                        ("character".into(), JsonVal::Num(16)),
+                    ]),
+                ),
+            ]),
+        ),
+    ]);
+    let (hover_resps, _) = server.handle_message(&hover_req);
+    let hover_str = hover_resps[0].serialize();
+    assert!(
+        hover_str.contains("0x10000005") && hover_str.contains("tx_empty"),
+        "expected hardware address & bitfield hover: {hover_str}"
+    );
+
+    // Go-to-definition on `Uart0.lsr` jumps to line 2 (register declaration)
+    let def_req = JsonVal::Obj(vec![
+        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+        ("id".into(), JsonVal::Num(3)),
+        (
+            "method".into(),
+            JsonVal::Str("textDocument/definition".into()),
+        ),
+        (
+            "params".into(),
+            JsonVal::Obj(vec![
+                (
+                    "textDocument".into(),
+                    JsonVal::Obj(vec![("uri".into(), JsonVal::Str(uri.into()))]),
+                ),
+                (
+                    "position".into(),
+                    JsonVal::Obj(vec![
+                        ("line".into(), JsonVal::Num(5)),
+                        ("character".into(), JsonVal::Num(16)),
+                    ]),
+                ),
+            ]),
+        ),
+    ]);
+    let (def_resps, _) = server.handle_message(&def_req);
+    let def_line = def_resps[0]
+        .get("result")
+        .and_then(|r| r.get("range"))
+        .and_then(|r| r.get("start"))
+        .and_then(|s| s.get("line"))
+        .and_then(|v| v.as_i64());
+    assert_eq!(def_line, Some(2));
+
+    // Document formatting returns a TextEdit
+    let fmt_req = JsonVal::Obj(vec![
+        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+        ("id".into(), JsonVal::Num(4)),
+        (
+            "method".into(),
+            JsonVal::Str("textDocument/formatting".into()),
+        ),
+        (
+            "params".into(),
+            JsonVal::Obj(vec![(
+                "textDocument".into(),
+                JsonVal::Obj(vec![("uri".into(), JsonVal::Str(uri.into()))]),
+            )]),
+        ),
+    ]);
+    let (fmt_resps, _) = server.handle_message(&fmt_req);
+    assert!(fmt_resps[0].serialize().contains("newText"));
+}

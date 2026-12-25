@@ -89,6 +89,8 @@ mantle build [target] [options]        # Compile, link, and run ELF + .stack_siz
 mantle run   [target] [options]        # Build and boot in QEMU with UART streamed to stdout
 mantle test  [target] [options]        # Build and run @test functions headlessly in QEMU
 mantle size  [target] [options]        # Display Flash/RAM section sizes & .stack_sizes call tree
+mantle fmt   [--check] [paths...]      # Format .mantle files in-place (or verify with --check)
+mantle lsp   [--board <name>]          # Run the Mantle Language Server over stdio (JSON-RPC 2.0)
 mantle svd   <chip.svd> [-o out.mantle] # Generate `mmio` blocks from CMSIS-SVD XML
 ```
 

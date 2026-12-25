@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use std::process;
 
 use mantle::driver::{CompileOptions, OptLevel, build_file, check_file, test_file};
+use mantle::fmt::format_source;
 use mantle::layout::BoardProfile;
+use mantle::lsp;
 use mantle::objfmt::OutputFormat;
 use mantle::project::load_manifest;
 use mantle::qemu;
@@ -17,6 +19,8 @@ fn print_usage() {
 
 USAGE:
     mantle <command> [file.mantle | project_dir | mantle.toml] [options]
+    mantle fmt [--check] [file.mantle | dir ...]
+    mantle lsp [--board <name>]
     mantle svd <file.svd> [-o <out.mantle>]
 
 COMMANDS:
@@ -25,6 +29,8 @@ COMMANDS:
     run   [target]      Build and boot directly in QEMU with UART streamed to terminal
     test  [target]      Build and run `@test` functions headlessly in QEMU
     size  [target]      Show Flash/RAM section sizes and call-graph `.stack_sizes` tree
+    fmt   [paths...]    Format `.mantle` source files in-place (or verify with `--check`)
+    lsp                 Run the Mantle Language Server over stdio (JSON-RPC 2.0)
     svd   <file.svd>    Generate Mantle `mmio` blocks from a CMSIS-SVD XML file
 
     If [target] is omitted, Mantle looks for 'mantle.toml' in the current directory.
@@ -53,6 +59,14 @@ fn main() {
     let cmd = args[0].as_str();
     if cmd == "svd" {
         run_svd_cmd(&args[1..]);
+        return;
+    }
+    if cmd == "fmt" {
+        run_fmt_cmd(&args[1..]);
+        return;
+    }
+    if cmd == "lsp" {
+        run_lsp_cmd(&args[1..]);
         return;
     }
     if !matches!(cmd, "check" | "build" | "run" | "test" | "size") {
@@ -398,5 +412,133 @@ fn run_svd_cmd(args: &[String]) {
             eprintln!("error: {e}");
             process::exit(1);
         }
+    }
+}
+
+fn collect_mantle_files(path: &std::path::Path, out: &mut Vec<PathBuf>) {
+    if path.is_file() {
+        if path.extension().and_then(|s| s.to_str()) == Some("mantle") {
+            out.push(path.to_path_buf());
+        }
+    } else if path.is_dir()
+        && let Ok(entries) = fs::read_dir(path)
+    {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name = entry.file_name();
+            if name == ".git" || name == ".mantle" || name == "target" {
+                continue;
+            }
+            collect_mantle_files(&p, out);
+        }
+    }
+}
+
+fn run_fmt_cmd(args: &[String]) {
+    let mut check_only = false;
+    let mut targets: Vec<PathBuf> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--check" => check_only = true,
+            "-h" | "--help" => {
+                print_usage();
+                return;
+            }
+            other if other.starts_with('-') => {
+                eprintln!("error: unknown option '{other}'");
+                process::exit(2);
+            }
+            p => targets.push(PathBuf::from(p)),
+        }
+    }
+    if targets.is_empty() {
+        targets.push(PathBuf::from("."));
+    }
+
+    let mut files = Vec::new();
+    for t in &targets {
+        if t.is_file() {
+            files.push(t.clone());
+        } else if t.is_dir() {
+            collect_mantle_files(t, &mut files);
+        } else {
+            eprintln!("error: path '{}' not found", t.display());
+            process::exit(1);
+        }
+    }
+    files.sort();
+    if files.is_empty() {
+        eprintln!("no '.mantle' files found");
+        return;
+    }
+
+    let mut unformatted = 0usize;
+    for path in &files {
+        let src = match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: failed to read '{}': {e}", path.display());
+                process::exit(1);
+            }
+        };
+        match format_source(&src) {
+            Ok(formatted) => {
+                if formatted != src {
+                    unformatted += 1;
+                    if check_only {
+                        eprintln!("would reformat '{}'", path.display());
+                    } else if let Err(e) = fs::write(path, formatted) {
+                        eprintln!("error: failed to write '{}': {e}", path.display());
+                        process::exit(1);
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("error formatting '{}':\n{e}", path.display());
+                process::exit(1);
+            }
+        }
+    }
+    if check_only && unformatted > 0 {
+        process::exit(1);
+    }
+}
+
+fn run_lsp_cmd(args: &[String]) {
+    let mut board = BoardProfile::riscv64_qemu_virt();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--board" => {
+                i += 1;
+                let Some(name) = args.get(i) else {
+                    eprintln!("error: --board requires a value");
+                    process::exit(2);
+                };
+                match BoardProfile::from_name(name) {
+                    Some(b) => board = b,
+                    None => {
+                        eprintln!(
+                            "error: unknown board '{name}' (supported: {})",
+                            BoardProfile::supported_names()
+                        );
+                        process::exit(2);
+                    }
+                }
+            }
+            "-h" | "--help" => {
+                print_usage();
+                return;
+            }
+            other => {
+                eprintln!("error: unknown option '{other}'");
+                process::exit(2);
+            }
+        }
+        i += 1;
+    }
+    if let Err(e) = lsp::run_stdio(board) {
+        eprintln!("lsp error: {e}");
+        process::exit(1);
     }
 }

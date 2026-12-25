@@ -1,23 +1,49 @@
 # Mantle Examples
 
-## `hello_uart.mantle`
+## 1. `hello_uart.mantle` (RISC-V `virt` — Manual `@naked` Boot)
 
-Flagship bare-metal `riscv64` QEMU `virt` program:
+Flagship minimal bare-metal `riscv64` QEMU `virt` program:
 - Declares `Uart0` (NS16550A @ `0x1000_0000`) and `Power` (SiFive test finisher @ `0x0010_0000`) with `mmio` blocks.
-- Polls `Uart0.lsr.tx_empty` using `wait`, prints `"hello from mantle\n"`, writes `0x5555` to cleanly power off QEMU, and loops on `wfi`.
-
-### Run & Inspect
+- Uses an explicit `@entry @naked fn _start() -> !` trampoline and polls `Uart0.lsr.tx_empty` with `wait`.
 
 ```sh
-# Fast frontend & static checks only
-cargo run -- check examples/hello_uart.mantle
+mantle run  examples/hello_uart.mantle
+mantle size examples/hello_uart.mantle
+```
 
-# Build ELF and inspect generated LLVM IR + auto-generated link.ld
-cargo run -- build examples/hello_uart.mantle --emit-ll --emit-ld
+## 2. `timer_scheduler.mantle` (RISC-V `virt` — Turnkey Timer-IRQ Cooperative Scheduler)
 
-# Boot directly in QEMU (prints "hello from mantle" and exits 0)
-cargo run -- run examples/hello_uart.mantle
+Demonstrates turnkey non-naked `@entry fn kmain() -> !` startup, reusable `mmio Uart` handles (`const Uart0: Uart = Uart @ 0x1000_0000;`), CLINT machine timer `@irq(priority = 1)`, `AtomicU64` + `critical { ... }` shared-state safety, wrapping timer deltas (`-%`), exhaustive `match`, and co-located `@test` unit tests.
 
-# Disassemble the linked RISC-V ELF
-llvm-objdump-19 -d .mantle/build/hello_uart.elf
+```sh
+mantle run  examples/timer_scheduler.mantle
+mantle test examples/timer_scheduler.mantle
+mantle size examples/timer_scheduler.mantle
+```
+
+## 3. `uart_shell.mantle` (RISC-V `virt` — Ring-Buffer UART Shell & Linker Symbols)
+
+Demonstrates `extern static` linker symbols (`__text_start`, `__stack_bottom`, `__stack_top`), an `AtomicUsize` FIFO ring buffer, exhaustive `match` command dispatch, and headless unit testing.
+
+```sh
+mantle run  examples/uart_shell.mantle
+mantle test examples/uart_shell.mantle
+```
+
+## 4. `cortex_m4_blinky.mantle` (ARM Cortex-M4 — Turnkey Flash & Vector Table)
+
+Demonstrates zero-assembly Flash boot on `arm-cortex-m4` (`0x0800_0000`) and `arm-cortex-m4-qemu` (`0x0000_0000`), declarative `.vectors` via `@irq(vector = "systick", priority = 1)` and `@irq(vector = "irq0", priority = 2)`, `AtomicU32`, `*volatile` DMA packet polling, and preemptive `.stack_sizes` verification (including 36 B Cortex-M4 hardware frames).
+
+```sh
+mantle build examples/cortex_m4_blinky.mantle --board arm-cortex-m4 --format hex
+mantle size  examples/cortex_m4_blinky.mantle --board arm-cortex-m4
+```
+
+## 5. `aarch64_uart.mantle` (AArch64 `virt` — Turnkey PL011 UART Boot)
+
+Demonstrates turnkey AArch64 startup (`__mantle_reset` with `adrp`/`mov sp`/`.bss` zeroing), `extern static __stack_top`, and PL011 UART polling.
+
+```sh
+mantle build examples/aarch64_uart.mantle --board aarch64-qemu-virt
+mantle size  examples/aarch64_uart.mantle --board aarch64-qemu-virt
 ```

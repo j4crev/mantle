@@ -8,29 +8,34 @@
 - [README (`README.md`)](README.md): Overview, benchmarks (53 ms build, 83 ms QEMU boot, 72 B `.text`), prerequisites, CLI usage, and `mantle.toml` quickstart.
 
 Local CLI workflow once built (`cargo build --release`):
-- `mantle check [file.mantle | dir | mantle.toml]` — fast frontend + MMIO/`wait`/effect/recursion checks
-- `mantle build [target] [--board ...] [--opt 0|2|z] [--format elf|bin|hex] [--emit-ll] [--emit-ld]` — compile, link, run ELF32/ELF64 runtime-call + `.stack_sizes` stack-budget audit, and optionally emit `.bin`/`.hex`
-- `mantle run [target]` — build and boot directly in `qemu-system-riscv64` (`virt`, `-bios none`) with UART on stdout
-- `mantle svd <chip.svd> [-o regs.mantle]` — generate `mmio` blocks from CMSIS-SVD XML
+- `mantle check [file.mantle | dir | mantle.toml]` — fast frontend + MMIO/`wait`/effect/IRQ-race/recursion checks
+- `mantle build [target] [--board ...] [--opt 0|2|z] [--format elf|bin|hex] [-g] [--emit-ll] [--emit-ld]` — compile, link, run ELF32/ELF64 runtime-call + preemptive `.stack_sizes` stack-budget audit, optionally emit DWARF debug info and `.bin`/`.hex`
+- `mantle run [target] [--gdb]` — build and boot directly in QEMU with UART on stdout (`--gdb` enables DWARF + `-s -S` on `tcp::1234`)
+- `mantle test [target]` — build and run `@test` functions (`assert`/`assert_eq` + trap recovery) headlessly in QEMU
+- `mantle size [target]` — show Flash/RAM section breakdown and call-graph `.stack_sizes` tree
+- `mantle fmt [--check] [paths...]` — format `.mantle` files in-place or check formatting
+- `mantle lsp [--board <name>]` — zero-dependency JSON-RPC 2.0 Language Server over stdio (diagnostics, MMIO hover, go-to-def, formatting)
+- `mantle svd <chip.svd> [-o regs.mantle]` — generate reusable `mmio` blocks & register arrays from CMSIS-SVD XML
 
 ## Core Documentation
 
-- [Language Guide (`docs/language-guide.md`)](docs/language-guide.md): Types, `mmio` blocks (`ro`/`wo`/`rw`/`w1c` + bitfields), `wait`, `static`/`static mut` globals, pointers & sub-slicing, exhaustive `match`, `@packed`/`@repr(C)` structs, backed enums, fixed arrays `[T; N]`, named inline `asm`, attributes, explicit `import "rel/path.mantle";`, and `mantle.toml`.
-- [Bare-Metal Safety & Audits (`docs/bare-metal-safety.md`)](docs/bare-metal-safety.md): Error codes (`E0091`–`E0502`), `w1c` write semantics, `wait` volatile-dependency checking, `&mmio` and stack-return guards, `@allow(recursion; max_depth = N)`, `.stack_sizes` budget verification, and zero-hidden-runtime-call ELF auditing.
-- [Architecture & Design (`DESIGN.md`)](DESIGN.md): Compiler pipeline, MIR/LLVM lowering design, linker layout guarantees, and roadmap.
-- [Examples (`examples/README.md`)](examples/README.md): Flagship `examples/hello_uart.mantle` and disassembly recipes.
+- [Language Guide (`docs/language-guide.md`)](docs/language-guide.md): Types, reusable `mmio` blocks (`ro`/`wo`/`rw`/`w1c`, register arrays, bitfields), `wait`, `static`/`static mut`/`extern static`, atomics & `critical { ... }`, `*volatile`/`[]volatile` DMA pointers & sub-slicing, exhaustive `match`, checked/wrapping/saturating math, `@packed`/`@repr(C)` structs, backed enums, fixed arrays `[T; N]`, named inline `asm`, `@entry`/`@irq(priority, vector)`/`@test`, explicit `import "rel/path.mantle";`, and `mantle.toml`.
+- [Bare-Metal Safety & Audits (`docs/bare-metal-safety.md`)](docs/bare-metal-safety.md): Error codes (`E0091`–`E0607`), `w1c` write semantics, `wait` volatile-dependency checking, IRQ race analysis, `&mmio` and stack-return guards, `@allow(recursion; max_depth = N)`, preemptive `.stack_sizes` budget verification, and zero-hidden-runtime-call ELF auditing.
+- [Architecture & Design (`DESIGN.md`)](DESIGN.md): Compiler pipeline, MIR/LLVM lowering design, linker layout guarantees, and roadmap status.
+- [Examples (`examples/README.md`)](examples/README.md): Reference firmware (`hello_uart`, `timer_scheduler`, `uart_shell`, `cortex_m4_blinky`, `aarch64_uart`).
 
 ## Compiler Source Map
 
 - `src/lexer.rs` — zero-copy tokenizer with global span offset support (`FileMap`)
 - `src/ast.rs` & `src/parser.rs` — arena-indexed AST and recursive-descent/Pratt parser
-- `src/sema.rs` — type checker, MMIO/bitfield checks, `wait` volatile propagation, effect tracking, call-graph cycle detection
-- `src/mir.rs` — Mantle IR (explicit CFG, in-place aggregate/array init, volatile MMIO ops)
-- `src/codegen_llvm.rs` — pure-Rust LLVM IR (`.ll`, opaque pointers, `nobuiltin`, `@naked`, `.text.entry`)
-- `src/layout.rs` & `src/project.rs` — `riscv64-qemu-virt`, `aarch64-qemu-virt`, and `arm-cortex-m4` board profiles, `link.ld` generator, and `mantle.toml` parser
+- `src/sema.rs` — type checker, MMIO/bitfield/array checks, `wait` volatile propagation, IRQ race analysis, effect tracking, call-graph cycle detection
+- `src/mir.rs` — Mantle IR (explicit CFG, in-place aggregate/array init, volatile MMIO/DMA ops, atomics, `critical`, `@test` assertions)
+- `src/codegen_llvm.rs` — pure-Rust LLVM IR (`.ll`, opaque pointers, `nobuiltin`, `__mantle_reset`, Cortex-M `.vectors`, DWARF metadata, QEMU test harness)
+- `src/layout.rs` & `src/project.rs` — `riscv64-qemu-virt`, `aarch64-qemu-virt`, `arm-cortex-m4`, and `arm-cortex-m4-qemu` board profiles, `link.ld` generator, and `mantle.toml` parser
 - `src/objfmt.rs` & `src/svd.rs` — pure-Rust ELF → `.bin`/`.hex` image converter and CMSIS-SVD → `mmio` generator
-- `src/stack_audit.rs` — pure-Rust ELF32/ELF64 `.symtab` + `.stack_sizes` stack-budget and zero-runtime-call auditor
-- `src/driver.rs`, `src/qemu.rs`, `src/main.rs` — multi-file `import` loader, `clang`/`ld.lld` pipeline, QEMU runner, and CLI
+- `src/stack_audit.rs` — pure-Rust ELF32/ELF64 `.symtab` + preemptive `.stack_sizes` auditor and `mantle size` reporter
+- `src/fmt.rs` & `src/lsp.rs` — comment-preserving source formatter (`mantle fmt`) and zero-dependency LSP (`mantle lsp`)
+- `src/driver.rs`, `src/qemu.rs`, `src/main.rs` — multi-file `import` loader, `clang`/`ld.lld` pipeline, QEMU runner & test harness, and CLI
 - `tests/frontend_tests.rs` & `tests/e2e_qemu.rs` — compile-pass/compile-fail unit tests and automated QEMU boot tests
 
 ## Optional (Contributing to Mantle Itself)
