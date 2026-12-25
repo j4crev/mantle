@@ -4,19 +4,23 @@ use std::process;
 
 use mantle::driver::{CompileOptions, OptLevel, build_file, check_file};
 use mantle::layout::BoardProfile;
+use mantle::project::load_manifest;
 use mantle::qemu;
+use mantle::stack_audit::StackUsage;
 
 fn print_usage() {
     eprintln!(
         r#"mantle — bare-metal systems programming language
 
 USAGE:
-    mantle <command> <file.mt> [options]
+    mantle <command> [file.mt | project_dir | mantle.toml] [options]
 
 COMMANDS:
-    check <file.mt>     Lex, parse, typecheck, and run static bare-metal safety checks
-    build <file.mt>     Compile and link into a freestanding ELF binary
-    run   <file.mt>     Build and boot directly in QEMU with UART streamed to terminal
+    check [target]      Lex, parse, typecheck, and run static bare-metal safety checks
+    build [target]      Compile and link into a freestanding ELF binary
+    run   [target]      Build and boot directly in QEMU with UART streamed to terminal
+
+    If [target] is omitted, Mantle looks for 'mantle.toml' in the current directory.
 
 OPTIONS:
     --board <name>      Target board profile (default: riscv64-qemu-virt)
@@ -44,7 +48,12 @@ fn main() {
     }
 
     let mut input: Option<PathBuf> = None;
-    let mut opts = CompileOptions::default();
+    let mut cli_board: Option<BoardProfile> = None;
+    let mut cli_opt: Option<OptLevel> = None;
+    let mut cli_emit_ll = false;
+    let mut cli_emit_ld = false;
+    let mut cli_linker_script: Option<PathBuf> = None;
+    let mut cli_output: Option<PathBuf> = None;
 
     let mut i = 1usize;
     while i < args.len() {
@@ -56,7 +65,7 @@ fn main() {
                     process::exit(2);
                 };
                 match BoardProfile::from_name(name) {
-                    Some(b) => opts.board = b,
+                    Some(b) => cli_board = Some(b),
                     None => {
                         eprintln!("error: unknown board '{name}' (supported: riscv64-qemu-virt)");
                         process::exit(2);
@@ -70,22 +79,22 @@ fn main() {
                     process::exit(2);
                 };
                 match OptLevel::from_str(val) {
-                    Some(o) => opts.opt = o,
+                    Some(o) => cli_opt = Some(o),
                     None => {
                         eprintln!("error: invalid --opt '{val}' (expected 0, 2, or z)");
                         process::exit(2);
                     }
                 }
             }
-            "--emit-ll" => opts.emit_ll = true,
-            "--emit-ld" => opts.emit_ld = true,
+            "--emit-ll" => cli_emit_ll = true,
+            "--emit-ld" => cli_emit_ld = true,
             "--linker-script" => {
                 i += 1;
                 let Some(p) = args.get(i) else {
                     eprintln!("error: --linker-script requires a path");
                     process::exit(2);
                 };
-                opts.linker_script = Some(PathBuf::from(p));
+                cli_linker_script = Some(PathBuf::from(p));
             }
             "-o" => {
                 i += 1;
@@ -93,7 +102,7 @@ fn main() {
                     eprintln!("error: -o requires an output path");
                     process::exit(2);
                 };
-                opts.output = Some(PathBuf::from(p));
+                cli_output = Some(PathBuf::from(p));
             }
             "-h" | "--help" => {
                 print_usage();
@@ -114,10 +123,69 @@ fn main() {
         i += 1;
     }
 
-    let Some(file) = input else {
-        eprintln!("error: missing input source file (<file.mt>)");
-        process::exit(2);
+    // Resolve target: explicit .mt file, project directory, mantle.toml, or ./mantle.toml
+    let (file, mut opts) = match input {
+        None => {
+            let manifest_path = PathBuf::from("mantle.toml");
+            if !manifest_path.is_file() {
+                eprintln!(
+                    "error: missing input file (<file.mt>) and no 'mantle.toml' in current directory"
+                );
+                process::exit(2);
+            }
+            match load_manifest(&manifest_path) {
+                Ok(m) => {
+                    let o = m.to_compile_options();
+                    (m.entry, o)
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        Some(p) if p.is_dir() => {
+            let manifest_path = p.join("mantle.toml");
+            match load_manifest(&manifest_path) {
+                Ok(m) => {
+                    let o = m.to_compile_options();
+                    (m.entry, o)
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        Some(p) if p.file_name().and_then(|s| s.to_str()) == Some("mantle.toml") => {
+            match load_manifest(&p) {
+                Ok(m) => {
+                    let o = m.to_compile_options();
+                    (m.entry, o)
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        Some(p) => (p, CompileOptions::default()),
     };
+
+    if let Some(b) = cli_board {
+        opts.board = b;
+    }
+    if let Some(o) = cli_opt {
+        opts.opt = o;
+    }
+    opts.emit_ll = cli_emit_ll;
+    opts.emit_ld = cli_emit_ld;
+    if let Some(ls) = cli_linker_script {
+        opts.linker_script = Some(ls);
+    }
+    if let Some(out) = cli_output {
+        opts.output = Some(out);
+    }
 
     match cmd {
         "check" => match check_file(&file, &opts.board) {
@@ -134,11 +202,21 @@ fn main() {
         },
         "build" => match build_file(&file, &opts) {
             Ok(out) => {
+                let stack_summary = match &out.audit.stack {
+                    StackUsage::Bounded {
+                        max_bytes,
+                        budget_bytes,
+                        ..
+                    } => format!("max stack {max_bytes}/{budget_bytes} B"),
+                    StackUsage::Unbounded { .. } => "stack unbounded (@allow(recursion))".into(),
+                };
                 eprintln!(
-                    "built '{}' ({} bytes, entry 0x{:08x})",
+                    "built '{}' (.text {} B, elf {} B, entry 0x{:08x}, {})",
                     out.elf_path.display(),
+                    out.audit.text_bytes,
                     out.elf_bytes,
-                    out.entry_addr
+                    out.entry_addr,
+                    stack_summary,
                 );
             }
             Err(err) => {

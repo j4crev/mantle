@@ -7,5 +7,7 @@ pub mod layout;
 pub mod lexer;
 pub mod mir;
 pub mod parser;
+pub mod project;
 pub mod qemu;
 pub mod sema;
+pub mod stack_audit;

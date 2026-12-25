@@ -1,0 +1,398 @@
+use std::collections::{HashMap, HashSet};
+
+use crate::mir::{MirProgram, MirStmt, Rvalue};
+
+const BANNED_RUNTIME_SYMBOLS: &[&str] = &[
+    "memcpy",
+    "memset",
+    "memmove",
+    "memcmp",
+    "bcmp",
+    "__muldi3",
+    "__divdi3",
+    "__udivdi3",
+    "__moddi3",
+    "__umoddi3",
+    "__addsf3",
+    "__adddf3",
+    "__mulsf3",
+    "__muldf3",
+];
+
+#[derive(Debug, Clone)]
+pub enum StackUsage {
+    Bounded {
+        max_bytes: u64,
+        budget_bytes: u64,
+        chain: Vec<(String, u64)>,
+    },
+    Unbounded {
+        cycle: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ElfAuditReport {
+    pub entry_addr: u64,
+    pub text_bytes: u64,
+    pub rodata_bytes: u64,
+    pub frame_sizes: HashMap<String, u64>,
+    pub stack: StackUsage,
+}
+
+/// Audits a linked ELF64 little-endian binary for:
+/// 1. Zero undefined external symbols and zero banned hidden runtime calls.
+/// 2. Exact worst-case stack depth via `.stack_sizes` + MIR call graph against `stack_budget`.
+pub fn audit_elf64(
+    data: &[u8],
+    mir: &MirProgram,
+    stack_budget: u64,
+) -> Result<ElfAuditReport, String> {
+    if data.len() < 64 || &data[0..4] != b"\x7fELF" {
+        return Err("post-link audit failed: output is not a valid ELF file".into());
+    }
+    if data[4] != 2 || data[5] != 1 {
+        return Err("post-link audit failed: expected 64-bit little-endian ELF".into());
+    }
+
+    let entry_addr = read_u64(data, 24);
+    let e_shoff = read_u64(data, 40) as usize;
+    let e_shentsize = read_u16(data, 58) as usize;
+    let e_shnum = read_u16(data, 60) as usize;
+    let e_shstrndx = read_u16(data, 62) as usize;
+
+    let sh_slice = |idx: usize| -> Option<&[u8]> {
+        if e_shoff == 0 || e_shentsize < 64 || idx >= e_shnum {
+            return None;
+        }
+        let off = e_shoff.checked_add(idx.checked_mul(e_shentsize)?)?;
+        data.get(off..off + e_shentsize)
+    };
+
+    let shstrtab: &[u8] = sh_slice(e_shstrndx)
+        .and_then(|sh| {
+            let off = read_u64(sh, 24) as usize;
+            let size = read_u64(sh, 32) as usize;
+            data.get(off..off + size)
+        })
+        .unwrap_or(&[]);
+
+    let section_name = |sh: &[u8]| -> String {
+        let name_off = read_u32(sh, 0) as usize;
+        cstr_at(shstrtab, name_off)
+    };
+
+    let mut addr_to_func: HashMap<u64, String> = HashMap::new();
+    let mut stack_sizes_raw: Option<&[u8]> = None;
+    let mut text_bytes = 0u64;
+    let mut rodata_bytes = 0u64;
+
+    for idx in 0..e_shnum {
+        let Some(sh) = sh_slice(idx) else {
+            break;
+        };
+        let name = section_name(sh);
+        let sh_type = read_u32(sh, 4);
+        let sh_off = read_u64(sh, 24) as usize;
+        let sh_size = read_u64(sh, 32);
+
+        if name == ".text" {
+            text_bytes = sh_size;
+        } else if name == ".rodata" {
+            rodata_bytes = sh_size;
+        } else if name == ".stack_sizes" {
+            stack_sizes_raw = data.get(sh_off..sh_off + sh_size as usize);
+        }
+
+        // SHT_SYMTAB == 2
+        if sh_type == 2 {
+            let strtab_idx = read_u32(sh, 40) as usize;
+            let entsize = read_u64(sh, 56) as usize;
+            if entsize < 24 {
+                continue;
+            }
+            let Some(str_sh) = sh_slice(strtab_idx) else {
+                continue;
+            };
+            let str_off = read_u64(str_sh, 24) as usize;
+            let str_size = read_u64(str_sh, 32) as usize;
+            let Some(strtab) = data.get(str_off..str_off + str_size) else {
+                continue;
+            };
+
+            let count = (sh_size as usize) / entsize;
+            for s in 0..count {
+                let entry_off = sh_off + s * entsize;
+                let Some(sym) = data.get(entry_off..entry_off + entsize) else {
+                    break;
+                };
+                let st_name = read_u32(sym, 0) as usize;
+                let st_info = sym[4];
+                let st_shndx = read_u16(sym, 6);
+                let st_value = read_u64(sym, 8);
+                if st_name == 0 || st_name >= strtab.len() {
+                    continue;
+                }
+                let sym_name = cstr_at(strtab, st_name);
+
+                if st_shndx == 0 && !sym_name.is_empty() {
+                    return Err(format!(
+                        "post-link audit failed: undefined external symbol '{sym_name}'"
+                    ));
+                }
+                if BANNED_RUNTIME_SYMBOLS.contains(&sym_name.as_str()) {
+                    return Err(format!(
+                        "post-link audit failed: hidden runtime helper '{sym_name}' found in ELF"
+                    ));
+                }
+                // STT_FUNC == 2
+                if (st_info & 0x0f) == 2 && st_shndx != 0 && !sym_name.is_empty() {
+                    addr_to_func.insert(st_value, sym_name);
+                }
+            }
+        }
+    }
+
+    let mut frame_sizes: HashMap<String, u64> = HashMap::new();
+    if let Some(raw) = stack_sizes_raw {
+        let mut cursor = 0usize;
+        while cursor + 8 <= raw.len() {
+            let fn_addr = read_u64(raw, cursor);
+            cursor += 8;
+            let Some((frame_sz, next)) = read_uleb128(raw, cursor) else {
+                break;
+            };
+            cursor = next;
+            if let Some(fn_name) = addr_to_func.get(&fn_addr) {
+                frame_sizes.insert(fn_name.clone(), frame_sz);
+            }
+        }
+    }
+
+    let stack = compute_stack_usage(mir, &frame_sizes, stack_budget)?;
+
+    Ok(ElfAuditReport {
+        entry_addr,
+        text_bytes,
+        rodata_bytes,
+        frame_sizes,
+        stack,
+    })
+}
+
+fn compute_stack_usage(
+    mir: &MirProgram,
+    frame_sizes: &HashMap<String, u64>,
+    stack_budget: u64,
+) -> Result<StackUsage, String> {
+    let known_fns: HashSet<&str> = mir.functions.iter().map(|f| f.name.as_str()).collect();
+    let mut call_graph: HashMap<String, Vec<String>> = HashMap::new();
+    let mut recursion_depth: HashMap<String, Option<u64>> = HashMap::new();
+    let mut allow_recursion: HashSet<String> = HashSet::new();
+
+    for f in &mir.functions {
+        if f.meta.allow_recursion {
+            allow_recursion.insert(f.name.clone());
+            recursion_depth.insert(f.name.clone(), f.meta.recursion_max_depth);
+        }
+        let mut callees: Vec<String> = Vec::new();
+        for bb in &f.blocks {
+            for stmt in &bb.stmts {
+                match stmt {
+                    MirStmt::CallVoid { callee, .. } => {
+                        if !callees.contains(callee) {
+                            callees.push(callee.clone());
+                        }
+                    }
+                    MirStmt::Assign(_, Rvalue::Call { callee, .. }) => {
+                        if !callees.contains(callee) {
+                            callees.push(callee.clone());
+                        }
+                    }
+                    MirStmt::Asm { template, .. } => {
+                        // Connect assembly branch/tail targets like `tail kmain` or `call kmain`.
+                        for tok in template
+                            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                            .filter(|s| !s.is_empty())
+                        {
+                            if tok != f.name && known_fns.contains(tok) {
+                                let owned = tok.to_owned();
+                                if !callees.contains(&owned) {
+                                    callees.push(owned);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        call_graph.insert(f.name.clone(), callees);
+    }
+
+    let roots: Vec<String> = if let Some(entry) = &mir.entry_fn {
+        vec![entry.clone()]
+    } else {
+        mir.functions.iter().map(|f| f.name.clone()).collect()
+    };
+
+    enum WalkOutcome {
+        Bounded(u64, Vec<(String, u64)>),
+        Unbounded(Vec<String>),
+    }
+
+    fn walk(
+        node: &str,
+        call_graph: &HashMap<String, Vec<String>>,
+        frame_sizes: &HashMap<String, u64>,
+        recursion_depth: &HashMap<String, Option<u64>>,
+        stack_path: &mut Vec<String>,
+    ) -> WalkOutcome {
+        let own_frame = *frame_sizes.get(node).unwrap_or(&0);
+        stack_path.push(node.to_owned());
+
+        let mut best_child_bytes = 0u64;
+        let mut best_child_chain: Vec<(String, u64)> = Vec::new();
+
+        if let Some(callees) = call_graph.get(node) {
+            for callee in callees {
+                if let Some(pos) = stack_path.iter().position(|s| s == callee) {
+                    let cycle = &stack_path[pos..];
+                    let bounded_depth = cycle
+                        .iter()
+                        .filter_map(|name| recursion_depth.get(name).copied().flatten())
+                        .min();
+                    let Some(depth) = bounded_depth else {
+                        let mut cyc: Vec<String> = cycle.to_vec();
+                        cyc.push(callee.clone());
+                        stack_path.pop();
+                        return WalkOutcome::Unbounded(cyc);
+                    };
+                    // Multiply the cycle's combined frame size by (depth - 1) additional iterations
+                    // (the first entry into the cycle is already accounted for along the path).
+                    let cycle_frame: u64 = cycle
+                        .iter()
+                        .map(|n| *frame_sizes.get(n).unwrap_or(&0))
+                        .sum();
+                    let extra = cycle_frame.saturating_mul(depth.saturating_sub(1));
+                    if extra >= best_child_bytes {
+                        best_child_bytes = extra;
+                        best_child_chain =
+                            vec![(format!("{} (x{} recursion)", callee, depth), extra)];
+                    }
+                } else {
+                    match walk(callee, call_graph, frame_sizes, recursion_depth, stack_path) {
+                        WalkOutcome::Unbounded(cyc) => {
+                            stack_path.pop();
+                            return WalkOutcome::Unbounded(cyc);
+                        }
+                        WalkOutcome::Bounded(bytes, chain) => {
+                            if bytes >= best_child_bytes {
+                                best_child_bytes = bytes;
+                                best_child_chain = chain;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        stack_path.pop();
+        let mut full_chain = Vec::with_capacity(1 + best_child_chain.len());
+        full_chain.push((node.to_owned(), own_frame));
+        full_chain.extend(best_child_chain);
+        WalkOutcome::Bounded(own_frame.saturating_add(best_child_bytes), full_chain)
+    }
+
+    let mut worst_bytes = 0u64;
+    let mut worst_chain: Vec<(String, u64)> = Vec::new();
+    let mut stack_path = Vec::new();
+
+    for root in &roots {
+        match walk(
+            root,
+            &call_graph,
+            frame_sizes,
+            &recursion_depth,
+            &mut stack_path,
+        ) {
+            WalkOutcome::Unbounded(cycle) => {
+                return Ok(StackUsage::Unbounded { cycle });
+            }
+            WalkOutcome::Bounded(bytes, chain) => {
+                if bytes > worst_bytes || worst_chain.is_empty() {
+                    worst_bytes = bytes;
+                    worst_chain = chain;
+                }
+            }
+        }
+    }
+
+    if worst_bytes > stack_budget {
+        let trace = worst_chain
+            .iter()
+            .map(|(n, b)| format!("{n} ({b} B)"))
+            .collect::<Vec<_>>()
+            .join(" -> ");
+        return Err(format!(
+            "stack budget exceeded: worst-case call path requires {worst_bytes} bytes, budget is {stack_budget} bytes\n  call path: {trace}"
+        ));
+    }
+
+    Ok(StackUsage::Bounded {
+        max_bytes: worst_bytes,
+        budget_bytes: stack_budget,
+        chain: worst_chain,
+    })
+}
+
+fn cstr_at(tab: &[u8], off: usize) -> String {
+    if off >= tab.len() {
+        return String::new();
+    }
+    let end = tab[off..]
+        .iter()
+        .position(|&b| b == 0)
+        .map(|p| off + p)
+        .unwrap_or(tab.len());
+    String::from_utf8_lossy(&tab[off..end]).into_owned()
+}
+
+fn read_uleb128(data: &[u8], mut cursor: usize) -> Option<(u64, usize)> {
+    let mut result = 0u64;
+    let mut shift = 0u32;
+    while cursor < data.len() {
+        let byte = data[cursor];
+        cursor += 1;
+        result |= ((byte & 0x7f) as u64) << shift;
+        if (byte & 0x80) == 0 {
+            return Some((result, cursor));
+        }
+        shift += 7;
+        if shift >= 64 {
+            return None;
+        }
+    }
+    None
+}
+
+fn read_u16(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+
+fn read_u32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+fn read_u64(b: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        b[off],
+        b[off + 1],
+        b[off + 2],
+        b[off + 3],
+        b[off + 4],
+        b[off + 5],
+        b[off + 6],
+        b[off + 7],
+    ])
+}

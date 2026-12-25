@@ -351,3 +351,72 @@ fn stacked(n: u64) -> u64 {
 "#,
     );
 }
+
+#[test]
+fn structs_enums_and_arrays_frontend_checks() {
+    let ir = check_ok(
+        r#"
+@packed
+struct Header {
+    tag: u8,
+    len: u16,
+}
+
+enum State: u8 {
+    Idle,
+    Running = 4,
+    Done,
+}
+
+fn demo() -> u16 {
+    let mut h = Header { tag: 1, len: 10 };
+    h.len += 5;
+    let st: State = State::Done;
+    let mut buf: [u8; 4] = [0; 4];
+    buf[0] = st as u8;
+    let mut sum: u16 = h.len;
+    for b in buf {
+        sum += b as u16;
+    }
+    return sum;
+}
+"#,
+    );
+    assert!(ir.contains("%struct.Header = type <{ i8, i16 }>"));
+    assert!(ir.contains("[4 x i8]"));
+}
+
+#[test]
+fn struct_enum_array_error_cases() {
+    // Missing struct field
+    check_err_code(
+        r#"
+struct Pair { a: u32, b: u32 }
+fn bad() {
+    let p = Pair { a: 1 };
+}
+"#,
+        "E0078",
+    );
+
+    // Unknown enum variant
+    check_err_code(
+        r#"
+enum Mode: u8 { Off, On }
+fn bad() -> Mode {
+    return Mode::Turbo;
+}
+"#,
+        "E0075",
+    );
+
+    // Zero-length array
+    check_err_code(
+        r#"
+fn bad() {
+    let a: [u8; 0] = [0; 0];
+}
+"#,
+        "E0032",
+    );
+}

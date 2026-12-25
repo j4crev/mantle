@@ -132,6 +132,65 @@ impl Diagnostics {
         }
         out
     }
+
+    pub fn render_all_with_files(&self, files: &FileMap) -> String {
+        let mut out = String::new();
+        for diag in &self.items {
+            if let Some((name, src, local_span)) = files.resolve(diag.span) {
+                let mut local = diag.clone();
+                local.span = local_span;
+                out.push_str(&local.render(name, src));
+            } else {
+                out.push_str(&format!("error[{}]: {}\n", diag.code, diag.message));
+            }
+        }
+        out
+    }
+}
+
+/// Maps concatenated global `Span` byte offsets back to per-file names and local spans.
+#[derive(Debug, Default)]
+pub struct FileMap {
+    files: Vec<FileEntry>,
+    next_offset: u32,
+}
+
+#[derive(Debug)]
+struct FileEntry {
+    name: String,
+    src: String,
+    base: u32,
+}
+
+impl FileMap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_file(&mut self, name: impl Into<String>, src: String) -> u32 {
+        let base = self.next_offset;
+        self.next_offset = self
+            .next_offset
+            .saturating_add(src.len() as u32)
+            .saturating_add(1);
+        self.files.push(FileEntry {
+            name: name.into(),
+            src,
+            base,
+        });
+        base
+    }
+
+    pub fn resolve(&self, span: Span) -> Option<(&str, &str, Span)> {
+        for f in self.files.iter().rev() {
+            if span.start >= f.base {
+                let local_start = span.start - f.base;
+                let local_end = span.end.saturating_sub(f.base);
+                return Some((&f.name, &f.src, Span::new(local_start, local_end)));
+            }
+        }
+        None
+    }
 }
 
 impl fmt::Display for Span {

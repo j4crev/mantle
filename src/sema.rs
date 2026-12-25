@@ -23,10 +23,16 @@ pub enum Ty {
         mutable: bool,
         elem: Box<Ty>,
     },
+    Array {
+        elem: Box<Ty>,
+        len: u64,
+    },
     Ptr {
         mutable: bool,
         elem: Box<Ty>,
     },
+    Struct(usize),
+    Enum(usize),
     /// Untyped integer literal prior to contextual coercion.
     IntLit,
     /// Sentinel type for an MMIO block name (e.g. `Uart0`).
@@ -103,6 +109,7 @@ impl Ty {
                     format!("[]const {}", elem.display())
                 }
             }
+            Ty::Array { elem, len } => format!("[{}; {len}]", elem.display()),
             Ty::Ptr { mutable, elem } => {
                 if *mutable {
                     format!("*{}", elem.display())
@@ -110,6 +117,8 @@ impl Ty {
                     format!("*const {}", elem.display())
                 }
             }
+            Ty::Struct(id) => format!("struct#{id}"),
+            Ty::Enum(id) => format!("enum#{id}"),
             Ty::IntLit => "{integer}".into(),
             Ty::MmioBlock(_) => "{mmio}".into(),
             Ty::MmioRegRef { .. } => "{mmio_reg}".into(),
@@ -170,6 +179,21 @@ pub struct FnSig {
 }
 
 #[derive(Debug, Clone)]
+pub struct ResolvedStruct {
+    pub name: SymbolId,
+    pub packed: bool,
+    pub fields: Vec<(SymbolId, Ty)>,
+    pub field_index: HashMap<SymbolId, usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedEnum {
+    pub name: SymbolId,
+    pub backing_ty: Ty,
+    pub variants: HashMap<SymbolId, u128>,
+}
+
+#[derive(Debug, Clone)]
 pub enum ExprResolution {
     None,
     MmioRead {
@@ -184,11 +208,31 @@ pub enum ExprResolution {
         is_single_bit: bool,
     },
     ConstInt(u128),
+    EnumVariant {
+        enum_idx: usize,
+        value: u128,
+    },
+    StructField {
+        struct_idx: usize,
+        field_idx: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
 pub enum AssignTarget {
     Local(SymbolId),
+    StructField {
+        var: SymbolId,
+        struct_idx: usize,
+        field_idx: usize,
+        field_ty: Ty,
+    },
+    ArrayIndex {
+        var: SymbolId,
+        index: ExprId,
+        elem_ty: Ty,
+        len: u64,
+    },
     MmioReg {
         addr: u64,
         width: RegWidth,
@@ -206,6 +250,8 @@ pub enum AssignTarget {
 #[derive(Debug)]
 pub struct CheckedProgram {
     pub mmio_blocks: Vec<ResolvedMmio>,
+    pub structs: Vec<ResolvedStruct>,
+    pub enums: Vec<ResolvedEnum>,
     pub fn_sigs: HashMap<SymbolId, FnSig>,
     pub entry_fn: Option<SymbolId>,
     pub expr_types: Vec<Ty>,
@@ -221,6 +267,10 @@ pub fn check(ast: &Ast, interner: &Interner, diags: &mut Diagnostics) -> Checked
         diags,
         mmio_blocks: Vec::new(),
         mmio_by_name: HashMap::new(),
+        structs: Vec::new(),
+        struct_by_name: HashMap::new(),
+        enums: Vec::new(),
+        enum_by_name: HashMap::new(),
         fn_sigs: HashMap::new(),
         consts: HashMap::new(),
         entry_fn: None,
@@ -243,6 +293,8 @@ pub fn check(ast: &Ast, interner: &Interner, diags: &mut Diagnostics) -> Checked
 
     CheckedProgram {
         mmio_blocks: checker.mmio_blocks,
+        structs: checker.structs,
+        enums: checker.enums,
         fn_sigs: checker.fn_sigs,
         entry_fn: checker.entry_fn,
         expr_types: checker.expr_types,
@@ -263,6 +315,10 @@ struct Checker<'a> {
     diags: &'a mut Diagnostics,
     mmio_blocks: Vec<ResolvedMmio>,
     mmio_by_name: HashMap<SymbolId, usize>,
+    structs: Vec<ResolvedStruct>,
+    struct_by_name: HashMap<SymbolId, usize>,
+    enums: Vec<ResolvedEnum>,
+    enum_by_name: HashMap<SymbolId, usize>,
     fn_sigs: HashMap<SymbolId, FnSig>,
     consts: HashMap<SymbolId, (Ty, u128)>,
     entry_fn: Option<SymbolId>,
@@ -280,13 +336,144 @@ struct Checker<'a> {
 
 impl<'a> Checker<'a> {
     fn collect_items(&mut self) {
+        // Pass 1: register struct & enum names so fields and function signatures can reference them.
         for item in &self.ast.items {
             match item {
-                Item::Mmio(m) => self.collect_mmio(m),
-                Item::Fn(f) => self.collect_fn(f),
-                Item::Const(c) => self.collect_const(c),
+                Item::Struct(s) => {
+                    if self.struct_by_name.contains_key(&s.name)
+                        || self.enum_by_name.contains_key(&s.name)
+                    {
+                        self.diags.error(
+                            "E0033",
+                            s.name_span,
+                            format!("duplicate type '{}'", self.interner.resolve(s.name)),
+                        );
+                    } else {
+                        let idx = self.structs.len();
+                        let packed = s.attrs.iter().any(|a| matches!(a.kind, AttrKind::Packed));
+                        self.struct_by_name.insert(s.name, idx);
+                        self.structs.push(ResolvedStruct {
+                            name: s.name,
+                            packed,
+                            fields: Vec::new(),
+                            field_index: HashMap::new(),
+                        });
+                    }
+                }
+                Item::Enum(e) => {
+                    if self.struct_by_name.contains_key(&e.name)
+                        || self.enum_by_name.contains_key(&e.name)
+                    {
+                        self.diags.error(
+                            "E0033",
+                            e.name_span,
+                            format!("duplicate type '{}'", self.interner.resolve(e.name)),
+                        );
+                    } else {
+                        let idx = self.enums.len();
+                        self.enum_by_name.insert(e.name, idx);
+                        self.enums.push(ResolvedEnum {
+                            name: e.name,
+                            backing_ty: Ty::U8,
+                            variants: HashMap::new(),
+                        });
+                    }
+                }
+                _ => {}
             }
         }
+
+        // Pass 2: resolve struct fields, enum variants, mmio, consts, and fn signatures.
+        for item in &self.ast.items {
+            match item {
+                Item::Struct(s) => self.collect_struct(s),
+                Item::Enum(e) => self.collect_enum(e),
+                Item::Mmio(m) => self.collect_mmio(m),
+                Item::Const(c) => self.collect_const(c),
+                Item::Fn(f) => self.collect_fn(f),
+                Item::Import(_) => {}
+            }
+        }
+    }
+
+    fn collect_struct(&mut self, s: &StructDecl) {
+        let Some(&idx) = self.struct_by_name.get(&s.name) else {
+            return;
+        };
+        let mut fields = Vec::with_capacity(s.fields.len());
+        let mut field_index = HashMap::new();
+        for f in &s.fields {
+            if field_index.contains_key(&f.name) {
+                self.diags.error(
+                    "E0034",
+                    f.name_span,
+                    format!(
+                        "duplicate field '{}' in struct '{}'",
+                        self.interner.resolve(f.name),
+                        self.interner.resolve(s.name)
+                    ),
+                );
+                continue;
+            }
+            let ty = self.resolve_type(f.ty);
+            let fi = fields.len();
+            field_index.insert(f.name, fi);
+            fields.push((f.name, ty));
+        }
+        self.structs[idx].fields = fields;
+        self.structs[idx].field_index = field_index;
+    }
+
+    fn collect_enum(&mut self, e: &EnumDecl) {
+        let Some(&idx) = self.enum_by_name.get(&e.name) else {
+            return;
+        };
+        let backing_ty = self.resolve_type(e.backing_ty);
+        if !backing_ty.is_int() || backing_ty == Ty::IntLit {
+            self.diags.error(
+                "E0035",
+                self.ast.ty(e.backing_ty).span,
+                format!(
+                    "enum '{}' backing type must be a fixed integer type, found '{}'",
+                    self.interner.resolve(e.name),
+                    backing_ty.display()
+                ),
+            );
+            return;
+        }
+        let mut variants = HashMap::new();
+        let mut next_val: u128 = 0;
+        for v in &e.variants {
+            if variants.contains_key(&v.name) {
+                self.diags.error(
+                    "E0036",
+                    v.name_span,
+                    format!(
+                        "duplicate variant '{}' in enum '{}'",
+                        self.interner.resolve(v.name),
+                        self.interner.resolve(e.name)
+                    ),
+                );
+                continue;
+            }
+            let val = v.value.unwrap_or(next_val);
+            if !self.int_fits(val, &backing_ty) {
+                self.diags.error(
+                    "E0041",
+                    v.span,
+                    format!(
+                        "enum variant '{}::{}' value {val} does not fit in '{}'",
+                        self.interner.resolve(e.name),
+                        self.interner.resolve(v.name),
+                        backing_ty.display()
+                    ),
+                );
+            }
+            variants.insert(v.name, val);
+            next_val = val.saturating_add(1);
+        }
+        self.enums[idx].backing_ty = backing_ty;
+        self.enums[idx].variants = variants;
     }
 
     fn collect_mmio(&mut self, m: &MmioDecl) {
@@ -508,6 +695,13 @@ impl<'a> Checker<'a> {
                         meta.section = Some(s.clone());
                     }
                 }
+                AttrKind::Packed | AttrKind::ReprC => {
+                    self.diags.error(
+                        "E0014",
+                        attr.span,
+                        "'@packed' and '@repr(C)' are only valid on 'struct' declarations",
+                    );
+                }
             }
         }
 
@@ -568,6 +762,16 @@ impl<'a> Checker<'a> {
                 mutable: *mutable,
                 elem: Box::new(self.resolve_type(*elem)),
             },
+            TypeKind::Array { elem, len } => {
+                if *len == 0 {
+                    self.diags
+                        .error("E0032", node.span, "array length must be at least 1");
+                }
+                Ty::Array {
+                    elem: Box::new(self.resolve_type(*elem)),
+                    len: *len,
+                }
+            }
             TypeKind::Ptr { mutable, elem } => Ty::Ptr {
                 mutable: *mutable,
                 elem: Box::new(self.resolve_type(*elem)),
@@ -585,9 +789,15 @@ impl<'a> Checker<'a> {
                 "isize" => Ty::Isize,
                 "bool" => Ty::Bool,
                 other => {
-                    self.diags
-                        .error("E0031", node.span, format!("unknown type '{other}'"));
-                    Ty::Error
+                    if let Some(&idx) = self.struct_by_name.get(sym) {
+                        Ty::Struct(idx)
+                    } else if let Some(&idx) = self.enum_by_name.get(sym) {
+                        Ty::Enum(idx)
+                    } else {
+                        self.diags
+                            .error("E0031", node.span, format!("unknown type '{other}'"));
+                        Ty::Error
+                    }
                 }
             },
         }
@@ -831,14 +1041,14 @@ impl<'a> Checker<'a> {
             } => {
                 let iter_ty = self.check_expr(*iter, None);
                 let elem_ty = match iter_ty {
-                    Ty::Slice { elem, .. } => *elem,
+                    Ty::Slice { elem, .. } | Ty::Array { elem, .. } => *elem,
                     Ty::Error => Ty::Error,
                     other => {
                         self.diags.error(
                             "E0056",
                             self.ast.expr(*iter).span,
                             format!(
-                                "'for' requires a slice operand, found '{}'",
+                                "'for' requires a slice or array operand, found '{}'",
                                 other.display()
                             ),
                         );
@@ -1032,11 +1242,109 @@ impl<'a> Checker<'a> {
                             },
                         );
                     }
+                    Ty::Struct(struct_idx) => {
+                        let ExprKind::Ident(var_sym) = self.ast.expr(*base).kind else {
+                            self.diags.error(
+                                "E0062",
+                                target_node.span,
+                                "struct field assignment requires a mutable local variable",
+                            );
+                            return;
+                        };
+                        let Some(info) = self.lookup_var(var_sym) else {
+                            return;
+                        };
+                        if !info.mutable {
+                            self.diags.error(
+                                "E0061",
+                                target_node.span,
+                                format!(
+                                    "cannot assign to field of immutable variable '{}' (declare with 'let mut')",
+                                    self.interner.resolve(var_sym)
+                                ),
+                            );
+                        }
+                        let st = &self.structs[struct_idx];
+                        let Some(&field_idx) = st.field_index.get(field) else {
+                            self.diags.error(
+                                "E0063",
+                                *field_span,
+                                format!(
+                                    "struct '{}' has no field '{}'",
+                                    self.interner.resolve(st.name),
+                                    self.interner.resolve(*field)
+                                ),
+                            );
+                            return;
+                        };
+                        let field_ty = st.fields[field_idx].1.clone();
+                        let val_ty = self.check_expr(value, Some(&field_ty));
+                        self.expect_assignable(&field_ty, &val_ty, self.ast.expr(value).span);
+                        self.assign_targets.insert(
+                            stmt_id,
+                            AssignTarget::StructField {
+                                var: var_sym,
+                                struct_idx,
+                                field_idx,
+                                field_ty,
+                            },
+                        );
+                    }
                     _ => {
                         self.diags
                             .error("E0062", target_node.span, "invalid assignment target");
                     }
                 }
+            }
+            ExprKind::Index { base, index } => {
+                let ExprKind::Ident(var_sym) = self.ast.expr(*base).kind else {
+                    self.diags.error(
+                        "E0062",
+                        target_node.span,
+                        "indexed assignment requires a mutable array variable",
+                    );
+                    return;
+                };
+                let Some(info) = self.lookup_var(var_sym) else {
+                    self.diags.error(
+                        "E0060",
+                        self.ast.expr(*base).span,
+                        format!("unknown variable '{}'", self.interner.resolve(var_sym)),
+                    );
+                    return;
+                };
+                let var_ty = info.ty.clone();
+                if !info.mutable {
+                    self.diags.error(
+                        "E0061",
+                        target_node.span,
+                        format!(
+                            "cannot assign into immutable array '{}' (declare with 'let mut')",
+                            self.interner.resolve(var_sym)
+                        ),
+                    );
+                }
+                let Ty::Array { elem, len } = var_ty else {
+                    self.diags.error(
+                        "E0062",
+                        target_node.span,
+                        format!("cannot assign by index into type '{}'", var_ty.display()),
+                    );
+                    return;
+                };
+                let idx_ty = self.check_expr(*index, Some(&Ty::Usize));
+                self.expect_assignable(&Ty::Usize, &idx_ty, self.ast.expr(*index).span);
+                let val_ty = self.check_expr(value, Some(&elem));
+                self.expect_assignable(&elem, &val_ty, self.ast.expr(value).span);
+                self.assign_targets.insert(
+                    stmt_id,
+                    AssignTarget::ArrayIndex {
+                        var: var_sym,
+                        index: *index,
+                        elem_ty: *elem,
+                        len,
+                    },
+                );
             }
             _ => {
                 self.diags
@@ -1211,6 +1519,32 @@ impl<'a> Checker<'a> {
                         }
                     }
                     Ty::Slice { .. } if self.interner.resolve(*field) == "len" => Ty::Usize,
+                    Ty::Array { len, .. } if self.interner.resolve(*field) == "len" => {
+                        self.expr_res[id.0 as usize] = ExprResolution::ConstInt(len as u128);
+                        Ty::Usize
+                    }
+                    Ty::Struct(struct_idx) => {
+                        let st = &self.structs[struct_idx];
+                        if let Some(&field_idx) = st.field_index.get(field) {
+                            self.expr_res[id.0 as usize] = ExprResolution::StructField {
+                                struct_idx,
+                                field_idx,
+                            };
+                            self.expr_volatile[id.0 as usize] = self.expr_volatile[base.0 as usize];
+                            st.fields[field_idx].1.clone()
+                        } else {
+                            self.diags.error(
+                                "E0063",
+                                *field_span,
+                                format!(
+                                    "struct '{}' has no field '{}'",
+                                    self.interner.resolve(st.name),
+                                    self.interner.resolve(*field)
+                                ),
+                            );
+                            Ty::Error
+                        }
+                    }
                     Ty::Error => Ty::Error,
                     other => {
                         self.diags.error(
@@ -1233,7 +1567,7 @@ impl<'a> Checker<'a> {
                 self.expr_volatile[id.0 as usize] =
                     self.expr_volatile[base.0 as usize] || self.expr_volatile[index.0 as usize];
                 match base_ty {
-                    Ty::Slice { elem, .. } => *elem,
+                    Ty::Slice { elem, .. } | Ty::Array { elem, .. } => *elem,
                     Ty::Error => Ty::Error,
                     other => {
                         self.diags.error(
@@ -1412,8 +1746,9 @@ impl<'a> Checker<'a> {
                 let target = self.resolve_type(*ty);
                 let src_ty = self.check_expr(*expr, None);
                 self.expr_volatile[id.0 as usize] = self.expr_volatile[expr.0 as usize];
-                let valid = (src_ty.is_int() || src_ty == Ty::Bool)
-                    && (target.is_int() || target == Ty::Bool);
+                let valid =
+                    (src_ty.is_int() || src_ty == Ty::Bool || matches!(src_ty, Ty::Enum(_)))
+                        && (target.is_int() || target == Ty::Bool || matches!(target, Ty::Enum(_)));
                 if !valid && src_ty != Ty::Error && target != Ty::Error {
                     self.diags.error(
                         "E0072",
@@ -1426,6 +1761,159 @@ impl<'a> Checker<'a> {
                     );
                 }
                 target
+            }
+            ExprKind::Path {
+                base,
+                base_span,
+                member,
+                member_span,
+            } => {
+                let Some(&enum_idx) = self.enum_by_name.get(base) else {
+                    self.diags.error(
+                        "E0074",
+                        *base_span,
+                        format!("unknown enum '{}'", self.interner.resolve(*base)),
+                    );
+                    return Ty::Error;
+                };
+                let en = &self.enums[enum_idx];
+                let Some(&val) = en.variants.get(member) else {
+                    self.diags.error(
+                        "E0075",
+                        *member_span,
+                        format!(
+                            "enum '{}' has no variant '{}'",
+                            self.interner.resolve(en.name),
+                            self.interner.resolve(*member)
+                        ),
+                    );
+                    return Ty::Error;
+                };
+                self.expr_res[id.0 as usize] = ExprResolution::EnumVariant {
+                    enum_idx,
+                    value: val,
+                };
+                Ty::Enum(enum_idx)
+            }
+            ExprKind::StructLit {
+                name,
+                name_span,
+                fields,
+            } => {
+                let Some(&struct_idx) = self.struct_by_name.get(name) else {
+                    self.diags.error(
+                        "E0076",
+                        *name_span,
+                        format!("unknown struct '{}'", self.interner.resolve(*name)),
+                    );
+                    return Ty::Error;
+                };
+                let st_fields = self.structs[struct_idx].fields.clone();
+                let st_index = self.structs[struct_idx].field_index.clone();
+                let mut seen = vec![false; st_fields.len()];
+                let mut any_vol = false;
+                for &(f_sym, f_span, f_expr) in fields {
+                    let Some(&fi) = st_index.get(&f_sym) else {
+                        self.diags.error(
+                            "E0063",
+                            f_span,
+                            format!(
+                                "struct '{}' has no field '{}'",
+                                self.interner.resolve(*name),
+                                self.interner.resolve(f_sym)
+                            ),
+                        );
+                        self.check_expr(f_expr, None);
+                        continue;
+                    };
+                    if seen[fi] {
+                        self.diags.error(
+                            "E0077",
+                            f_span,
+                            format!(
+                                "duplicate field '{}' in struct literal",
+                                self.interner.resolve(f_sym)
+                            ),
+                        );
+                    }
+                    seen[fi] = true;
+                    let exp_ty = &st_fields[fi].1;
+                    let actual = self.check_expr(f_expr, Some(exp_ty));
+                    self.expect_assignable(exp_ty, &actual, self.ast.expr(f_expr).span);
+                    any_vol |= self.expr_volatile[f_expr.0 as usize];
+                }
+                for (i, was_seen) in seen.iter().enumerate() {
+                    if !was_seen {
+                        self.diags.error(
+                            "E0078",
+                            span,
+                            format!(
+                                "missing field '{}' in struct '{}' literal",
+                                self.interner.resolve(st_fields[i].0),
+                                self.interner.resolve(*name)
+                            ),
+                        );
+                    }
+                }
+                self.expr_volatile[id.0 as usize] = any_vol;
+                Ty::Struct(struct_idx)
+            }
+            ExprKind::ArrayLit(elems) => {
+                let exp_elem = match expected {
+                    Some(Ty::Array { elem, .. }) => Some(elem.as_ref().clone()),
+                    _ => None,
+                };
+                let mut inferred = exp_elem;
+                let mut any_vol = false;
+                for &e in elems {
+                    let t = self.check_expr(e, inferred.as_ref());
+                    if inferred.is_none() && t != Ty::IntLit && t != Ty::Error {
+                        inferred = Some(t.clone());
+                    } else if let Some(ref exp) = inferred {
+                        self.expect_assignable(exp, &t, self.ast.expr(e).span);
+                    }
+                    any_vol |= self.expr_volatile[e.0 as usize];
+                }
+                let final_elem = inferred.unwrap_or(Ty::U64);
+                // Resolve any untyped integer literals in the array to final_elem.
+                for &e in elems {
+                    if self.expr_types[e.0 as usize] == Ty::IntLit {
+                        self.expr_types[e.0 as usize] = final_elem.clone();
+                    }
+                }
+                self.expr_volatile[id.0 as usize] = any_vol;
+                Ty::Array {
+                    elem: Box::new(final_elem),
+                    len: elems.len() as u64,
+                }
+            }
+            ExprKind::ArrayRepeat { value, len } => {
+                if *len == 0 {
+                    self.diags
+                        .error("E0032", span, "array length must be at least 1");
+                }
+                let exp_elem = match expected {
+                    Some(Ty::Array { elem, .. }) => Some(elem.as_ref().clone()),
+                    _ => None,
+                };
+                let t = self.check_expr(*value, exp_elem.as_ref());
+                let final_elem = if let Some(exp) = exp_elem {
+                    self.expect_assignable(&exp, &t, self.ast.expr(*value).span);
+                    if self.expr_types[value.0 as usize] == Ty::IntLit {
+                        self.expr_types[value.0 as usize] = exp.clone();
+                    }
+                    exp
+                } else if t == Ty::IntLit {
+                    self.expr_types[value.0 as usize] = Ty::U64;
+                    Ty::U64
+                } else {
+                    t
+                };
+                self.expr_volatile[id.0 as usize] = self.expr_volatile[value.0 as usize];
+                Ty::Array {
+                    elem: Box::new(final_elem),
+                    len: *len,
+                }
             }
         };
 

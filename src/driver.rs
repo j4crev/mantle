@@ -1,15 +1,18 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::ast::{Ast, Item};
 use crate::codegen_llvm::emit_llvm_ir;
-use crate::diag::Diagnostics;
+use crate::diag::{Diagnostics, FileMap};
 use crate::intern::Interner;
 use crate::layout::BoardProfile;
-use crate::lexer::lex;
+use crate::lexer::{lex, lex_with_offset};
 use crate::mir::{MirProgram, lower};
-use crate::parser::parse;
+use crate::parser::{parse, parse_into};
 use crate::sema::check;
+use crate::stack_audit::{ElfAuditReport, audit_elf64};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OptLevel {
@@ -75,6 +78,7 @@ pub struct BuildOutput {
     pub ld_path: PathBuf,
     pub elf_bytes: usize,
     pub entry_addr: u64,
+    pub audit: ElfAuditReport,
 }
 
 /// Runs lex -> parse -> sema -> MIR -> LLVM IR generation without invoking external tools.
@@ -103,10 +107,86 @@ pub fn check_source(
 }
 
 pub fn check_file(path: &Path, board: &BoardProfile) -> Result<CheckOutput, String> {
+    let mut files = FileMap::new();
+    let mut diags = Diagnostics::new();
+    let mut interner = Interner::new();
+    let mut ast = Ast::new();
+    let mut loaded: HashSet<PathBuf> = HashSet::new();
+
+    load_module_recursive(
+        path,
+        &mut files,
+        &mut interner,
+        &mut ast,
+        &mut diags,
+        &mut loaded,
+    )?;
+
+    if diags.has_errors() {
+        return Err(diags.render_all_with_files(&files));
+    }
+
+    let checked = check(&ast, &interner, &mut diags);
+    if diags.has_errors() {
+        return Err(diags.render_all_with_files(&files));
+    }
+
+    let mir = lower(&ast, &checked, &interner);
+    let llvm_ir = emit_llvm_ir(&mir, board.target_triple);
+    Ok(CheckOutput { mir, llvm_ir })
+}
+
+fn load_module_recursive(
+    path: &Path,
+    files: &mut FileMap,
+    interner: &mut Interner,
+    ast: &mut Ast,
+    diags: &mut Diagnostics,
+    loaded: &mut HashSet<PathBuf>,
+) -> Result<(), String> {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !loaded.insert(canonical) {
+        return Ok(());
+    }
+
     let src = fs::read_to_string(path)
         .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
-    let filename = path.display().to_string();
-    check_source(&filename, &src, board).map_err(|diags| diags.render_all(&filename, &src))
+    let base_offset = files.add_file(path.display().to_string(), src.clone());
+    let tokens = lex_with_offset(&src, base_offset, diags);
+    let prev_items = ast.items.len();
+    parse_into(&src, base_offset, &tokens, interner, ast, diags);
+
+    // Discover any explicit `import "rel/path.mt";` items in this file.
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let imports: Vec<(String, crate::diag::Span)> = ast.items[prev_items..]
+        .iter()
+        .filter_map(|item| match item {
+            Item::Import(imp) => Some((imp.path.clone(), imp.path_span)),
+            _ => None,
+        })
+        .collect();
+
+    for (rel_path, imp_span) in imports {
+        let target = dir.join(&rel_path);
+        if target.is_file() {
+            load_module_recursive(&target, files, interner, ast, diags, loaded)?;
+        } else {
+            diags.error(
+                "E0080",
+                imp_span,
+                format!(
+                    "cannot find imported file '{}' (resolved to '{}')",
+                    rel_path,
+                    target.display()
+                ),
+            );
+        }
+    }
+
+    Ok(())
 }
 
 pub fn build_file(path: &Path, opts: &CompileOptions) -> Result<BuildOutput, String> {
@@ -165,6 +245,7 @@ pub fn build_file(path: &Path, opts: &CompileOptions) -> Result<BuildOutput, Str
         .arg("-nostdlib")
         .arg("-ffunction-sections")
         .arg("-fdata-sections")
+        .arg("-fstack-size-section")
         .arg("-Wno-override-module")
         .arg("-c")
         .arg(&ll_path)
@@ -201,10 +282,10 @@ pub fn build_file(path: &Path, opts: &CompileOptions) -> Result<BuildOutput, Str
         return Err(format!("ld.lld linking failed:\n{stderr}"));
     }
 
-    // Step 3: Post-link ELF64 audit (zero hidden runtime calls, zero undefined symbols)
+    // Step 3: Post-link ELF64 audit (zero hidden runtime calls + exact .stack_sizes budget)
     let elf_data = fs::read(&elf_path)
         .map_err(|e| format!("failed to read linked ELF '{}': {e}", elf_path.display()))?;
-    let audit = audit_elf64(&elf_data)?;
+    let audit = audit_elf64(&elf_data, &checked.mir, opts.board.stack_size)?;
 
     Ok(BuildOutput {
         elf_path,
@@ -212,130 +293,6 @@ pub fn build_file(path: &Path, opts: &CompileOptions) -> Result<BuildOutput, Str
         ld_path,
         elf_bytes: elf_data.len(),
         entry_addr: audit.entry_addr,
+        audit,
     })
-}
-
-struct ElfAudit {
-    entry_addr: u64,
-}
-
-const BANNED_RUNTIME_SYMBOLS: &[&str] = &[
-    "memcpy",
-    "memset",
-    "memmove",
-    "memcmp",
-    "bcmp",
-    "__muldi3",
-    "__divdi3",
-    "__udivdi3",
-    "__moddi3",
-    "__umoddi3",
-    "__addsf3",
-    "__adddf3",
-    "__mulsf3",
-    "__muldf3",
-];
-
-/// Minimal pure-Rust ELF64 little-endian symbol auditor.
-fn audit_elf64(data: &[u8]) -> Result<ElfAudit, String> {
-    if data.len() < 64 || &data[0..4] != b"\x7fELF" {
-        return Err("post-link audit failed: output is not a valid ELF file".into());
-    }
-    if data[4] != 2 || data[5] != 1 {
-        return Err("post-link audit failed: expected 64-bit little-endian ELF".into());
-    }
-
-    let entry_addr = read_u64(data, 24);
-    let e_shoff = read_u64(data, 40) as usize;
-    let e_shentsize = read_u16(data, 58) as usize;
-    let e_shnum = read_u16(data, 60) as usize;
-
-    if e_shoff == 0 || e_shnum == 0 || e_shentsize < 64 {
-        return Ok(ElfAudit { entry_addr });
-    }
-
-    let sh_slice = |idx: usize| -> Option<&[u8]> {
-        let off = e_shoff.checked_add(idx.checked_mul(e_shentsize)?)?;
-        data.get(off..off + e_shentsize)
-    };
-
-    for idx in 0..e_shnum {
-        let Some(sh) = sh_slice(idx) else {
-            break;
-        };
-        let sh_type = read_u32(sh, 4);
-        // SHT_SYMTAB == 2
-        if sh_type != 2 {
-            continue;
-        }
-        let sym_off = read_u64(sh, 24) as usize;
-        let sym_size = read_u64(sh, 32) as usize;
-        let strtab_idx = read_u32(sh, 40) as usize;
-        let entsize = read_u64(sh, 56) as usize;
-        if entsize < 24 {
-            continue;
-        }
-
-        let Some(str_sh) = sh_slice(strtab_idx) else {
-            continue;
-        };
-        let str_off = read_u64(str_sh, 24) as usize;
-        let str_size = read_u64(str_sh, 32) as usize;
-        let Some(strtab) = data.get(str_off..str_off + str_size) else {
-            continue;
-        };
-
-        let count = sym_size / entsize;
-        for s in 0..count {
-            let entry_off = sym_off + s * entsize;
-            let Some(sym) = data.get(entry_off..entry_off + entsize) else {
-                break;
-            };
-            let st_name = read_u32(sym, 0) as usize;
-            let st_shndx = read_u16(sym, 6);
-            if st_name == 0 || st_name >= strtab.len() {
-                continue;
-            }
-            let end = strtab[st_name..]
-                .iter()
-                .position(|&b| b == 0)
-                .map(|p| st_name + p)
-                .unwrap_or(strtab.len());
-            let name = String::from_utf8_lossy(&strtab[st_name..end]);
-
-            if st_shndx == 0 && !name.is_empty() {
-                return Err(format!(
-                    "post-link audit failed: undefined external symbol '{name}'"
-                ));
-            }
-            if BANNED_RUNTIME_SYMBOLS.contains(&name.as_ref()) {
-                return Err(format!(
-                    "post-link audit failed: hidden runtime helper '{name}' found in ELF"
-                ));
-            }
-        }
-    }
-
-    Ok(ElfAudit { entry_addr })
-}
-
-fn read_u16(b: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([b[off], b[off + 1]])
-}
-
-fn read_u32(b: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
-}
-
-fn read_u64(b: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        b[off],
-        b[off + 1],
-        b[off + 2],
-        b[off + 3],
-        b[off + 4],
-        b[off + 5],
-        b[off + 6],
-        b[off + 7],
-    ])
 }

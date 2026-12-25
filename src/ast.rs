@@ -59,6 +59,50 @@ pub enum Item {
     Mmio(MmioDecl),
     Fn(FnDecl),
     Const(ConstDecl),
+    Struct(StructDecl),
+    Enum(EnumDecl),
+    Import(ImportDecl),
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportDecl {
+    pub path: String,
+    pub path_span: Span,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct StructField {
+    pub name: SymbolId,
+    pub name_span: Span,
+    pub ty: TypeId,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct StructDecl {
+    pub attrs: Vec<Attr>,
+    pub name: SymbolId,
+    pub name_span: Span,
+    pub fields: Vec<StructField>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumVariant {
+    pub name: SymbolId,
+    pub name_span: Span,
+    pub value: Option<u128>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumDecl {
+    pub name: SymbolId,
+    pub name_span: Span,
+    pub backing_ty: TypeId,
+    pub variants: Vec<EnumVariant>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,6 +201,8 @@ pub enum AttrKind {
     NoMangle,
     Allow(AllowRule),
     Section(String),
+    Packed,
+    ReprC,
 }
 
 #[derive(Debug, Clone)]
@@ -205,6 +251,7 @@ pub enum TypeKind {
     Unit,
     Never,
     Slice { mutable: bool, elem: TypeId },
+    Array { elem: TypeId, len: u64 },
     Ptr { mutable: bool, elem: TypeId },
 }
 
@@ -336,5 +383,21 @@ pub enum ExprKind {
     Cast {
         expr: ExprId,
         ty: TypeId,
+    },
+    Path {
+        base: SymbolId,
+        base_span: Span,
+        member: SymbolId,
+        member_span: Span,
+    },
+    StructLit {
+        name: SymbolId,
+        name_span: Span,
+        fields: Vec<(SymbolId, Span, ExprId)>,
+    },
+    ArrayLit(Vec<ExprId>),
+    ArrayRepeat {
+        value: ExprId,
+        len: u64,
     },
 }

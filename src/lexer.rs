@@ -28,6 +28,9 @@ pub enum TokenKind {
     KwTrue,
     KwFalse,
     KwAsm,
+    KwStruct,
+    KwEnum,
+    KwImport,
 
     // Delimiters
     LParen,
@@ -40,6 +43,7 @@ pub enum TokenKind {
     // Punctuation & operators
     At,
     Colon,
+    ColonColon,
     Semi,
     Comma,
     Dot,
@@ -84,11 +88,34 @@ pub struct Token {
 
 impl Token {
     pub fn slice<'a>(&self, src: &'a str) -> &'a str {
-        &src[self.span.start as usize..self.span.end as usize]
+        self.slice_with_base(src, 0)
+    }
+
+    pub fn slice_with_base<'a>(&self, src: &'a str, base_offset: u32) -> &'a str {
+        let s = (self.span.start - base_offset) as usize;
+        let e = (self.span.end - base_offset) as usize;
+        &src[s..e]
     }
 }
 
 pub fn lex(src: &str, diags: &mut Diagnostics) -> Vec<Token> {
+    lex_with_offset(src, 0, diags)
+}
+
+pub fn lex_with_offset(src: &str, base_offset: u32, diags: &mut Diagnostics) -> Vec<Token> {
+    let mut tokens = lex_inner(src, base_offset, diags);
+    if base_offset != 0 {
+        for t in &mut tokens {
+            t.span.start += base_offset;
+            t.span.end += base_offset;
+        }
+    }
+    tokens
+}
+
+fn lex_inner(src: &str, base_offset: u32, diags: &mut Diagnostics) -> Vec<Token> {
+    let mk_err_span =
+        |s: usize, e: usize| Span::new(s as u32 + base_offset, e as u32 + base_offset);
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut pos = 0usize;
@@ -129,7 +156,7 @@ pub fn lex(src: &str, diags: &mut Diagnostics) -> Vec<Token> {
             if depth > 0 {
                 diags.error(
                     "E0001",
-                    Span::new(start as u32, pos as u32),
+                    mk_err_span(start, pos),
                     "unterminated block comment",
                 );
             }
@@ -165,6 +192,9 @@ pub fn lex(src: &str, diags: &mut Diagnostics) -> Vec<Token> {
                 "true" => TokenKind::KwTrue,
                 "false" => TokenKind::KwFalse,
                 "asm" => TokenKind::KwAsm,
+                "struct" => TokenKind::KwStruct,
+                "enum" => TokenKind::KwEnum,
+                "import" => TokenKind::KwImport,
                 _ => TokenKind::Ident,
             };
             tokens.push(Token {
@@ -217,7 +247,7 @@ pub fn lex(src: &str, diags: &mut Diagnostics) -> Vec<Token> {
             if !terminated {
                 diags.error(
                     "E0002",
-                    Span::new(start as u32, pos as u32),
+                    mk_err_span(start, pos),
                     "unterminated string literal",
                 );
             }
@@ -252,7 +282,7 @@ pub fn lex(src: &str, diags: &mut Diagnostics) -> Vec<Token> {
             if !terminated {
                 diags.error(
                     "E0003",
-                    Span::new(start as u32, pos as u32),
+                    mk_err_span(start, pos),
                     "unterminated byte literal",
                 );
             }
@@ -270,6 +300,7 @@ pub fn lex(src: &str, diags: &mut Diagnostics) -> Vec<Token> {
         let (kind, advance) = match (b, next, next2) {
             (b'.', b'.', b'=') => (TokenKind::DotDotEq, 3),
             (b'.', b'.', _) => (TokenKind::DotDot, 2),
+            (b':', b':', _) => (TokenKind::ColonColon, 2),
             (b'-', b'>', _) => (TokenKind::Arrow, 2),
             (b'=', b'=', _) => (TokenKind::EqEq, 2),
             (b'!', b'=', _) => (TokenKind::BangEq, 2),
@@ -311,7 +342,7 @@ pub fn lex(src: &str, diags: &mut Diagnostics) -> Vec<Token> {
             _ => {
                 diags.error(
                     "E0004",
-                    Span::new(start as u32, (start + 1) as u32),
+                    mk_err_span(start, start + 1),
                     format!("unexpected character '{}'", b as char),
                 );
                 pos += 1;

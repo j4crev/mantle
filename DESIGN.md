@@ -183,6 +183,18 @@ asm("wfi");
 
 *Note on `kmain` in `_start`*: In v1, top-level functions in the root module use clean unmangled symbol names (or module-prefixed names with `@no_mangle` for entry targets), ensuring `tail kmain` from `_start` links reliably with zero friction.
 
+### 3.6 Explicit File-Path Imports
+
+Multi-file projects include other source files with explicit relative paths:
+
+```rust
+import "drivers/uart.mt";
+import "arch/riscv64/trap.mt";
+```
+
+- Paths resolve strictly relative to the importing file's directory and are deduplicated by canonical path.
+- Directories are plain folders—there is no `mod.mt` convention and no implicit directory-to-submodule discovery.
+
 ---
 
 ## 4. Static Safety Passes

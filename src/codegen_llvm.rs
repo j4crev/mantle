@@ -14,6 +14,26 @@ pub fn emit_llvm_ir(program: &MirProgram, target_triple: &str) -> String {
     writeln!(out, "target triple = \"{target_triple}\"").unwrap();
     writeln!(out).unwrap();
     writeln!(out, "%Slice = type {{ ptr, i64 }}").unwrap();
+    for st in &program.structs {
+        let fields_str: Vec<String> = st.fields.iter().map(|t| llvm_ty(t, program)).collect();
+        if st.packed {
+            writeln!(
+                out,
+                "%struct.{} = type <{{ {} }}>",
+                st.name,
+                fields_str.join(", ")
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                out,
+                "%struct.{} = type {{ {} }}",
+                st.name,
+                fields_str.join(", ")
+            )
+            .unwrap();
+        }
+    }
     writeln!(out).unwrap();
 
     // Emit read-only string constants
@@ -31,7 +51,7 @@ pub fn emit_llvm_ir(program: &MirProgram, target_triple: &str) -> String {
     }
 
     for func in &program.functions {
-        emit_function(&mut out, func);
+        emit_function(&mut out, program, func);
         writeln!(out).unwrap();
     }
 
@@ -47,14 +67,14 @@ pub fn emit_llvm_ir(program: &MirProgram, target_triple: &str) -> String {
     out
 }
 
-fn emit_function(out: &mut String, func: &MirFunction) {
-    let ret = llvm_ty(&func.ret_ty);
+fn emit_function(out: &mut String, program: &MirProgram, func: &MirFunction) {
+    let ret = llvm_ty(&func.ret_ty, program);
     let mut params_str = String::new();
     for (i, (lid, ty)) in func.params.iter().enumerate() {
         if i > 0 {
             params_str.push_str(", ");
         }
-        write!(params_str, "{} %arg.{}", llvm_ty(ty), lid.0).unwrap();
+        write!(params_str, "{} %arg.{}", llvm_ty(ty, program), lid.0).unwrap();
     }
 
     let section = if let Some(sec) = &func.meta.section {
@@ -76,6 +96,7 @@ fn emit_function(out: &mut String, func: &MirFunction) {
 
     let mut emitter = FnEmitter {
         out,
+        program,
         func,
         tmp_counter: 0,
     };
@@ -86,6 +107,7 @@ fn emit_function(out: &mut String, func: &MirFunction) {
 
 struct FnEmitter<'a> {
     out: &'a mut String,
+    program: &'a MirProgram,
     func: &'a MirFunction,
     tmp_counter: u32,
 }
@@ -129,14 +151,14 @@ impl<'a> FnEmitter<'a> {
                             self.out,
                             "  %l{} = alloca {}",
                             local.id.0,
-                            llvm_ty(&local.ty)
+                            llvm_ty(&local.ty, self.program)
                         )
                         .unwrap();
                     }
                 }
                 for (lid, ty) in &self.func.params {
                     if !is_zst(ty) {
-                        let lt = llvm_ty(ty);
+                        let lt = llvm_ty(ty, self.program);
                         writeln!(self.out, "  store {lt} %arg.{}, ptr %l{}", lid.0, lid.0).unwrap();
                     }
                 }
@@ -153,12 +175,22 @@ impl<'a> FnEmitter<'a> {
         match op {
             Operand::Local(lid, ty) => {
                 let tmp = self.next_tmp();
-                writeln!(self.out, "  {tmp} = load {}, ptr %l{}", llvm_ty(ty), lid.0).unwrap();
+                writeln!(
+                    self.out,
+                    "  {tmp} = load {}, ptr %l{}",
+                    llvm_ty(ty, self.program),
+                    lid.0
+                )
+                .unwrap();
                 tmp
             }
             Operand::IntConst(v, ty) => {
+                let eff_ty = match ty {
+                    Ty::Enum(idx) => &self.program.enums[*idx].backing_ty,
+                    other => other,
+                };
                 // Mask to bit-width so negative / large literals format cleanly.
-                let bits = ty.int_bits().unwrap_or(64);
+                let bits = eff_ty.int_bits().unwrap_or(64);
                 let masked = if bits == 64 {
                     *v as u64
                 } else {
@@ -196,11 +228,53 @@ impl<'a> FnEmitter<'a> {
                     writeln!(
                         self.out,
                         "  store {} {val}, ptr %l{}",
-                        llvm_ty(&dst_ty),
+                        llvm_ty(&dst_ty, self.program),
                         dst.0
                     )
                     .unwrap();
                 }
+            }
+            MirStmt::StructFieldAssign {
+                dst,
+                struct_idx,
+                field_idx,
+                field_ty,
+                value,
+            } => {
+                let val = self.emit_operand(value);
+                let st_name = &self.program.structs[*struct_idx].name;
+                let ptr = self.next_tmp();
+                writeln!(
+                    self.out,
+                    "  {ptr} = getelementptr inbounds %struct.{st_name}, ptr %l{}, i32 0, i32 {field_idx}",
+                    dst.0
+                )
+                .unwrap();
+                writeln!(
+                    self.out,
+                    "  store {} {val}, ptr {ptr}",
+                    llvm_ty(field_ty, self.program)
+                )
+                .unwrap();
+            }
+            MirStmt::ArrayIndexAssign {
+                dst,
+                elem_ty,
+                len,
+                index,
+                value,
+            } => {
+                let idx = self.emit_operand(index);
+                let val = self.emit_operand(value);
+                let elt = llvm_ty(elem_ty, self.program);
+                let ptr = self.next_tmp();
+                writeln!(
+                    self.out,
+                    "  {ptr} = getelementptr inbounds [{len} x {elt}], ptr %l{}, i64 0, i64 {idx}",
+                    dst.0
+                )
+                .unwrap();
+                writeln!(self.out, "  store {elt} {val}, ptr {ptr}").unwrap();
             }
             MirStmt::MmioWrite { addr, width, value } => {
                 let v = self.emit_operand(value);
@@ -313,7 +387,7 @@ impl<'a> FnEmitter<'a> {
                 s.push_str(", ");
             }
             let v = self.emit_operand(arg);
-            write!(s, "{} {v}", llvm_ty(&arg.ty())).unwrap();
+            write!(s, "{} {v}", llvm_ty(&arg.ty(), self.program)).unwrap();
         }
         s
     }
@@ -323,7 +397,7 @@ impl<'a> FnEmitter<'a> {
             Rvalue::Use(op) => self.emit_operand(op),
             Rvalue::Unary { op, operand, ty } => {
                 let v = self.emit_operand(operand);
-                let lt = llvm_ty(ty);
+                let lt = llvm_ty(ty, self.program);
                 let res = self.next_tmp();
                 match op {
                     UnaryOp::Not => {
@@ -342,7 +416,7 @@ impl<'a> FnEmitter<'a> {
                 let lv = self.emit_operand(lhs);
                 let rv_s = self.emit_operand(rhs);
                 let op_ty = lhs.ty();
-                let lt = llvm_ty(&op_ty);
+                let lt = llvm_ty(&op_ty, self.program);
                 let signed = op_ty.is_signed();
                 let res = self.next_tmp();
                 match op {
@@ -402,25 +476,33 @@ impl<'a> FnEmitter<'a> {
             }
             Rvalue::Cast { operand, from, to } => {
                 let v = self.emit_operand(operand);
-                let src_lt = llvm_ty(from);
-                let dst_lt = llvm_ty(to);
+                let eff_from = match from {
+                    Ty::Enum(idx) => &self.program.enums[*idx].backing_ty,
+                    other => other,
+                };
+                let eff_to = match to {
+                    Ty::Enum(idx) => &self.program.enums[*idx].backing_ty,
+                    other => other,
+                };
+                let src_lt = llvm_ty(eff_from, self.program);
+                let dst_lt = llvm_ty(eff_to, self.program);
                 if src_lt == dst_lt {
                     return v;
                 }
                 let res = self.next_tmp();
-                if *to == Ty::Bool {
+                if *eff_to == Ty::Bool {
                     writeln!(self.out, "  {res} = icmp ne {src_lt} {v}, 0").unwrap();
                     return res;
                 }
-                if *from == Ty::Bool {
+                if *eff_from == Ty::Bool {
                     writeln!(self.out, "  {res} = zext i1 {v} to {dst_lt}").unwrap();
                     return res;
                 }
-                let from_bits = from.int_bits().unwrap_or(64);
-                let to_bits = to.int_bits().unwrap_or(64);
+                let from_bits = eff_from.int_bits().unwrap_or(64);
+                let to_bits = eff_to.int_bits().unwrap_or(64);
                 let op = if to_bits < from_bits {
                     "trunc"
-                } else if from.is_signed() {
+                } else if eff_from.is_signed() {
                     "sext"
                 } else {
                     "zext"
@@ -492,7 +574,7 @@ impl<'a> FnEmitter<'a> {
                 let base_ptr = self.next_tmp();
                 let elem_ptr = self.next_tmp();
                 let val = self.next_tmp();
-                let elt = llvm_ty(elem_ty);
+                let elt = llvm_ty(elem_ty, self.program);
                 writeln!(self.out, "  {base_ptr} = extractvalue %Slice {s}, 0").unwrap();
                 writeln!(
                     self.out,
@@ -500,6 +582,44 @@ impl<'a> FnEmitter<'a> {
                 )
                 .unwrap();
                 writeln!(self.out, "  {val} = load {elt}, ptr {elem_ptr}").unwrap();
+                val
+            }
+            Rvalue::StructFieldRead {
+                base,
+                struct_idx,
+                field_idx,
+                field_ty,
+            } => {
+                let st_name = &self.program.structs[*struct_idx].name;
+                let fty = llvm_ty(field_ty, self.program);
+                let ptr = self.next_tmp();
+                let val = self.next_tmp();
+                writeln!(
+                    self.out,
+                    "  {ptr} = getelementptr inbounds %struct.{st_name}, ptr %l{}, i32 0, i32 {field_idx}",
+                    base.0
+                )
+                .unwrap();
+                writeln!(self.out, "  {val} = load {fty}, ptr {ptr}").unwrap();
+                val
+            }
+            Rvalue::ArrayIndexRead {
+                base,
+                elem_ty,
+                len,
+                index,
+            } => {
+                let idx = self.emit_operand(index);
+                let elt = llvm_ty(elem_ty, self.program);
+                let ptr = self.next_tmp();
+                let val = self.next_tmp();
+                writeln!(
+                    self.out,
+                    "  {ptr} = getelementptr inbounds [{len} x {elt}], ptr %l{}, i64 0, i64 {idx}",
+                    base.0
+                )
+                .unwrap();
+                writeln!(self.out, "  {val} = load {elt}, ptr {ptr}").unwrap();
                 val
             }
             Rvalue::Call {
@@ -512,7 +632,7 @@ impl<'a> FnEmitter<'a> {
                 writeln!(
                     self.out,
                     "  {res} = call {} @{callee}({arg_str})",
-                    llvm_ty(ret_ty)
+                    llvm_ty(ret_ty, self.program)
                 )
                 .unwrap();
                 res
@@ -541,7 +661,7 @@ impl<'a> FnEmitter<'a> {
             Terminator::Return(opt) => match opt {
                 Some(op) if !is_zst(&op.ty()) => {
                     let v = self.emit_operand(op);
-                    writeln!(self.out, "  ret {} {v}", llvm_ty(&op.ty())).unwrap();
+                    writeln!(self.out, "  ret {} {v}", llvm_ty(&op.ty(), self.program)).unwrap();
                 }
                 _ => {
                     writeln!(self.out, "  ret void").unwrap();
@@ -558,17 +678,20 @@ fn is_zst(ty: &Ty) -> bool {
     matches!(ty, Ty::Unit | Ty::Never)
 }
 
-fn llvm_ty(ty: &Ty) -> &'static str {
+fn llvm_ty(ty: &Ty, program: &MirProgram) -> String {
     match ty {
-        Ty::U8 | Ty::I8 => "i8",
-        Ty::U16 | Ty::I16 => "i16",
-        Ty::U32 | Ty::I32 => "i32",
-        Ty::U64 | Ty::I64 | Ty::Usize | Ty::Isize | Ty::IntLit => "i64",
-        Ty::Bool => "i1",
-        Ty::Unit | Ty::Never => "void",
-        Ty::Slice { .. } => "%Slice",
-        Ty::Ptr { .. } => "ptr",
-        Ty::MmioBlock(_) | Ty::MmioRegRef { .. } | Ty::Error => "void",
+        Ty::U8 | Ty::I8 => "i8".into(),
+        Ty::U16 | Ty::I16 => "i16".into(),
+        Ty::U32 | Ty::I32 => "i32".into(),
+        Ty::U64 | Ty::I64 | Ty::Usize | Ty::Isize | Ty::IntLit => "i64".into(),
+        Ty::Bool => "i1".into(),
+        Ty::Unit | Ty::Never => "void".into(),
+        Ty::Slice { .. } => "%Slice".into(),
+        Ty::Array { elem, len } => format!("[{len} x {}]", llvm_ty(elem, program)),
+        Ty::Ptr { .. } => "ptr".into(),
+        Ty::Struct(idx) => format!("%struct.{}", program.structs[*idx].name),
+        Ty::Enum(idx) => llvm_ty(&program.enums[*idx].backing_ty, program),
+        Ty::MmioBlock(_) | Ty::MmioRegRef { .. } | Ty::Error => "void".into(),
     }
 }
 

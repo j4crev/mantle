@@ -6,28 +6,46 @@ use crate::lexer::{
 };
 
 pub fn parse(src: &str, tokens: &[Token], interner: &mut Interner, diags: &mut Diagnostics) -> Ast {
+    let mut ast = Ast::new();
+    parse_into(src, 0, tokens, interner, &mut ast, diags);
+    ast
+}
+
+pub fn parse_into(
+    src: &str,
+    base_offset: u32,
+    tokens: &[Token],
+    interner: &mut Interner,
+    ast: &mut Ast,
+    diags: &mut Diagnostics,
+) {
     let mut parser = Parser {
         src,
+        base_offset,
         tokens,
         pos: 0,
         interner,
         diags,
-        ast: Ast::new(),
+        ast,
     };
     parser.parse_file();
-    parser.ast
 }
 
 struct Parser<'a> {
     src: &'a str,
+    base_offset: u32,
     tokens: &'a [Token],
     pos: usize,
     interner: &'a mut Interner,
     diags: &'a mut Diagnostics,
-    ast: Ast,
+    ast: &'a mut Ast,
 }
 
 impl<'a> Parser<'a> {
+    fn slice(&self, tok: Token) -> &'a str {
+        tok.slice_with_base(self.src, self.base_offset)
+    }
+
     fn cur(&self) -> Token {
         self.tokens[self.pos]
     }
@@ -38,7 +56,7 @@ impl<'a> Parser<'a> {
     }
 
     fn cur_text(&self) -> &'a str {
-        self.cur().slice(self.src)
+        self.slice(self.cur())
     }
 
     fn at(&self, kind: TokenKind) -> bool {
@@ -73,7 +91,7 @@ impl<'a> Parser<'a> {
             self.diags.error(
                 "E0010",
                 tok.span,
-                format!("expected {expected}, found '{}'", tok.slice(self.src)),
+                format!("expected {expected}, found '{}'", self.slice(tok)),
             );
             None
         }
@@ -82,14 +100,14 @@ impl<'a> Parser<'a> {
     fn expect_ident(&mut self, what: &str) -> Option<(SymbolId, Span)> {
         if self.at(TokenKind::Ident) {
             let tok = self.bump();
-            let sym = self.interner.intern(tok.slice(self.src));
+            let sym = self.interner.intern(self.slice(tok));
             Some((sym, tok.span))
         } else {
             let tok = self.cur();
             self.diags.error(
                 "E0011",
                 tok.span,
-                format!("expected {what}, found '{}'", tok.slice(self.src)),
+                format!("expected {what}, found '{}'", self.slice(tok)),
             );
             None
         }
@@ -104,7 +122,7 @@ impl<'a> Parser<'a> {
             self.diags.error(
                 "E0012",
                 tok.span,
-                format!("expected '{kw}', found '{}'", tok.slice(self.src)),
+                format!("expected '{kw}', found '{}'", self.slice(tok)),
             );
             false
         }
@@ -112,7 +130,7 @@ impl<'a> Parser<'a> {
 
     fn parse_u64_lit(&mut self, what: &str) -> Option<(u64, Span)> {
         let tok = self.expect(TokenKind::IntLit, what)?;
-        match parse_int_literal(tok.slice(self.src)) {
+        match parse_int_literal(self.slice(tok)) {
             Ok(v) if v <= u64::MAX as u128 => Some((v as u64, tok.span)),
             Ok(_) => {
                 self.diags
@@ -167,14 +185,46 @@ impl<'a> Parser<'a> {
                 } else {
                     self.recover_item();
                 }
+            } else if self.at(TokenKind::KwStruct) {
+                if let Some(decl) = self.parse_struct(attrs) {
+                    self.ast.items.push(Item::Struct(decl));
+                } else {
+                    self.recover_item();
+                }
+            } else if self.at(TokenKind::KwEnum) {
+                if !attrs.is_empty() {
+                    self.diags.error(
+                        "E0014",
+                        attrs[0].span,
+                        "attributes are not supported on 'enum' declarations",
+                    );
+                }
+                if let Some(decl) = self.parse_enum() {
+                    self.ast.items.push(Item::Enum(decl));
+                } else {
+                    self.recover_item();
+                }
+            } else if self.at(TokenKind::KwImport) {
+                if !attrs.is_empty() {
+                    self.diags.error(
+                        "E0014",
+                        attrs[0].span,
+                        "attributes are not supported on 'import' declarations",
+                    );
+                }
+                if let Some(decl) = self.parse_import() {
+                    self.ast.items.push(Item::Import(decl));
+                } else {
+                    self.recover_item();
+                }
             } else {
                 let tok = self.cur();
                 self.diags.error(
                     "E0015",
                     tok.span,
                     format!(
-                        "expected top-level item ('mmio', 'fn', or 'const'), found '{}'",
-                        tok.slice(self.src)
+                        "expected top-level item ('mmio', 'fn', 'const', 'struct', 'enum', or 'import'), found '{}'",
+                        self.slice(tok)
                     ),
                 );
                 self.bump();
@@ -186,7 +236,13 @@ impl<'a> Parser<'a> {
         while !self.at_eof()
             && !matches!(
                 self.cur().kind,
-                TokenKind::KwMmio | TokenKind::KwFn | TokenKind::KwConst | TokenKind::At
+                TokenKind::KwMmio
+                    | TokenKind::KwFn
+                    | TokenKind::KwConst
+                    | TokenKind::KwStruct
+                    | TokenKind::KwEnum
+                    | TokenKind::KwImport
+                    | TokenKind::At
             )
         {
             self.bump();
@@ -196,7 +252,7 @@ impl<'a> Parser<'a> {
     fn parse_attr(&mut self) -> Option<Attr> {
         let at_tok = self.expect(TokenKind::At, "'@'")?;
         let name_tok = self.expect(TokenKind::Ident, "attribute name")?;
-        let name = name_tok.slice(self.src);
+        let name = self.slice(name_tok);
         let mut span = at_tok.span.merge(name_tok.span);
         let kind = match name {
             "entry" => AttrKind::Entry,
@@ -205,6 +261,24 @@ impl<'a> Parser<'a> {
             "irq_safe" => AttrKind::IrqSafe,
             "no_alloc" => AttrKind::NoAlloc,
             "no_mangle" => AttrKind::NoMangle,
+            "packed" => AttrKind::Packed,
+            "repr" => {
+                self.expect(TokenKind::LParen, "'('")?;
+                let r_tok = self.expect(TokenKind::Ident, "repr kind (e.g. 'C')")?;
+                let rp = self.expect(TokenKind::RParen, "')'")?;
+                span = span.merge(rp.span);
+                match self.slice(r_tok) {
+                    "C" => AttrKind::ReprC,
+                    other => {
+                        self.diags.error(
+                            "E0017",
+                            r_tok.span,
+                            format!("unsupported '@repr({other})' (supported: '@repr(C)')"),
+                        );
+                        return None;
+                    }
+                }
+            }
             "allow" => {
                 let (rule, end_span) = self.parse_allow_args()?;
                 span = span.merge(end_span);
@@ -215,7 +289,7 @@ impl<'a> Parser<'a> {
                 let s_tok = self.expect(TokenKind::StrLit, "section name string")?;
                 let rp = self.expect(TokenKind::RParen, "')'")?;
                 span = span.merge(rp.span);
-                let bytes = match decode_string_literal(s_tok.slice(self.src)) {
+                let bytes = match decode_string_literal(self.slice(s_tok)) {
                     Ok(b) => b,
                     Err(e) => {
                         self.diags.error("E0016", s_tok.span, e);
@@ -237,14 +311,14 @@ impl<'a> Parser<'a> {
     fn parse_allow_args(&mut self) -> Option<(AllowRule, Span)> {
         self.expect(TokenKind::LParen, "'('")?;
         let rule_tok = self.expect(TokenKind::Ident, "allow rule name (e.g. 'recursion')")?;
-        let rule_name = rule_tok.slice(self.src);
+        let rule_name = self.slice(rule_tok);
 
         // Optional `; key = value, ...` parameters
         let mut opts: Vec<(String, Span, u64, Span)> = Vec::new();
         if self.eat(TokenKind::Semi).is_some() {
             while !self.at(TokenKind::RParen) && !self.at_eof() {
                 let key_tok = self.expect(TokenKind::Ident, "option name")?;
-                let key = key_tok.slice(self.src).to_owned();
+                let key = self.slice(key_tok).to_owned();
                 self.expect(TokenKind::Eq, "'='")?;
                 let (val, val_span) = self.parse_u64_lit("option integer value")?;
                 opts.push((key, key_tok.span, val, val_span));
@@ -333,7 +407,7 @@ impl<'a> Parser<'a> {
 
         // Access mode: ro | wo | rw | w1c
         let acc_tok = self.expect(TokenKind::Ident, "access mode ('ro', 'wo', 'rw', 'w1c')")?;
-        let access = match acc_tok.slice(self.src) {
+        let access = match self.slice(acc_tok) {
             "ro" => MmioAccess::Ro,
             "wo" => MmioAccess::Wo,
             "rw" => MmioAccess::Rw,
@@ -355,7 +429,7 @@ impl<'a> Parser<'a> {
             TokenKind::Ident,
             "register width ('u8', 'u16', 'u32', 'u64')",
         )?;
-        let width = match width_tok.slice(self.src) {
+        let width = match self.slice(width_tok) {
             "u8" => RegWidth::U8,
             "u16" => RegWidth::U16,
             "u32" => RegWidth::U32,
@@ -413,7 +487,7 @@ impl<'a> Parser<'a> {
         let (name, name_span) = self.expect_ident("bitfield name")?;
         self.expect(TokenKind::Colon, "':'")?;
         let kind_tok = self.expect(TokenKind::Ident, "'bit' or 'bits'")?;
-        match kind_tok.slice(self.src) {
+        match self.slice(kind_tok) {
             "bit" => {
                 let (idx, idx_span) = self.parse_u64_lit("bit index")?;
                 if idx > 255 {
@@ -476,6 +550,102 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_struct(&mut self, attrs: Vec<Attr>) -> Option<StructDecl> {
+        let kw = self.expect(TokenKind::KwStruct, "'struct'")?;
+        let (name, name_span) = self.expect_ident("struct name")?;
+        self.expect(TokenKind::LBrace, "'{'")?;
+        let mut fields = Vec::new();
+        while !self.at(TokenKind::RBrace) && !self.at_eof() {
+            let (f_name, f_span) = self.expect_ident("field name")?;
+            self.expect(TokenKind::Colon, "':'")?;
+            let f_ty = self.parse_type()?;
+            let span = f_span.merge(self.ast.ty(f_ty).span);
+            fields.push(StructField {
+                name: f_name,
+                name_span: f_span,
+                ty: f_ty,
+                span,
+            });
+            if self.eat(TokenKind::Comma).is_none() && !self.at(TokenKind::RBrace) {
+                self.expect(TokenKind::Comma, "',' or '}'");
+                break;
+            }
+        }
+        let rb = self.expect(TokenKind::RBrace, "'}'")?;
+        Some(StructDecl {
+            attrs,
+            name,
+            name_span,
+            fields,
+            span: kw.span.merge(rb.span),
+        })
+    }
+
+    fn parse_enum(&mut self) -> Option<EnumDecl> {
+        let kw = self.expect(TokenKind::KwEnum, "'enum'")?;
+        let (name, name_span) = self.expect_ident("enum name")?;
+        self.expect(TokenKind::Colon, "':'")?;
+        let backing_ty = self.parse_type()?;
+        self.expect(TokenKind::LBrace, "'{'")?;
+        let mut variants = Vec::new();
+        while !self.at(TokenKind::RBrace) && !self.at_eof() {
+            let (v_name, v_span) = self.expect_ident("variant name")?;
+            let mut end_span = v_span;
+            let value = if self.eat(TokenKind::Eq).is_some() {
+                let (v, vs) = self.parse_u64_lit("variant discriminant")?;
+                end_span = vs;
+                Some(v as u128)
+            } else {
+                None
+            };
+            variants.push(EnumVariant {
+                name: v_name,
+                name_span: v_span,
+                value,
+                span: v_span.merge(end_span),
+            });
+            if self.eat(TokenKind::Comma).is_none() && !self.at(TokenKind::RBrace) {
+                self.expect(TokenKind::Comma, "',' or '}'");
+                break;
+            }
+        }
+        let rb = self.expect(TokenKind::RBrace, "'}'")?;
+        Some(EnumDecl {
+            name,
+            name_span,
+            backing_ty,
+            variants,
+            span: kw.span.merge(rb.span),
+        })
+    }
+
+    fn parse_import(&mut self) -> Option<ImportDecl> {
+        let kw = self.expect(TokenKind::KwImport, "'import'")?;
+        let p_tok = self.expect(
+            TokenKind::StrLit,
+            "relative file path string (e.g. \"drivers/uart.mt\")",
+        )?;
+        let bytes = match decode_string_literal(self.slice(p_tok)) {
+            Ok(b) => b,
+            Err(e) => {
+                self.diags.error("E0016", p_tok.span, e);
+                return None;
+            }
+        };
+        let path = String::from_utf8_lossy(&bytes).into_owned();
+        if path.is_empty() {
+            self.diags
+                .error("E0080", p_tok.span, "import path cannot be empty");
+            return None;
+        }
+        let semi = self.expect(TokenKind::Semi, "';'")?;
+        Some(ImportDecl {
+            path,
+            path_span: p_tok.span,
+            span: kw.span.merge(semi.span),
+        })
+    }
+
     fn parse_fn(&mut self, attrs: Vec<Attr>) -> Option<FnDecl> {
         let kw = self.expect(TokenKind::KwFn, "'fn'")?;
         let (name, name_span) = self.expect_ident("function name")?;
@@ -531,16 +701,26 @@ impl<'a> Parser<'a> {
             }
             TokenKind::LBracket => {
                 let lb = self.bump();
-                self.expect(TokenKind::RBracket, "']'")?;
-                let mutable = if self.eat(TokenKind::KwConst).is_some() {
-                    false
+                if self.eat(TokenKind::RBracket).is_some() {
+                    let mutable = if self.eat(TokenKind::KwConst).is_some() {
+                        false
+                    } else {
+                        self.eat(TokenKind::KwMut);
+                        true
+                    };
+                    let elem = self.parse_type()?;
+                    let span = lb.span.merge(self.ast.ty(elem).span);
+                    Some(self.ast.alloc_type(TypeKind::Slice { mutable, elem }, span))
                 } else {
-                    self.eat(TokenKind::KwMut);
-                    true
-                };
-                let elem = self.parse_type()?;
-                let span = lb.span.merge(self.ast.ty(elem).span);
-                Some(self.ast.alloc_type(TypeKind::Slice { mutable, elem }, span))
+                    let elem = self.parse_type()?;
+                    self.expect(TokenKind::Semi, "';'")?;
+                    let (len, _) = self.parse_u64_lit("array length")?;
+                    let rb = self.expect(TokenKind::RBracket, "']'")?;
+                    Some(
+                        self.ast
+                            .alloc_type(TypeKind::Array { elem, len }, lb.span.merge(rb.span)),
+                    )
+                }
             }
             TokenKind::Star => {
                 let star = self.bump();
@@ -556,14 +736,14 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident => {
                 self.bump();
-                let sym = self.interner.intern(tok.slice(self.src));
+                let sym = self.interner.intern(self.slice(tok));
                 Some(self.ast.alloc_type(TypeKind::Named(sym), tok.span))
             }
             _ => {
                 self.diags.error(
                     "E0022",
                     tok.span,
-                    format!("expected type, found '{}'", tok.slice(self.src)),
+                    format!("expected type, found '{}'", self.slice(tok)),
                 );
                 None
             }
@@ -765,7 +945,7 @@ impl<'a> Parser<'a> {
         let kw = self.expect(TokenKind::KwAsm, "'asm'")?;
         self.expect(TokenKind::LParen, "'('")?;
         let tmpl_tok = self.expect(TokenKind::StrLit, "assembly template string")?;
-        let template_bytes = match decode_string_literal(tmpl_tok.slice(self.src)) {
+        let template_bytes = match decode_string_literal(self.slice(tmpl_tok)) {
             Ok(b) => b,
             Err(e) => {
                 self.diags.error("E0023", tmpl_tok.span, e);
@@ -781,7 +961,7 @@ impl<'a> Parser<'a> {
             section += 1;
             while self.at(TokenKind::StrLit) {
                 let opt_tok = self.bump();
-                if let Ok(bytes) = decode_string_literal(opt_tok.slice(self.src)) {
+                if let Ok(bytes) = decode_string_literal(self.slice(opt_tok)) {
                     let s = String::from_utf8_lossy(&bytes).into_owned();
                     if section >= 3 {
                         options.push(s);
@@ -889,7 +1069,7 @@ impl<'a> Parser<'a> {
         match tok.kind {
             TokenKind::IntLit => {
                 self.bump();
-                match parse_int_literal(tok.slice(self.src)) {
+                match parse_int_literal(self.slice(tok)) {
                     Ok(v) => Some(self.ast.alloc_expr(ExprKind::IntLit(v), tok.span)),
                     Err(e) => {
                         self.diags.error("E0013", tok.span, e);
@@ -899,7 +1079,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::CharLit => {
                 self.bump();
-                match decode_char_literal(tok.slice(self.src)) {
+                match decode_char_literal(self.slice(tok)) {
                     Ok(v) => Some(self.ast.alloc_expr(ExprKind::IntLit(v as u128), tok.span)),
                     Err(e) => {
                         self.diags.error("E0024", tok.span, e);
@@ -909,7 +1089,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::StrLit => {
                 self.bump();
-                match decode_string_literal(tok.slice(self.src)) {
+                match decode_string_literal(self.slice(tok)) {
                     Ok(bytes) => Some(self.ast.alloc_expr(ExprKind::StrLit(bytes), tok.span)),
                     Err(e) => {
                         self.diags.error("E0023", tok.span, e);
@@ -927,8 +1107,19 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident => {
                 self.bump();
-                let sym = self.interner.intern(tok.slice(self.src));
-                if self.peek(0).kind == TokenKind::LParen {
+                let sym = self.interner.intern(self.slice(tok));
+                if self.eat(TokenKind::ColonColon).is_some() {
+                    let (member, member_span) = self.expect_ident("variant name")?;
+                    Some(self.ast.alloc_expr(
+                        ExprKind::Path {
+                            base: sym,
+                            base_span: tok.span,
+                            member,
+                            member_span,
+                        },
+                        tok.span.merge(member_span),
+                    ))
+                } else if self.peek(0).kind == TokenKind::LParen {
                     self.bump();
                     let mut args = Vec::new();
                     while !self.at(TokenKind::RParen) && !self.at_eof() {
@@ -946,8 +1137,68 @@ impl<'a> Parser<'a> {
                         },
                         tok.span.merge(rp.span),
                     ))
+                } else if self.at(TokenKind::LBrace)
+                    && (self.peek(1).kind == TokenKind::RBrace
+                        || (self.peek(1).kind == TokenKind::Ident
+                            && self.peek(2).kind == TokenKind::Colon))
+                {
+                    self.bump(); // '{'
+                    let mut fields = Vec::new();
+                    while !self.at(TokenKind::RBrace) && !self.at_eof() {
+                        let (f_name, f_span) = self.expect_ident("field name")?;
+                        self.expect(TokenKind::Colon, "':'")?;
+                        let val = self.parse_expr()?;
+                        fields.push((f_name, f_span, val));
+                        if self.eat(TokenKind::Comma).is_none() && !self.at(TokenKind::RBrace) {
+                            self.expect(TokenKind::Comma, "',' or '}'");
+                            break;
+                        }
+                    }
+                    let rb = self.expect(TokenKind::RBrace, "'}'")?;
+                    Some(self.ast.alloc_expr(
+                        ExprKind::StructLit {
+                            name: sym,
+                            name_span: tok.span,
+                            fields,
+                        },
+                        tok.span.merge(rb.span),
+                    ))
                 } else {
                     Some(self.ast.alloc_expr(ExprKind::Ident(sym), tok.span))
+                }
+            }
+            TokenKind::LBracket => {
+                let lb = self.bump();
+                if self.at(TokenKind::RBracket) {
+                    let rb = self.bump();
+                    self.diags.error(
+                        "E0029",
+                        lb.span.merge(rb.span),
+                        "empty array literals are not supported",
+                    );
+                    return None;
+                }
+                let first = self.parse_expr()?;
+                if self.eat(TokenKind::Semi).is_some() {
+                    let (len, _) = self.parse_u64_lit("array repeat length")?;
+                    let rb = self.expect(TokenKind::RBracket, "']'")?;
+                    Some(self.ast.alloc_expr(
+                        ExprKind::ArrayRepeat { value: first, len },
+                        lb.span.merge(rb.span),
+                    ))
+                } else {
+                    let mut elems = vec![first];
+                    while self.eat(TokenKind::Comma).is_some() {
+                        if self.at(TokenKind::RBracket) {
+                            break;
+                        }
+                        elems.push(self.parse_expr()?);
+                    }
+                    let rb = self.expect(TokenKind::RBracket, "']'")?;
+                    Some(
+                        self.ast
+                            .alloc_expr(ExprKind::ArrayLit(elems), lb.span.merge(rb.span)),
+                    )
                 }
             }
             TokenKind::LParen => {
@@ -960,7 +1211,7 @@ impl<'a> Parser<'a> {
                 self.diags.error(
                     "E0025",
                     tok.span,
-                    format!("expected expression, found '{}'", tok.slice(self.src)),
+                    format!("expected expression, found '{}'", self.slice(tok)),
                 );
                 None
             }
