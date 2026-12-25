@@ -72,6 +72,7 @@ pub enum Ty {
     Never,
     Slice {
         mutable: bool,
+        volatile: bool,
         elem: Box<Ty>,
     },
     Array {
@@ -80,6 +81,7 @@ pub enum Ty {
     },
     Ptr {
         mutable: bool,
+        volatile: bool,
         elem: Box<Ty>,
     },
     Struct(usize),
@@ -178,21 +180,27 @@ impl Ty {
             Ty::Atomic(ak) => ak.display().into(),
             Ty::Unit => "()".into(),
             Ty::Never => "!".into(),
-            Ty::Slice { mutable, elem } => {
-                if *mutable {
-                    format!("[]{}", elem.display())
-                } else {
-                    format!("[]const {}", elem.display())
-                }
-            }
+            Ty::Slice {
+                mutable,
+                volatile,
+                elem,
+            } => match (*mutable, *volatile) {
+                (true, false) => format!("[]{}", elem.display()),
+                (false, false) => format!("[]const {}", elem.display()),
+                (true, true) => format!("[]volatile {}", elem.display()),
+                (false, true) => format!("[]const volatile {}", elem.display()),
+            },
             Ty::Array { elem, len } => format!("[{}; {len}]", elem.display()),
-            Ty::Ptr { mutable, elem } => {
-                if *mutable {
-                    format!("*{}", elem.display())
-                } else {
-                    format!("*const {}", elem.display())
-                }
-            }
+            Ty::Ptr {
+                mutable,
+                volatile,
+                elem,
+            } => match (*mutable, *volatile) {
+                (true, false) => format!("*{}", elem.display()),
+                (false, false) => format!("*const {}", elem.display()),
+                (true, true) => format!("*volatile {}", elem.display()),
+                (false, true) => format!("*const volatile {}", elem.display()),
+            },
             Ty::Struct(id) => format!("struct#{id}"),
             Ty::Enum(id) => format!("enum#{id}"),
             Ty::IntLit => "{integer}".into(),
@@ -335,10 +343,11 @@ pub struct ResolvedStatic {
     pub module: ModuleId,
     pub name: SymbolId,
     pub link_name: String,
+    pub is_extern: bool,
     pub mutable: bool,
     pub allow_irq_race: bool,
     pub ty: Ty,
-    pub init: ConstValue,
+    pub init: Option<ConstValue>,
     pub section: Option<String>,
     pub is_no_mangle: bool,
     pub span: Span,
@@ -390,6 +399,7 @@ pub struct ResolvedPlace {
     pub projs: Vec<PlaceProj>,
     pub ty: Ty,
     pub mutable: bool,
+    pub volatile: bool,
     pub is_local_root: bool,
 }
 
@@ -476,6 +486,7 @@ pub enum ExprResolution {
         base_place: Option<ResolvedPlace>,
         elem_ty: Ty,
         array_len: Option<u64>,
+        is_ptr: bool,
         is_local_root: bool,
     },
     AtomicOp {
@@ -1389,13 +1400,18 @@ impl<'a> Checker<'a> {
             return;
         }
 
-        let Some(init) = self.eval_const_value(s.init, &ty) else {
-            return;
+        let init = if let Some(init_expr) = s.init {
+            let Some(cv) = self.eval_const_value(init_expr, &ty) else {
+                return;
+            };
+            Some(cv)
+        } else {
+            None
         };
 
         let id = self.statics.len();
         let raw_name = self.interner.resolve(s.name);
-        let link_name = if mod_id == ModuleId(0) || is_no_mangle {
+        let link_name = if s.is_extern || mod_id == ModuleId(0) || is_no_mangle {
             raw_name.to_owned()
         } else {
             format!("m{}__{raw_name}", mod_id.0)
@@ -1406,6 +1422,7 @@ impl<'a> Checker<'a> {
             module: mod_id,
             name: s.name,
             link_name,
+            is_extern: s.is_extern,
             mutable: s.mutable,
             allow_irq_race,
             ty,
@@ -1623,7 +1640,11 @@ impl<'a> Checker<'a> {
                     None
                 }
             }
-            Ty::Slice { mutable, elem } if !*mutable && **elem == Ty::U8 => {
+            Ty::Slice {
+                mutable,
+                volatile,
+                elem,
+            } if !*mutable && !*volatile && **elem == Ty::U8 => {
                 if let ExprKind::StrLit(bytes) = &node.kind {
                     Some(ConstValue::Str(bytes.clone()))
                 } else {
@@ -2012,8 +2033,13 @@ impl<'a> Checker<'a> {
         match &node.kind {
             TypeKind::Unit => Ty::Unit,
             TypeKind::Never => Ty::Never,
-            TypeKind::Slice { mutable, elem } => Ty::Slice {
+            TypeKind::Slice {
+                mutable,
+                volatile,
+                elem,
+            } => Ty::Slice {
                 mutable: *mutable,
+                volatile: *volatile,
                 elem: Box::new(self.resolve_type(*elem)),
             },
             TypeKind::Array { elem, len } => {
@@ -2026,8 +2052,13 @@ impl<'a> Checker<'a> {
                     len: *len,
                 }
             }
-            TypeKind::Ptr { mutable, elem } => Ty::Ptr {
+            TypeKind::Ptr {
+                mutable,
+                volatile,
+                elem,
+            } => Ty::Ptr {
                 mutable: *mutable,
+                volatile: *volatile,
                 elem: Box::new(self.resolve_type(*elem)),
             },
             TypeKind::Qualified {
@@ -2850,6 +2881,7 @@ impl<'a> Checker<'a> {
                         projs: Vec::new(),
                         ty,
                         mutable,
+                        volatile: false,
                         is_local_root: true,
                     });
                 }
@@ -2874,6 +2906,7 @@ impl<'a> Checker<'a> {
                         projs: Vec::new(),
                         ty,
                         mutable,
+                        volatile: false,
                         is_local_root: false,
                     });
                 }
@@ -2901,7 +2934,11 @@ impl<'a> Checker<'a> {
             } => {
                 let ptr_ty = self.check_expr(*expr, None);
                 match ptr_ty {
-                    Ty::Ptr { mutable, elem } => {
+                    Ty::Ptr {
+                        mutable,
+                        volatile,
+                        elem,
+                    } => {
                         if require_mut && !mutable {
                             self.diags.error(
                                 "E0061",
@@ -2918,6 +2955,7 @@ impl<'a> Checker<'a> {
                             projs: Vec::new(),
                             ty: (*elem).clone(),
                             mutable,
+                            volatile,
                             is_local_root: false,
                         })
                     }
@@ -2962,6 +3000,7 @@ impl<'a> Checker<'a> {
                             projs: Vec::new(),
                             ty,
                             mutable,
+                            volatile: false,
                             is_local_root: false,
                         });
                     }
@@ -3011,7 +3050,11 @@ impl<'a> Checker<'a> {
                         self.expr_types[expr_id.0 as usize] = field_ty;
                         Some(place)
                     }
-                    Ty::Ptr { mutable, elem } => {
+                    Ty::Ptr {
+                        mutable,
+                        volatile,
+                        elem,
+                    } => {
                         if let Ty::Struct(struct_idx) = *elem {
                             if require_mut && !mutable {
                                 self.diags.error(
@@ -3045,6 +3088,7 @@ impl<'a> Checker<'a> {
                                 }],
                                 ty: field_ty,
                                 mutable,
+                                volatile,
                                 is_local_root: false,
                             })
                         } else {
@@ -3099,7 +3143,11 @@ impl<'a> Checker<'a> {
                             self.expr_types[expr_id.0 as usize] = (*elem).clone();
                             return Some(place);
                         }
-                        Ty::Slice { mutable, elem } => {
+                        Ty::Slice {
+                            mutable,
+                            volatile,
+                            elem,
+                        } => {
                             if require_mut && !mutable {
                                 self.diags.error(
                                     "E0061",
@@ -3113,11 +3161,16 @@ impl<'a> Checker<'a> {
                             });
                             place.ty = (*elem).clone();
                             place.mutable = mutable;
+                            place.volatile = place.volatile || volatile;
                             place.is_local_root = false;
                             self.expr_types[expr_id.0 as usize] = (*elem).clone();
                             return Some(place);
                         }
-                        Ty::Ptr { mutable, elem } => {
+                        Ty::Ptr {
+                            mutable,
+                            volatile,
+                            elem,
+                        } => {
                             if require_mut && !mutable {
                                 self.diags.error(
                                     "E0061",
@@ -3131,6 +3184,7 @@ impl<'a> Checker<'a> {
                             });
                             place.ty = (*elem).clone();
                             place.mutable = mutable;
+                            place.volatile = place.volatile || volatile;
                             place.is_local_root = false;
                             self.expr_types[expr_id.0 as usize] = (*elem).clone();
                             return Some(place);
@@ -3142,7 +3196,11 @@ impl<'a> Checker<'a> {
                 // Otherwise evaluate base as a value expression (e.g. function returning `[]u8` or `*u8`)
                 let base_ty = self.check_expr(*base, None);
                 match base_ty {
-                    Ty::Ptr { mutable, elem } => {
+                    Ty::Ptr {
+                        mutable,
+                        volatile,
+                        elem,
+                    } => {
                         if require_mut && !mutable {
                             self.diags.error(
                                 "E0061",
@@ -3160,10 +3218,15 @@ impl<'a> Checker<'a> {
                             projs: Vec::new(),
                             ty: (*elem).clone(),
                             mutable,
+                            volatile,
                             is_local_root: false,
                         })
                     }
-                    Ty::Slice { mutable, elem } => {
+                    Ty::Slice {
+                        mutable,
+                        volatile,
+                        elem,
+                    } => {
                         if require_mut && !mutable {
                             self.diags.error(
                                 "E0061",
@@ -3181,6 +3244,7 @@ impl<'a> Checker<'a> {
                             projs: Vec::new(),
                             ty: (*elem).clone(),
                             mutable,
+                            volatile,
                             is_local_root: false,
                         })
                     }
@@ -3227,12 +3291,18 @@ impl<'a> Checker<'a> {
         }
         // Fallback: evaluate expression; if it yields `*Struct` / `*const Struct`, deref it
         let ty = self.check_expr(expr_id, None);
-        if let Ty::Ptr { mutable, elem } = ty {
+        if let Ty::Ptr {
+            mutable,
+            volatile,
+            elem,
+        } = ty
+        {
             return Some(ResolvedPlace {
                 base: PlaceBase::Deref(expr_id, (*elem).clone()),
                 projs: Vec::new(),
                 ty: *elem,
                 mutable,
+                volatile,
                 is_local_root: false,
             });
         }
@@ -3686,6 +3756,7 @@ impl<'a> Checker<'a> {
             ExprKind::BoolLit(_) => Ty::Bool,
             ExprKind::StrLit(_) => Ty::Slice {
                 mutable: false,
+                volatile: false,
                 elem: Box::new(Ty::U8),
             },
             ExprKind::Ident(sym) => {
@@ -3860,7 +3931,7 @@ impl<'a> Checker<'a> {
                             Ty::Error
                         }
                     }
-                    Ty::Ptr { elem, .. } => match *elem {
+                    Ty::Ptr { volatile, elem, .. } => match *elem {
                         Ty::Struct(struct_idx) => {
                             let st = &self.structs[struct_idx];
                             if let Some(&field_idx) = st.field_index.get(field) {
@@ -3868,8 +3939,11 @@ impl<'a> Checker<'a> {
                                     struct_idx,
                                     field_idx,
                                 };
-                                self.expr_volatile[id.0 as usize] =
-                                    self.expr_volatile[base.0 as usize];
+                                let is_vol = volatile || self.expr_volatile[base.0 as usize];
+                                self.expr_volatile[id.0 as usize] = is_vol;
+                                if is_vol && let Some(cur) = self.current_fn {
+                                    self.fn_reads_volatile.insert(cur, true);
+                                }
                                 st.fields[field_idx].1.clone()
                             } else {
                                 self.diags.error(
@@ -3939,7 +4013,16 @@ impl<'a> Checker<'a> {
                         }
                         Ty::MmioElemRef { block, reg }
                     }
-                    Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::Ptr { elem, .. } => *elem,
+                    Ty::Slice { volatile, elem, .. } | Ty::Ptr { volatile, elem, .. } => {
+                        if volatile {
+                            self.expr_volatile[id.0 as usize] = true;
+                            if let Some(cur) = self.current_fn {
+                                self.fn_reads_volatile.insert(cur, true);
+                            }
+                        }
+                        *elem
+                    }
+                    Ty::Array { elem, .. } => *elem,
                     Ty::Error => Ty::Error,
                     other => {
                         self.diags.error(
@@ -4089,6 +4172,7 @@ impl<'a> Checker<'a> {
                             );
                         }
                         let mutable = base_place.as_ref().map(|p| p.mutable).unwrap_or(false);
+                        let volatile = base_place.as_ref().map(|p| p.volatile).unwrap_or(false);
                         let is_local_root =
                             base_place.as_ref().map(|p| p.is_local_root).unwrap_or(true);
                         if mutable
@@ -4101,11 +4185,20 @@ impl<'a> Checker<'a> {
                             base_place,
                             elem_ty: (*elem).clone(),
                             array_len: Some(len),
+                            is_ptr: false,
                             is_local_root,
                         };
-                        Ty::Slice { mutable, elem }
+                        Ty::Slice {
+                            mutable,
+                            volatile,
+                            elem,
+                        }
                     }
-                    Ty::Slice { mutable, elem } => {
+                    Ty::Slice {
+                        mutable,
+                        volatile,
+                        elem,
+                    } => {
                         if let (Some(sv), Some(ev)) = (start_const, end_const)
                             && sv > ev
                         {
@@ -4119,9 +4212,48 @@ impl<'a> Checker<'a> {
                             base_place: None,
                             elem_ty: (*elem).clone(),
                             array_len: None,
+                            is_ptr: false,
                             is_local_root: false,
                         };
-                        Ty::Slice { mutable, elem }
+                        Ty::Slice {
+                            mutable,
+                            volatile,
+                            elem,
+                        }
+                    }
+                    Ty::Ptr {
+                        mutable,
+                        volatile,
+                        elem,
+                    } => {
+                        if end.is_none() {
+                            self.diags.error(
+                                "E0502",
+                                span,
+                                "slicing a raw pointer requires an explicit upper bound (e.g. 'ptr[0..len]')",
+                            );
+                        }
+                        if let (Some(sv), Some(ev)) = (start_const, end_const)
+                            && sv > ev
+                        {
+                            self.diags.error(
+                                "E0502",
+                                span,
+                                format!("slice start index {sv} exceeds end index {ev}"),
+                            );
+                        }
+                        self.expr_res[id.0 as usize] = ExprResolution::Slice {
+                            base_place: None,
+                            elem_ty: (*elem).clone(),
+                            array_len: None,
+                            is_ptr: true,
+                            is_local_root: false,
+                        };
+                        Ty::Slice {
+                            mutable,
+                            volatile,
+                            elem,
+                        }
                     }
                     Ty::Error => Ty::Error,
                     other => {
@@ -4377,7 +4509,15 @@ impl<'a> Checker<'a> {
                     UnaryOp::Deref => {
                         let t = self.check_expr(*expr, None);
                         match t {
-                            Ty::Ptr { elem, .. } => *elem,
+                            Ty::Ptr { volatile, elem, .. } => {
+                                if volatile {
+                                    self.expr_volatile[id.0 as usize] = true;
+                                    if let Some(cur) = self.current_fn {
+                                        self.fn_reads_volatile.insert(cur, true);
+                                    }
+                                }
+                                *elem
+                            }
                             Ty::Error => Ty::Error,
                             other => {
                                 self.diags.error(
@@ -4414,9 +4554,11 @@ impl<'a> Checker<'a> {
                                 }
                             }
                             let elem_ty = place.ty.clone();
+                            let volatile = place.volatile;
                             self.expr_res[id.0 as usize] = ExprResolution::AddrOf(place);
                             Ty::Ptr {
                                 mutable: req_mut,
+                                volatile,
                                 elem: Box::new(elem_ty),
                             }
                         } else {
@@ -4424,7 +4566,8 @@ impl<'a> Checker<'a> {
                         }
                     }
                 };
-                self.expr_volatile[id.0 as usize] = self.expr_volatile[expr.0 as usize];
+                self.expr_volatile[id.0 as usize] =
+                    self.expr_volatile[id.0 as usize] || self.expr_volatile[expr.0 as usize];
                 inner_ty
             }
             ExprKind::Binary { op, lhs, rhs } => {
@@ -4548,7 +4691,16 @@ impl<'a> Checker<'a> {
                 let ptr_cast = matches!(&src_ty, Ty::Ptr { .. })
                     && (matches!(&target, Ty::Ptr { .. }) || target.is_int())
                     || (src_ty.is_int() && matches!(&target, Ty::Ptr { .. }));
-                if !scalar_cast && !ptr_cast && src_ty != Ty::Error && target != Ty::Error {
+                let slice_cast = matches!(
+                    (&src_ty, &target),
+                    (Ty::Slice { elem: e1, .. }, Ty::Slice { elem: e2, .. }) if e1 == e2
+                );
+                if !scalar_cast
+                    && !ptr_cast
+                    && !slice_cast
+                    && src_ty != Ty::Error
+                    && target != Ty::Error
+                {
                     self.diags.error(
                         "E0072",
                         span,
@@ -4784,32 +4936,38 @@ impl<'a> Checker<'a> {
         if *actual == Ty::IntLit && expected.is_int() {
             return;
         }
-        // Safe mut -> const widening for pointers and slices
+        // Safe mut -> const widening for pointers and slices (preserving volatile)
         if let (
             Ty::Ptr {
                 mutable: false,
+                volatile: exp_v,
                 elem: exp_e,
             },
             Ty::Ptr {
                 mutable: true,
+                volatile: act_v,
                 elem: act_e,
             },
         ) = (expected, actual)
             && exp_e == act_e
+            && exp_v == act_v
         {
             return;
         }
         if let (
             Ty::Slice {
                 mutable: false,
+                volatile: exp_v,
                 elem: exp_e,
             },
             Ty::Slice {
                 mutable: true,
+                volatile: act_v,
                 elem: act_e,
             },
         ) = (expected, actual)
             && exp_e == act_e
+            && exp_v == act_v
         {
             return;
         }
@@ -5438,6 +5596,7 @@ impl<'a> Checker<'a> {
                             projs: Vec::new(),
                             ty: Ty::Atomic(*ak),
                             mutable: false,
+                            volatile: false,
                             is_local_root: true,
                         },
                         *ak,
@@ -5451,6 +5610,7 @@ impl<'a> Checker<'a> {
                                 projs: Vec::new(),
                                 ty: Ty::Atomic(ak),
                                 mutable: false,
+                                volatile: false,
                                 is_local_root: false,
                             },
                             ak,
@@ -5469,6 +5629,7 @@ impl<'a> Checker<'a> {
                     projs: Vec::new(),
                     ty: Ty::Atomic(ak),
                     mutable: false,
+                    volatile: false,
                     is_local_root: false,
                 },
                 ak,
@@ -5493,6 +5654,7 @@ impl<'a> Checker<'a> {
                                 projs: Vec::new(),
                                 ty: Ty::Atomic(ak),
                                 mutable: false,
+                                volatile: false,
                                 is_local_root: false,
                             },
                             ak,

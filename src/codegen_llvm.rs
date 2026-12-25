@@ -248,12 +248,19 @@ fn emit_llvm_ir_inner(
         writeln!(out).unwrap();
     }
 
-    // Emit static globals (.rodata / .data / .bss)
+    // Emit static globals (.rodata / .data / .bss) and extern linker symbols
     for st in &program.statics {
+        let lt = llvm_ty(&st.ty, program, ptr_bits);
+        if st.is_extern {
+            writeln!(out, "@{} = external global {lt}", st.name).unwrap();
+            continue;
+        }
         let is_writable = st.mutable || ty_contains_atomic(&st.ty, program);
         let kind = if is_writable { "global" } else { "constant" };
-        let lt = llvm_ty(&st.ty, program, ptr_bits);
-        let init_str = emit_mir_const(&st.init, &st.ty, program, ptr_bits);
+        let init_str = match &st.init {
+            Some(init) => emit_mir_const(init, &st.ty, program, ptr_bits),
+            None => "zeroinitializer".to_owned(),
+        };
         let sec = match &st.section {
             Some(s) => format!(", section \"{s}\""),
             None => String::new(),
@@ -802,9 +809,10 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                 if !is_zst(&place.ty) {
                     let val = self.emit_operand(value);
                     let ptr = self.emit_place_ptr(place);
+                    let vol = if place.volatile { " volatile" } else { "" };
                     writeln!(
                         self.out,
-                        "  store {} {val}, ptr {ptr}",
+                        "  store{vol} {} {val}, ptr {ptr}",
                         llvm_ty(&place.ty, self.program, self.ptr_bits)
                     )
                     .unwrap();
@@ -1405,6 +1413,7 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                 slice,
                 index,
                 elem_ty,
+                volatile,
             } => {
                 let s = self.emit_operand(slice);
                 let idx = self.emit_operand(index);
@@ -1412,6 +1421,7 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                 let elem_ptr = self.next_tmp();
                 let val = self.next_tmp();
                 let elt = llvm_ty(elem_ty, self.program, self.ptr_bits);
+                let vol = if *volatile { " volatile" } else { "" };
                 writeln!(self.out, "  {base_ptr} = extractvalue %Slice {s}, 0").unwrap();
                 writeln!(
                     self.out,
@@ -1419,14 +1429,15 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                     self.ptr_int()
                 )
                 .unwrap();
-                writeln!(self.out, "  {val} = load {elt}, ptr {elem_ptr}").unwrap();
+                writeln!(self.out, "  {val} = load{vol} {elt}, ptr {elem_ptr}").unwrap();
                 val
             }
             Rvalue::PlaceRead(place) => {
                 let ptr = self.emit_place_ptr(place);
                 let lt = llvm_ty(&place.ty, self.program, self.ptr_bits);
                 let val = self.next_tmp();
-                writeln!(self.out, "  {val} = load {lt}, ptr {ptr}").unwrap();
+                let vol = if place.volatile { " volatile" } else { "" };
+                writeln!(self.out, "  {val} = load{vol} {lt}, ptr {ptr}").unwrap();
                 val
             }
             Rvalue::AddrOf(place) => self.emit_place_ptr(place),
@@ -2247,7 +2258,9 @@ fn emit_cortex_m_vectors(out: &mut String, program: &MirProgram, reset_sym: &str
         }
     }
 
-    writeln!(out, "@__stack_top = external global i8").unwrap();
+    if !program.statics.iter().any(|s| s.name == "__stack_top") {
+        writeln!(out, "@__stack_top = external global i8").unwrap();
+    }
     if uses_default {
         writeln!(
             out,

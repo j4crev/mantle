@@ -190,7 +190,7 @@ impl<'a> Parser<'a> {
                 } else {
                     self.recover_item();
                 }
-            } else if self.at(TokenKind::KwStatic) {
+            } else if self.at(TokenKind::KwStatic) || self.at(TokenKind::KwExtern) {
                 if let Some(decl) = self.parse_static(attrs) {
                     self.ast.push_item(self.module_id, Item::Static(decl));
                 } else {
@@ -251,6 +251,7 @@ impl<'a> Parser<'a> {
                     | TokenKind::KwFn
                     | TokenKind::KwConst
                     | TokenKind::KwStatic
+                    | TokenKind::KwExtern
                     | TokenKind::KwStruct
                     | TokenKind::KwEnum
                     | TokenKind::KwImport
@@ -717,22 +718,30 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_static(&mut self, attrs: Vec<Attr>) -> Option<StaticDecl> {
+        let extern_tok = self.eat(TokenKind::KwExtern);
+        let is_extern = extern_tok.is_some();
         let kw = self.expect(TokenKind::KwStatic, "'static'")?;
+        let start_span = extern_tok.map(|t| t.span).unwrap_or(kw.span);
         let mutable = self.eat(TokenKind::KwMut).is_some();
         let (name, name_span) = self.expect_ident("static variable name")?;
         self.expect(TokenKind::Colon, "':'")?;
         let ty = self.parse_type()?;
-        self.expect(TokenKind::Eq, "'='")?;
-        let init = self.parse_expr()?;
+        let init = if is_extern {
+            None
+        } else {
+            self.expect(TokenKind::Eq, "'='")?;
+            Some(self.parse_expr()?)
+        };
         let semi = self.expect(TokenKind::Semi, "';'")?;
         Some(StaticDecl {
             attrs,
+            is_extern,
             mutable,
             name,
             name_span,
             ty,
             init,
-            span: kw.span.merge(semi.span),
+            span: start_span.merge(semi.span),
         })
     }
 
@@ -904,9 +913,17 @@ impl<'a> Parser<'a> {
                         self.eat(TokenKind::KwMut);
                         true
                     };
+                    let volatile = self.eat(TokenKind::KwVolatile).is_some();
                     let elem = self.parse_type()?;
                     let span = lb.span.merge(self.ast.ty(elem).span);
-                    Some(self.ast.alloc_type(TypeKind::Slice { mutable, elem }, span))
+                    Some(self.ast.alloc_type(
+                        TypeKind::Slice {
+                            mutable,
+                            volatile,
+                            elem,
+                        },
+                        span,
+                    ))
                 } else {
                     let elem = self.parse_type()?;
                     self.expect(TokenKind::Semi, "';'")?;
@@ -926,9 +943,17 @@ impl<'a> Parser<'a> {
                     self.eat(TokenKind::KwMut);
                     true
                 };
+                let volatile = self.eat(TokenKind::KwVolatile).is_some();
                 let elem = self.parse_type()?;
                 let span = star.span.merge(self.ast.ty(elem).span);
-                Some(self.ast.alloc_type(TypeKind::Ptr { mutable, elem }, span))
+                Some(self.ast.alloc_type(
+                    TypeKind::Ptr {
+                        mutable,
+                        volatile,
+                        elem,
+                    },
+                    span,
+                ))
             }
             TokenKind::Ident => {
                 self.bump();

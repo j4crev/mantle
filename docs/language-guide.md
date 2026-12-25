@@ -25,16 +25,18 @@ let wide: u64 = byte as u64;
 Untyped integer literals (`42`, `0x1000_0000`, `0b1010_0101`, `0o755`, `'A'`, `'\n'`) coerce to their contextual integer type and are range-checked against it.
 
 ### Slices, Sub-Slicing & String Literals
-- Slices: `[]const T` and `[]T`, represented as `{ ptr, len: usize }`. Mutable slices (`[]T`) implicitly widen to `[]const T` when passed to read-only parameters.
+- Slices: `[]const T`, `[]T`, `[]volatile T`, and `[]const volatile T`, represented as `{ ptr, len: usize }`. Mutable slices implicitly widen to `const` (preserving `volatile`).
 - String literals (`"hello from mantle\n"`) have type `[]const u8` stored in `.rodata` (no implicit NUL terminator).
-- Access length with `s.len`, index with `s[i]`, iterate with `for b in s { ... }`, and sub-slice arrays or slices with `buf[lo..hi]`, `buf[..hi]`, `buf[lo..]`, or `buf[..]`.
+- Access length with `s.len`, index with `s[i]`, iterate with `for b in s { ... }`, and sub-slice arrays, slices, or raw pointers with `buf[lo..hi]`, `buf[..hi]`, `buf[lo..]`, or `buf[..]` (pointer slicing requires an explicit upper bound `ptr[lo..hi]`).
 - Literal sub-slice bounds against `[T; N]` are checked at compile time (`E0502`); dynamic out-of-bounds slices trap via `@llvm.trap()` (single target trap instruction, zero runtime calls).
 
-### Pointers (`*const T`, `*T`)
+### Pointers (`*const T`, `*T`, `*volatile T`, `*const volatile T`) & Linker Symbols
 - Take addresses with `&place` (`*const T`) and `&mut place` (`*T`, requires mutable base); dereference with `*p`.
-- Mutable pointers (`*T`) implicitly widen to `*const T`. Auto-deref field access (`p.field`) works on `*Struct` and `*const Struct`, and element indexing (`p[i]`) works on `*T` / `*const T`.
-- Pointer casts use explicit `as` (`*T` ↔ `*U`, `*T` / `*const T` ↔ `usize`).
+- Mutable pointers implicitly widen to `const` (preserving `volatile`). Auto-deref field access (`p.field`) works on `*Struct` / `*volatile Struct`, and element indexing (`p[i]`) works on all pointer types.
+- **Volatile DMA pointers & slices:** Reads/writes through `*volatile T` or `[]volatile T` always emit LLVM `load volatile` / `store volatile`, satisfy `wait <cond>;`, preserve `volatile` when taking `&p.field`, and cannot silently coerce to non-volatile pointers/slices (`E0073`).
+- Pointer casts use explicit `as` (`*T` ↔ `*volatile U`, `*T` / `*const T` ↔ `usize`; `[]T as []volatile T`).
 - Taking `&` of an `mmio` block or register is a compile error (`E0114`), and directly returning `&local` or `local[..]` is rejected (`E0501`).
+- **Linker symbols (`extern static`):** Declare linker-exported symbols with `extern static __bss_start: u8;` or `extern static __stack_top: u8;` (always unmangled) and take their address via `&__bss_start as usize`.
 
 ### Fixed-Size Arrays (`[T; N]`)
 Fixed-size stack arrays have compile-time length `N >= 1`:

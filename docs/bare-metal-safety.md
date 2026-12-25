@@ -25,11 +25,13 @@ In Mantle, writing a bitfield on a `w1c` register (`Irq.status.tx_done = true;`)
 
 ---
 
-## 2. Volatile Polling (`wait`)
+## 2. Volatile Polling (`wait`) & Volatile DMA Pointers
 
-`wait <cond>;` and bounded `wait <cond> or <max_iters> { ... }` statically check that `<cond>` reads at least one `mmio` register—either directly (`wait Uart0.lsr.tx_empty;`) or transitively through a helper function (`wait uart_tx_ready();`).
+`wait <cond>;` and bounded `wait <cond> or <max_iters> { ... }` statically check that `<cond>` reads at least one `mmio` register or `*volatile`/`[]volatile` DMA location—either directly (`wait Uart0.lsr.tx_empty;`, `wait ring[0].flags != 0;`) or transitively through a helper function (`wait uart_tx_ready();`).
 
-- **`E0201`:** Rejected if `<cond>` only reads plain locals/constants, preventing accidental infinite loops caused by missing `volatile` qualifiers.
+- **`E0201`:** Rejected if `<cond>` only reads plain non-volatile locals/constants, preventing accidental infinite loops caused by missing `volatile` qualifiers.
+- **Type-enforced volatile DMA (`*volatile T`, `*const volatile T`, `[]volatile T`, `[]const volatile T`):** All loads and stores through volatile pointers/slices emit LLVM `load volatile` / `store volatile`, taking `&p.field` preserves `volatile`, and implicit coercions cannot silently drop `volatile` (`E0073`).
+- **Linker symbols (`extern static`):** Typed, unmangled access to linker-script symbols (`extern static __bss_start: u8;`, `&__stack_top as usize`) without inline assembly hacks.
 
 ---
 

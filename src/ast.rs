@@ -96,11 +96,12 @@ pub enum Item {
 #[derive(Debug, Clone)]
 pub struct StaticDecl {
     pub attrs: Vec<Attr>,
+    pub is_extern: bool,
     pub mutable: bool,
     pub name: SymbolId,
     pub name_span: Span,
     pub ty: TypeId,
-    pub init: ExprId,
+    pub init: Option<ExprId>,
     pub span: Span,
 }
 
@@ -309,6 +310,7 @@ pub enum TypeKind {
     Never,
     Slice {
         mutable: bool,
+        volatile: bool,
         elem: TypeId,
     },
     Array {
@@ -317,6 +319,7 @@ pub enum TypeKind {
     },
     Ptr {
         mutable: bool,
+        volatile: bool,
         elem: TypeId,
     },
 }

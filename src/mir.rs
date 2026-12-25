@@ -55,9 +55,10 @@ pub enum MirConst {
 #[derive(Debug, Clone)]
 pub struct MirStatic {
     pub name: String,
+    pub is_extern: bool,
     pub mutable: bool,
     pub ty: Ty,
-    pub init: MirConst,
+    pub init: Option<MirConst>,
     pub section: Option<String>,
 }
 
@@ -117,6 +118,7 @@ pub struct MirPlace {
     pub base: MirPlaceBase,
     pub projs: Vec<MirProj>,
     pub ty: Ty,
+    pub volatile: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -184,6 +186,7 @@ impl Operand {
             Operand::BoolConst(_) => Ty::Bool,
             Operand::StrConst { .. } => Ty::Slice {
                 mutable: false,
+                volatile: false,
                 elem: Box::new(Ty::U8),
             },
         }
@@ -247,6 +250,7 @@ pub enum Rvalue {
         slice: Operand,
         index: Operand,
         elem_ty: Ty,
+        volatile: bool,
     },
     PlaceRead(MirPlace),
     AddrOf(MirPlace),
@@ -393,9 +397,10 @@ pub fn lower(ast: &Ast, checked: &CheckedProgram, interner: &Interner) -> MirPro
         .iter()
         .map(|s| MirStatic {
             name: s.link_name.clone(),
+            is_extern: s.is_extern,
             mutable: s.mutable,
             ty: s.ty.clone(),
-            init: lower_const_value(&s.init, &mut rodata),
+            init: s.init.as_ref().map(|cv| lower_const_value(cv, &mut rodata)),
             section: s.section.clone(),
         })
         .collect();
@@ -606,6 +611,7 @@ impl<'a> FnBuilder<'a> {
                     base: MirPlaceBase::Local(lid),
                     projs: Vec::new(),
                     ty: init_ty.clone(),
+                    volatile: false,
                 };
                 self.lower_expr_into_place(dst_place, *init);
                 self.scopes
@@ -937,11 +943,11 @@ impl<'a> FnBuilder<'a> {
             } => {
                 let iter_ty = self.resolved_expr_ty(*iter);
                 enum IterKind {
-                    Slice(LocalId, Ty),
+                    Slice(LocalId, Ty, bool),
                     ArrayPlace(MirPlace, u64),
                 }
                 let (iter_kind, elem_ty, len_local) = match iter_ty {
-                    Ty::Slice { elem, .. } => {
+                    Ty::Slice { volatile, elem, .. } => {
                         let slice_op = self.lower_expr(*iter);
                         let slice_ty = slice_op.ty();
                         let slice_local = self.alloc_local(slice_ty.clone());
@@ -951,7 +957,11 @@ impl<'a> FnBuilder<'a> {
                             len_local,
                             Rvalue::SliceLen(Operand::Local(slice_local, slice_ty.clone())),
                         ));
-                        (IterKind::Slice(slice_local, slice_ty), *elem, len_local)
+                        (
+                            IterKind::Slice(slice_local, slice_ty, volatile),
+                            *elem,
+                            len_local,
+                        )
                     }
                     Ty::Array { elem, len } => {
                         let arr_place = if let Some(p) = self.try_lower_expr_as_place(*iter) {
@@ -968,6 +978,7 @@ impl<'a> FnBuilder<'a> {
                                     elem: elem.clone(),
                                     len,
                                 },
+                                volatile: false,
                             };
                             self.lower_expr_into_place(p.clone(), *iter);
                             p
@@ -1015,13 +1026,14 @@ impl<'a> FnBuilder<'a> {
                 self.switch_to(body_bb);
                 let elem_local = self.alloc_local(elem_ty.clone());
                 match iter_kind {
-                    IterKind::Slice(slice_local, slice_ty) => {
+                    IterKind::Slice(slice_local, slice_ty, volatile) => {
                         self.push_stmt(MirStmt::Assign(
                             elem_local,
                             Rvalue::SliceIndex {
                                 slice: Operand::Local(slice_local, slice_ty),
                                 index: Operand::Local(idx_local, Ty::Usize),
                                 elem_ty: elem_ty.clone(),
+                                volatile,
                             },
                         ));
                     }
@@ -1036,6 +1048,7 @@ impl<'a> FnBuilder<'a> {
                             base: MirPlaceBase::Local(elem_local),
                             projs: Vec::new(),
                             ty: elem_ty.clone(),
+                            volatile: false,
                         };
                         self.lower_copy_place_to_place(dst, arr_place, &elem_ty);
                     }
@@ -1181,6 +1194,7 @@ impl<'a> FnBuilder<'a> {
                 let idx = self.lower_expr(*index);
                 let res_ty = Ty::Ptr {
                     mutable: rp.mutable,
+                    volatile: rp.volatile,
                     elem: Box::new(elem_ty.clone()),
                 };
                 let lid = self.alloc_local(res_ty.clone());
@@ -1203,6 +1217,7 @@ impl<'a> FnBuilder<'a> {
                 let idx = self.lower_expr(*index);
                 let base_ptr_ty = Ty::Ptr {
                     mutable: rp.mutable,
+                    volatile: rp.volatile,
                     elem: Box::new(elem_ty.clone()),
                 };
                 let bptr = self.alloc_local(base_ptr_ty.clone());
@@ -1263,6 +1278,7 @@ impl<'a> FnBuilder<'a> {
             base,
             projs,
             ty: rp.ty.clone(),
+            volatile: rp.volatile,
         }
     }
 
@@ -1275,6 +1291,7 @@ impl<'a> FnBuilder<'a> {
                     base: MirPlaceBase::Static(*sid),
                     projs: Vec::new(),
                     ty,
+                    volatile: false,
                 });
             }
             ExprResolution::StructField {
@@ -1300,6 +1317,8 @@ impl<'a> FnBuilder<'a> {
                 let ExprKind::Field { base, .. } = &self.ast.expr(id).kind else {
                     return None;
                 };
+                let volatile =
+                    matches!(self.resolved_expr_ty(*base), Ty::Ptr { volatile: true, .. });
                 let ptr_op = self.lower_expr(*base);
                 return Some(MirPlace {
                     base: MirPlaceBase::Ptr(ptr_op),
@@ -1309,6 +1328,7 @@ impl<'a> FnBuilder<'a> {
                         field_ty: ty.clone(),
                     }],
                     ty,
+                    volatile,
                 });
             }
             ExprResolution::MmioRead { .. }
@@ -1331,17 +1351,21 @@ impl<'a> FnBuilder<'a> {
                     base: MirPlaceBase::Local(lid),
                     projs: Vec::new(),
                     ty: vty,
+                    volatile: false,
                 })
             }
             ExprKind::Unary {
                 op: UnaryOp::Deref,
                 expr,
             } => {
+                let volatile =
+                    matches!(self.resolved_expr_ty(*expr), Ty::Ptr { volatile: true, .. });
                 let ptr_op = self.lower_expr(*expr);
                 Some(MirPlace {
                     base: MirPlaceBase::Ptr(ptr_op),
                     projs: Vec::new(),
                     ty,
+                    volatile,
                 })
             }
             ExprKind::Index { base, index } => {
@@ -1358,10 +1382,15 @@ impl<'a> FnBuilder<'a> {
                         bp.ty = ty;
                         Some(bp)
                     }
-                    Ty::Slice { elem, mutable } => {
+                    Ty::Slice {
+                        elem,
+                        mutable,
+                        volatile,
+                    } => {
                         let s = self.lower_expr(*base);
                         let ptr_ty = Ty::Ptr {
                             mutable,
+                            volatile,
                             elem: elem.clone(),
                         };
                         let bptr = self.alloc_local(ptr_ty.clone());
@@ -1379,12 +1408,18 @@ impl<'a> FnBuilder<'a> {
                             base: MirPlaceBase::Ptr(Operand::Local(eptr, ptr_ty)),
                             projs: Vec::new(),
                             ty,
+                            volatile,
                         })
                     }
-                    Ty::Ptr { elem, mutable } => {
+                    Ty::Ptr {
+                        elem,
+                        mutable,
+                        volatile,
+                    } => {
                         let p = self.lower_expr(*base);
                         let ptr_ty = Ty::Ptr {
                             mutable,
+                            volatile,
                             elem: elem.clone(),
                         };
                         let eptr = self.alloc_local(ptr_ty.clone());
@@ -1400,6 +1435,7 @@ impl<'a> FnBuilder<'a> {
                             base: MirPlaceBase::Ptr(Operand::Local(eptr, ptr_ty)),
                             projs: Vec::new(),
                             ty,
+                            volatile,
                         })
                     }
                     _ => None,
@@ -1681,6 +1717,7 @@ impl<'a> FnBuilder<'a> {
                             base: MirPlaceBase::Local(res_lid),
                             projs: Vec::new(),
                             ty: res_ty.clone(),
+                            volatile: false,
                         };
                         self.lower_expr_into_place(dst, *e);
                     } else {
@@ -1697,6 +1734,7 @@ impl<'a> FnBuilder<'a> {
                                 base: MirPlaceBase::Local(res_lid),
                                 projs: Vec::new(),
                                 ty: res_ty.clone(),
+                                volatile: false,
                             };
                             self.lower_expr_into_place(dst, t);
                         } else {
@@ -1924,17 +1962,27 @@ impl<'a> FnBuilder<'a> {
                 base_place,
                 elem_ty,
                 array_len,
+                is_ptr,
                 ..
             } => {
                 let ExprKind::Slice { base, start, end } = self.ast.expr(id).kind else {
                     unreachable!();
                 };
-                let mutable = matches!(ty, Ty::Slice { mutable: true, .. });
+                let (mutable, volatile) = match &ty {
+                    Ty::Slice {
+                        mutable, volatile, ..
+                    } => (*mutable, *volatile),
+                    _ => (false, false),
+                };
                 let ptr_ty = Ty::Ptr {
                     mutable,
+                    volatile,
                     elem: Box::new(elem_ty.clone()),
                 };
-                let (base_ptr, base_len) = if let Some(len) = array_len {
+                let (base_ptr, base_len) = if is_ptr {
+                    let p_op = self.lower_expr(base);
+                    (p_op, None)
+                } else if let Some(len) = array_len {
                     let arr_place = if let Some(rp) = base_place {
                         self.lower_resolved_place(&rp)
                     } else {
@@ -1949,6 +1997,7 @@ impl<'a> FnBuilder<'a> {
                                 elem: Box::new(elem_ty.clone()),
                                 len,
                             },
+                            volatile: false,
                         };
                         self.lower_expr_into_place(p.clone(), base);
                         p
@@ -1964,7 +2013,7 @@ impl<'a> FnBuilder<'a> {
                     self.push_stmt(MirStmt::Assign(ptr_lid, Rvalue::AddrOf(elem0)));
                     (
                         Operand::Local(ptr_lid, ptr_ty.clone()),
-                        Operand::IntConst(len as u128, Ty::Usize),
+                        Some(Operand::IntConst(len as u128, Ty::Usize)),
                     )
                 } else {
                     let s_op = self.lower_expr(base);
@@ -1977,7 +2026,7 @@ impl<'a> FnBuilder<'a> {
                     self.push_stmt(MirStmt::Assign(len_lid, Rvalue::SliceLen(s_ref)));
                     (
                         Operand::Local(ptr_lid, ptr_ty.clone()),
-                        Operand::Local(len_lid, Ty::Usize),
+                        Some(Operand::Local(len_lid, Ty::Usize)),
                     )
                 };
 
@@ -1987,28 +2036,32 @@ impl<'a> FnBuilder<'a> {
                 };
                 let hi_op = match end {
                     Some(e) => self.lower_expr(e),
-                    None => base_len.clone(),
+                    None => base_len.clone().unwrap_or(Operand::IntConst(0, Ty::Usize)),
                 };
 
-                // Dynamic bounds check: trap via `@llvm.trap()` if `hi > base_len || lo > hi`
-                let ok_hi = self.alloc_local(Ty::Bool);
-                self.push_stmt(MirStmt::Assign(
-                    ok_hi,
-                    Rvalue::Binary {
-                        op: BinaryOp::Le,
-                        lhs: hi_op.clone(),
-                        rhs: base_len,
-                        ty: Ty::Bool,
-                    },
-                ));
+                // Dynamic bounds check: trap via `@llvm.trap()` if `(hi > base_len) || lo > hi`
                 let check_lo_bb = self.new_block();
                 let trap_bb = self.new_block();
+                if let Some(blen) = base_len {
+                    let ok_hi = self.alloc_local(Ty::Bool);
+                    self.push_stmt(MirStmt::Assign(
+                        ok_hi,
+                        Rvalue::Binary {
+                            op: BinaryOp::Le,
+                            lhs: hi_op.clone(),
+                            rhs: blen,
+                            ty: Ty::Bool,
+                        },
+                    ));
+                    self.terminate(Terminator::Branch {
+                        cond: Operand::Local(ok_hi, Ty::Bool),
+                        then_bb: check_lo_bb,
+                        else_bb: trap_bb,
+                    });
+                } else {
+                    self.terminate(Terminator::Goto(check_lo_bb));
+                }
                 let ok_bb = self.new_block();
-                self.terminate(Terminator::Branch {
-                    cond: Operand::Local(ok_hi, Ty::Bool),
-                    then_bb: check_lo_bb,
-                    else_bb: trap_bb,
-                });
 
                 self.switch_to(check_lo_bb);
                 let ok_lo = self.alloc_local(Ty::Bool);
@@ -2071,6 +2124,7 @@ impl<'a> FnBuilder<'a> {
                             base: MirPlaceBase::Local(lid),
                             projs: Vec::new(),
                             ty: ty.clone(),
+                            volatile: false,
                         };
                         self.lower_copy_place_to_place(dst, place, &ty);
                     } else {
@@ -2096,6 +2150,7 @@ impl<'a> FnBuilder<'a> {
                             field_ty: ty.clone(),
                         }],
                         ty: ty.clone(),
+                        volatile: false,
                     };
                     let lid = self.alloc_local(ty.clone());
                     self.push_stmt(MirStmt::Assign(lid, Rvalue::PlaceRead(place)));
@@ -2134,6 +2189,7 @@ impl<'a> FnBuilder<'a> {
                             base: MirPlaceBase::Local(lid),
                             projs: Vec::new(),
                             ty: ty.clone(),
+                            volatile: false,
                         };
                         self.lower_copy_place_to_place(dst, place, &ty);
                     } else {
@@ -2145,7 +2201,7 @@ impl<'a> FnBuilder<'a> {
                 let idx_op = self.lower_expr(*index);
                 let lid = self.alloc_local(ty.clone());
                 match base_ty {
-                    Ty::Slice { .. } => {
+                    Ty::Slice { volatile, .. } => {
                         let slice_op = self.lower_expr(*base);
                         self.push_stmt(MirStmt::Assign(
                             lid,
@@ -2153,6 +2209,7 @@ impl<'a> FnBuilder<'a> {
                                 slice: slice_op,
                                 index: idx_op,
                                 elem_ty: ty.clone(),
+                                volatile,
                             },
                         ));
                     }
@@ -2166,6 +2223,7 @@ impl<'a> FnBuilder<'a> {
                                 index: idx_op,
                             }],
                             ty: ty.clone(),
+                            volatile: false,
                         };
                         self.push_stmt(MirStmt::Assign(lid, Rvalue::PlaceRead(place)));
                     }
@@ -2215,11 +2273,14 @@ impl<'a> FnBuilder<'a> {
             }
             ExprKind::Unary { op, expr } => match op {
                 UnaryOp::Deref => {
+                    let volatile =
+                        matches!(self.resolved_expr_ty(*expr), Ty::Ptr { volatile: true, .. });
                     let ptr_op = self.lower_expr(*expr);
                     let place = MirPlace {
                         base: MirPlaceBase::Ptr(ptr_op),
                         projs: Vec::new(),
                         ty: ty.clone(),
+                        volatile,
                     };
                     let lid = self.alloc_local(ty.clone());
                     if matches!(ty, Ty::Array { .. } | Ty::Struct(_)) {
@@ -2227,6 +2288,7 @@ impl<'a> FnBuilder<'a> {
                             base: MirPlaceBase::Local(lid),
                             projs: Vec::new(),
                             ty: ty.clone(),
+                            volatile: false,
                         };
                         self.lower_copy_place_to_place(dst, place, &ty);
                     } else {
@@ -2323,6 +2385,7 @@ impl<'a> FnBuilder<'a> {
                     base: MirPlaceBase::Local(lid),
                     projs: Vec::new(),
                     ty: ty.clone(),
+                    volatile: false,
                 };
                 self.lower_aggregate_into_place(dst, id);
                 Operand::Local(lid, ty)

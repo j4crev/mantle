@@ -1541,3 +1541,105 @@ fn test_math() {
     assert!(gdb_args.contains(&"-s".to_owned()));
     assert!(gdb_args.contains(&"-S".to_owned()));
 }
+
+#[test]
+fn extern_static_linker_symbols_and_volatile_dma_pointers() {
+    let ir = check_ok(
+        r#"
+extern static __bss_start: u8;
+extern static __bss_end: u8;
+extern static __stack_top: u8;
+
+@repr(C)
+struct DmaDesc {
+    addr: u64,
+    len: u32,
+    flags: u32,
+}
+
+static mut RING: [DmaDesc; 4] = [DmaDesc { addr: 0, len: 0, flags: 0 }; 4];
+
+fn desc_ready(d: *const volatile DmaDesc) -> bool {
+    return d.flags != 0;
+}
+
+fn dma_demo(buf_addr: usize) -> u32 {
+    let bss_len: usize = (&__bss_end as usize) - (&__bss_start as usize);
+    let _ = (&__stack_top as usize) + bss_len;
+
+    let ring: *volatile DmaDesc = &mut RING[0] as *volatile DmaDesc;
+    ring[0].addr = buf_addr as u64;
+    ring[0].len = 16;
+    ring[0].flags = 1;
+
+    // Volatile DMA reads satisfy `wait` (both direct and via helper)
+    wait ring[0].flags != 0;
+    wait desc_ready(&ring[0]);
+
+    // Raw pointer slicing produces []volatile u8
+    let dma_rx: []volatile u8 = (buf_addr as *volatile u8)[0..16];
+    let mut sum: u32 = 0;
+    for b in dma_rx {
+        sum += b as u32;
+    }
+    return sum + ring[0].len;
+}
+"#,
+    );
+    assert!(ir.contains("@__bss_start = external global i8"));
+    assert!(ir.contains("@__bss_end = external global i8"));
+    assert!(ir.contains("@__stack_top = external global i8"));
+    assert!(ir.contains("store volatile i64"));
+    assert!(ir.contains("store volatile i32"));
+    assert!(ir.contains("load volatile i32"));
+    assert!(ir.contains("load volatile i8"));
+
+    // Cannot silently drop `volatile` from *volatile T -> *T or []volatile T -> []T
+    check_err_code(
+        r#"
+fn bad(p: *volatile u32) -> *u32 {
+    return p;
+}
+"#,
+        "E0073",
+    );
+    check_err_code(
+        r#"
+fn bad(s: []volatile u8) -> []u8 {
+    return s;
+}
+"#,
+        "E0073",
+    );
+
+    // Cannot mutate through *const volatile T or []const volatile T
+    check_err_code(
+        r#"
+fn bad(p: *const volatile u32) {
+    *p = 1;
+}
+"#,
+        "E0061",
+    );
+
+    // Taking & of volatile place preserves volatile (cannot assign to *const T)
+    check_err_code(
+        r#"
+struct D { x: u32 }
+fn bad(p: *volatile D) -> *const u32 {
+    return &p.x;
+}
+"#,
+        "E0073",
+    );
+
+    // Slicing a raw pointer without upper bound rejected (E0502)
+    check_err_code(
+        r#"
+fn bad(p: *volatile u8) -> []volatile u8 {
+    return p[0..];
+}
+"#,
+        "E0502",
+    );
+}

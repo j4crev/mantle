@@ -1969,3 +1969,114 @@ fn kmain() -> ! {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_extern_linker_symbols_and_volatile_dma_in_qemu() {
+    use mantle::driver::test_file;
+
+    let dir = temp_build_dir("dma_linker_syms");
+    let src = dir.join("dma.mantle");
+    fs::write(
+        &src,
+        r#"
+extern static __text_start: u8;
+extern static __bss_start: u8;
+extern static __bss_end: u8;
+extern static __stack_bottom: u8;
+extern static __stack_top: u8;
+
+@repr(C)
+struct DmaDesc {
+    addr: u64,
+    len: u32,
+    flags: u32,
+}
+
+static mut DMA_RING: [DmaDesc; 2] = [DmaDesc { addr: 0, len: 0, flags: 0 }; 2];
+static mut DMA_BUF: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+
+fn desc_done(d: *const volatile DmaDesc) -> bool {
+    return d.flags == 0x8000_0001;
+}
+
+@test
+fn test_linker_symbols_runtime_layout() {
+    let text = &__text_start as usize;
+    let bss_start = &__bss_start as usize;
+    let bss_end = &__bss_end as usize;
+    let sp_bot = &__stack_bottom as usize;
+    let sp_top = &__stack_top as usize;
+
+    assert_eq(text, 0x8000_0000);
+    assert(bss_end >= bss_start);
+    assert_eq(sp_top - sp_bot, 65536);
+}
+
+@test
+fn test_volatile_dma_ring_and_slice() {
+    let buf_addr: usize = &mut DMA_BUF[0] as usize;
+    let ring: *volatile DmaDesc = &mut DMA_RING[0] as *volatile DmaDesc;
+
+    ring[0].addr = buf_addr as u64;
+    ring[0].len = 8;
+    ring[0].flags = 0x8000_0001;
+
+    wait ring[0].flags != 0;
+    wait desc_done(&ring[0]);
+
+    let rx: []volatile u8 = (buf_addr as *volatile u8)[0..8];
+    rx[0] = 10;
+    let mut sum: u32 = 0;
+    for b in rx {
+        sum += b as u32;
+    }
+    // 10 + 2 + 3 + 4 + 5 + 6 + 7 + 8 = 45
+    assert_eq(sum, 45);
+    assert_eq(ring[0].len, 8);
+}
+"#,
+    )
+    .unwrap();
+
+    let report = test_file(
+        &src,
+        &CompileOptions {
+            board: BoardProfile::riscv64_qemu_virt(),
+            opt: OptLevel::O2,
+            build_dir: dir.join("build"),
+            ..CompileOptions::default()
+        },
+    )
+    .expect("dma/linker symbol test failed");
+
+    assert_eq!(report.passed, 2, "stdout:\n{}", report.raw_stdout);
+    assert_eq!(report.failed, 0, "stdout:\n{}", report.raw_stdout);
+
+    // Also verify extern static __stack_top coexists cleanly with Cortex-M4 .vectors
+    let cm4_src = dir.join("cm4_extern.mantle");
+    fs::write(
+        &cm4_src,
+        r#"
+extern static __stack_top: u8;
+@entry
+fn kmain() -> ! {
+    let _ = &__stack_top as usize;
+    loop { asm("wfi"); }
+}
+"#,
+    )
+    .unwrap();
+    let cm4 = build_file(
+        &cm4_src,
+        &CompileOptions {
+            board: BoardProfile::arm_cortex_m4(),
+            opt: OptLevel::Oz,
+            build_dir: dir.join("build_cm4"),
+            ..CompileOptions::default()
+        },
+    )
+    .expect("cm4 extern __stack_top build failed");
+    assert!(cm4.audit.text_bytes > 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
