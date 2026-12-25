@@ -1,0 +1,36 @@
+# mantle
+
+> A bare-metal systems programming language written in pure Rust (zero external crate deps, zero C++ `libLLVM` bindings) emitting textual LLVM IR (`.ll`) → `clang` + `ld.lld` → freestanding ELF binaries with automatic linker script generation, static MMIO/effect/stack-depth safety, and a sub-100ms QEMU `riscv64` boot loop.
+
+## Start Here (For AI Agents Using Mantle)
+
+- [Agent Skill (`skills/mantle/SKILL.md`)](skills/mantle/SKILL.md): Concise workflow, syntax cheat sheet, CLI commands, and common C/Rust muscle-memory pitfalls.
+- [README (`README.md`)](README.md): Overview, benchmarks (53 ms build, 83 ms QEMU boot, 72 B `.text`), prerequisites, CLI usage, and `mantle.toml` quickstart.
+
+Local CLI workflow once built (`cargo build --release`):
+- `mantle check [file.mt | dir | mantle.toml]` — fast frontend + MMIO/`wait`/effect/recursion checks
+- `mantle build [target] [--opt 0|2|z] [--emit-ll] [--emit-ld]` — compile, link, and run ELF64 runtime-call + `.stack_sizes` stack-budget audit
+- `mantle run [target]` — build and boot directly in `qemu-system-riscv64` (`virt`, `-bios none`) with UART on stdout
+
+## Core Documentation
+
+- [Language Guide (`docs/language-guide.md`)](docs/language-guide.md): Types, `mmio` blocks (`ro`/`wo`/`rw`/`w1c` + bitfields), `wait`, `@packed`/`@repr(C)` structs, backed enums, fixed arrays `[T; N]`, inline `asm`, attributes, explicit `import "rel/path.mt";`, and `mantle.toml`.
+- [Bare-Metal Safety & Audits (`docs/bare-metal-safety.md`)](docs/bare-metal-safety.md): Error codes (`E0101`–`E0401`), `w1c` write semantics, `wait` volatile-dependency checking, `@allow(recursion; max_depth = N)`, `.stack_sizes` budget verification, and zero-hidden-runtime-call ELF auditing.
+- [Architecture & Design (`DESIGN.md`)](DESIGN.md): Compiler pipeline, MIR/LLVM lowering design, linker layout guarantees, and roadmap.
+- [Examples (`examples/README.md`)](examples/README.md): Flagship `examples/hello_uart.mt` and disassembly recipes.
+
+## Compiler Source Map
+
+- `src/lexer.rs` — zero-copy tokenizer with global span offset support (`FileMap`)
+- `src/ast.rs` & `src/parser.rs` — arena-indexed AST and recursive-descent/Pratt parser
+- `src/sema.rs` — type checker, MMIO/bitfield checks, `wait` volatile propagation, effect tracking, call-graph cycle detection
+- `src/mir.rs` — Mantle IR (explicit CFG, in-place aggregate/array init, volatile MMIO ops)
+- `src/codegen_llvm.rs` — pure-Rust LLVM IR (`.ll`, opaque pointers, `nobuiltin`, `@naked`, `.text.entry`)
+- `src/layout.rs` & `src/project.rs` — `riscv64-qemu-virt` board profile, `link.ld` generator, and `mantle.toml` parser
+- `src/stack_audit.rs` — pure-Rust ELF64 `.symtab` + `.stack_sizes` stack-budget and zero-runtime-call auditor
+- `src/driver.rs`, `src/qemu.rs`, `src/main.rs` — multi-file `import` loader, `clang`/`ld.lld` pipeline, QEMU runner, and CLI
+- `tests/frontend_tests.rs` & `tests/e2e_qemu.rs` — compile-pass/compile-fail unit tests and automated QEMU boot tests
+
+## Optional (Contributing to Mantle Itself)
+
+- [Contributor & Agent Guide (`AGENTS.md`)](AGENTS.md): Zero-dependency rules, compiler invariants, verification commands, and commit style.

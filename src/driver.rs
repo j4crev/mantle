@@ -22,7 +22,7 @@ pub enum OptLevel {
 }
 
 impl OptLevel {
-    pub fn from_str(s: &str) -> Option<Self> {
+    pub fn parse(s: &str) -> Option<Self> {
         match s {
             "0" | "O0" => Some(OptLevel::O0),
             "2" | "O2" => Some(OptLevel::O2),
@@ -227,10 +227,10 @@ pub fn build_file(path: &Path, opts: &CompileOptions) -> Result<BuildOutput, Str
     if opts.emit_ll {
         println!("--- {} ---\n{}", ll_path.display(), checked.llvm_ir);
     }
-    if opts.emit_ld {
-        if let Ok(ld_text) = fs::read_to_string(&ld_path) {
-            println!("--- {} ---\n{}", ld_path.display(), ld_text);
-        }
+    if opts.emit_ld
+        && let Ok(ld_text) = fs::read_to_string(&ld_path)
+    {
+        println!("--- {} ---\n{}", ld_path.display(), ld_text);
     }
 
     // Step 1: Compile LLVM IR (.ll) -> ELF object (.o) via clang
@@ -260,11 +260,11 @@ pub fn build_file(path: &Path, opts: &CompileOptions) -> Result<BuildOutput, Str
     }
 
     // Step 2: Link ELF object (.o) -> freestanding ELF via ld.lld
-    if let Some(parent) = elf_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create '{}': {e}", parent.display()))?;
-        }
+    if let Some(parent) = elf_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create '{}': {e}", parent.display()))?;
     }
 
     let lld_out = Command::new("ld.lld")

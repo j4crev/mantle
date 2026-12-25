@@ -1,0 +1,80 @@
+# Bare-Metal Safety & Static Audits
+
+Mantle replaces runtime safety nets (and borrow-checker complexity) with targeted compile-time and post-link checks designed specifically for freestanding hardware.
+
+---
+
+## 1. Strict MMIO & Volatile Semantics
+
+Every `mmio` register read or write lowers to an exact-width LLVM `load volatile` or `store volatile` at `base + offset`.
+
+Enforced at compile time:
+- **`E0101` (Write to `ro`):** Writing a read-only register or bitfield is rejected.
+- **`E0102` (Read from `wo`):** Reading a write-only register or bitfield is rejected.
+- **`E0103` (RMW on `wo`):** Compound assignments (`|=`, `&=`, ...) and bitfield writes on a `wo` register are rejected because they require an illegal read first.
+- **`E0106` (Misaligned register):** `(base + offset) % width_bytes != 0` is rejected so hardware never sees unaligned MMIO bus transactions.
+- **`E0107` (Overlapping offset conflict):** Two registers at the same offset are only permitted if one is `ro` and the other is `wo`.
+- **`E0109` (Bitfield out of range):** `bit k` requires `k < width_bits`; `bits lo..=hi` requires `lo <= hi < width_bits`.
+
+### Why `w1c` (Write-1-to-Clear) Is First-Class
+Interrupt status registers on real hardware clear latched flags when software writes `1` to a bit. A naive C read-modify-write (`*IRQ_STATUS |= (1 << 3)`) accidentally writes `1` back to *every other pending interrupt bit*, silently dropping interrupts.
+
+In Mantle, writing a bitfield on a `w1c` register (`Irq.status.tx_done = true;`) emits a **direct volatile store** of `(1 << 3)` with **no prior load**.
+
+---
+
+## 2. Volatile Polling (`wait`)
+
+`wait <cond>;` statically checks that `<cond>` reads at least one `mmio` register—either directly (`wait Uart0.lsr.tx_empty;`) or transitively through a helper function (`wait uart_tx_ready();`).
+
+- **`E0201`:** Rejected if `<cond>` only reads plain locals/constants, preventing accidental infinite loops caused by missing `volatile` qualifiers.
+
+---
+
+## 3. Effect Tracking & Structural Attributes
+
+- **`E0301` (`@naked`):** A `@naked` function must contain only `asm(...)` statements and emits zero `alloca` or frame setup in LLVM IR.
+- **`E0302` (`@entry`):** At most one `@entry` per program; must take zero parameters and return `!`. Automatically placed in `.text.entry` at the start of RAM (`0x8000_0000` on `riscv64-qemu-virt`).
+- **`E0303` (Effect propagation):**
+  - `@irq_safe` implies `@no_fp` and `@no_alloc`.
+  - An `@irq_safe` function may only call `@irq_safe` functions.
+  - A `@no_fp` function may only call `@no_fp` functions.
+
+---
+
+## 4. Static Stack-Depth Verification
+
+Bare-metal targets have no OS guard page—overflowing the stack silently corrupts memory. Mantle verifies stack bounds in two stages:
+
+### Stage A — Compile-Time Call-Graph Cycle Check (`E0401`)
+During semantic analysis, Mantle builds the static call graph and rejects direct (`f -> f`) or mutual (`a -> b -> a`) recursion by default.
+
+To opt in explicitly, stack `@allow(recursion)` (or bounded `@allow(recursion; max_depth = N)`):
+
+```rust
+@allow(recursion; max_depth = 16)
+fn walk(depth: u64) -> u64 { ... }
+```
+
+Using `@allow(...)` keeps every safety escape hatch visually distinct and easy to audit with `grep '@allow('`.
+
+### Stage B — Post-Link Exact `.stack_sizes` Budget Check
+During `mantle build`:
+1. `clang` compiles with `-fstack-size-section`, emitting exact machine stack frame byte sizes for every function.
+2. `ld.lld --gc-sections` merges surviving entries into a non-alloc `.stack_sizes` section (0 bytes of target RAM) with resolved function addresses.
+3. Mantle's pure-Rust ELF64 auditor (`src/stack_audit.rs`) maps `.stack_sizes` to `.symtab`, walks the call graph from `@entry` (connecting `asm` `tail`/`call` targets such as `_start -> kmain`), multiplies bounded recursive cycles by `max_depth`, and fails the build if worst-case stack usage exceeds the board/manifest `stack` size:
+
+```text
+stack budget exceeded: worst-case call path requires 2096 bytes, budget is 512 bytes
+  call path: _start (0 B) -> kmain (16 B) -> heavy (2080 B)
+```
+
+---
+
+## 5. Zero Hidden Runtime Calls Audit
+
+All emitted LLVM functions carry `nounwind nobuiltin`, `clang` runs with `-ffreestanding -fno-builtin -nostdlib`, and array repeat initializers lower to explicit MIR loops rather than aggregate copies.
+
+After linking, Mantle inspects the ELF64 `.symtab` and fails the build if:
+- Any undefined external symbol (`SHN_UNDEF`) remains.
+- Any banned runtime helper (`memcpy`, `memset`, `memmove`, `memcmp`, `bcmp`, `__muldi3`, `__divdi3`, `__udivdi3`, `__moddi3`, `__umoddi3`, soft-float helpers) appears in the binary.

@@ -69,7 +69,7 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
             }
             ("target", "opt") => {
                 let o = parse_toml_string(val, manifest_path, line_no)?;
-                opt = OptLevel::from_str(&o).ok_or_else(|| {
+                opt = OptLevel::parse(&o).ok_or_else(|| {
                     format!(
                         "{}:{}: invalid opt level '{o}' (expected '0', '2', or 'z')",
                         manifest_path.display(),

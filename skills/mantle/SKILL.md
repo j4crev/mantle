@@ -1,0 +1,104 @@
+---
+name: mantle
+description: Write, build, debug, and test bare-metal freestanding firmware in the Mantle programming language (`.mt`), targeting `riscv64` QEMU `virt` and freestanding ELF binaries with static MMIO, effect, and `.stack_sizes` stack-depth safety.
+---
+
+# Writing Bare-Metal Code in Mantle
+
+Use this skill when authoring, porting, debugging, or verifying freestanding programs in **Mantle** (`.mt`).
+
+## 1. Fast Edit → Boot Loop
+
+```sh
+mantle check <target>                     # millisecond lex/parse/type/MMIO/wait/effect/recursion check
+mantle build <target> --emit-ll --emit-ld # compile, link, audit ELF64 + .stack_sizes, print IR & link.ld
+mantle run   <target>                     # build + boot in qemu-system-riscv64 (UART on stdout)
+```
+
+`<target>` may be a `.mt` file, a project directory containing `mantle.toml`, a `mantle.toml` path, or omitted (auto-loads `./mantle.toml`).
+
+Options: `--board riscv64-qemu-virt`, `--opt 0|2|z` (default `2`), `--linker-script <path>`, `-o <elf>`.
+
+## 2. Core Mantle Patterns
+
+### Minimal Bootable Skeleton (`riscv64-qemu-virt`)
+```rust
+mmio Uart0 at 0x1000_0000 {
+    thr: wo u8 @ 0x00,
+    lsr: ro u8 @ 0x05 { tx_empty: bit 5 },
+}
+
+mmio Power at 0x0010_0000 {
+    finisher: wo u32 @ 0x00,
+}
+
+fn uart_putc(c: u8) {
+    wait Uart0.lsr.tx_empty;
+    Uart0.thr = c;
+}
+
+@entry
+@naked
+fn _start() -> ! {
+    asm("la sp, __stack_top; tail kmain" : : : "noreturn");
+}
+
+fn kmain() -> ! {
+    uart_putc('!');
+    Power.finisher = 0x5555; // clean QEMU exit 0
+    loop {
+        asm("wfi");
+    }
+}
+```
+
+### Multi-File Layout (`mantle.toml` + `import`)
+```toml
+[package]
+name = "kernel"
+entry = "src/main.mt"
+
+[target]
+board = "riscv64-qemu-virt"
+opt = "2"
+
+[memory]
+ram = { origin = 0x8000_0000, length = "128M" }
+stack = "64K"
+```
+
+```rust
+// src/main.mt — paths are explicit and relative to the importing file
+import "drivers/uart.mt";
+import "arch/riscv64/trap.mt";
+```
+
+### Aggregates & Enums
+```rust
+@packed
+struct Header { kind: u8, len: u16 }
+
+enum Mode: u8 { Off, Active = 3 }
+
+let mut h = Header { kind: 1, len: 4 };
+h.len += 2;
+let m: Mode = Mode::Active;
+let code: u8 = m as u8;
+let mut buf: [u8; 64] = [0; 64]; // in-place loop init (no stealth memset)
+```
+
+## 3. Common Pitfalls (C & Rust Muscle Memory)
+
+Avoid these frequent first-try errors:
+
+- **No `mod foo;` or `mod.mt`:** Mantle uses explicit relative file paths (`import "drivers/uart.mt";`). Directories are plain folders with no implicit submodule magic.
+- **No reading `wo` registers or updating `wo` bitfields (`E0102` / `E0103`):** Write the full register value to a `wo` register; bitfield assignment requires RMW, which is illegal on `wo` hardware.
+- **`w1c` writes do NOT read-modify-write:** Writing `Irq.status.tx_done = true;` on a `w1c` register emits a direct volatile store of `1 << bit` so other latched interrupt bits aren't accidentally cleared.
+- **No `wait` on plain locals (`E0201`):** `wait <cond>;` statically requires `<cond>` to read an `mmio` register (directly or via a helper function). Use `while` for ordinary non-hardware loops.
+- **No non-`asm` code inside `@naked` (`E0301`):** `@naked` functions may only contain `asm(...)` statements; put setup/logic in `kmain` and `tail kmain` from `_start`.
+- **`@entry` signature (`E0302`):** Must take zero parameters and return `-> !`. Mantle automatically places it in `.text.entry` at RAM origin (`0x8000_0000`).
+- **No implicit integer casts (`E0073`):** `u8`, `u16`, `u32`, `u64`, `usize`, and signed types never implicitly widen or narrow; use explicit `as`.
+- **Effect propagation (`E0303`):** `@irq_safe` implies `@no_fp` + `@no_alloc`. An `@irq_safe` caller can only call `@irq_safe` callees; a `@no_fp` caller can only call `@no_fp` callees.
+- **Recursion rejected by default (`E0401`):** Direct and mutual recursion fail the static stack-bound check unless opted out with `@allow(recursion)` or bounded `@allow(recursion; max_depth = N)`. Multiple `@allow(...)` attributes can be stacked on one function.
+- **Stack budget failures:** Large stack arrays (e.g. `[u8; 4096]`) count directly against `[memory].stack` via LLVM's `.stack_sizes` section. Either reduce frame size or raise `stack = "..."` in `mantle.toml`.
+- **Debugging codegen:** Run `mantle build <target> --emit-ll --emit-ld` and `llvm-objdump-19 -d .mantle/build/<name>.elf` to verify volatile instructions, section placement, and frame sizes.

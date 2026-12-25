@@ -1983,14 +1983,13 @@ impl<'a> Checker<'a> {
                 if *self.fn_reads_volatile.get(&caller).unwrap_or(&false) {
                     continue;
                 }
-                if let Some(callees) = self.call_graph.get(&caller) {
-                    if callees
+                if let Some(callees) = self.call_graph.get(&caller)
+                    && callees
                         .iter()
                         .any(|(c, _)| *self.fn_reads_volatile.get(c).unwrap_or(&false))
-                    {
-                        self.fn_reads_volatile.insert(caller, true);
-                        changed = true;
-                    }
+                {
+                    self.fn_reads_volatile.insert(caller, true);
+                    changed = true;
                 }
             }
             if !changed {
@@ -2147,15 +2146,13 @@ fn block_has_break(ast: &Ast, stmts: &[StmtId]) -> bool {
                 then_body,
                 else_body,
                 ..
-            } => {
-                if block_has_break(ast, then_body)
-                    || else_body
-                        .as_ref()
-                        .map(|eb| block_has_break(ast, eb))
-                        .unwrap_or(false)
-                {
-                    return true;
-                }
+            } if block_has_break(ast, then_body)
+                || else_body
+                    .as_ref()
+                    .map(|eb| block_has_break(ast, eb))
+                    .unwrap_or(false) =>
+            {
+                return true;
             }
             _ => {}
         }

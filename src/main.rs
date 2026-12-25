@@ -78,7 +78,7 @@ fn main() {
                     eprintln!("error: --opt requires a value (0, 2, or z)");
                     process::exit(2);
                 };
-                match OptLevel::from_str(val) {
+                match OptLevel::parse(val) {
                     Some(o) => cli_opt = Some(o),
                     None => {
                         eprintln!("error: invalid --opt '{val}' (expected 0, 2, or z)");
