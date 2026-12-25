@@ -130,17 +130,13 @@ fn scan_lines(src: &str) -> Vec<Vec<Piece>> {
             continue;
         }
 
-        // Lex the next token slice by reusing the official lexer on the remaining prefix up to EOL/comment.
+        // Single-pass token classification (zero per-token lexer/Vec/Diagnostics allocations).
         let tok_start = pos;
         let tok_end = next_token_end(src, tok_start);
         let tok_text = &src[tok_start..tok_end];
-        let mut diags = Diagnostics::new();
-        let toks = lex(tok_text, &mut diags);
-        if let Some(first) = toks.first()
-            && first.kind != TokenKind::Eof
-        {
+        if let Some(kind) = classify_token(tok_text) {
             lines.last_mut().unwrap().push(Piece::Tok {
-                kind: first.kind,
+                kind,
                 text: tok_text.to_owned(),
             });
         }
@@ -148,6 +144,109 @@ fn scan_lines(src: &str) -> Vec<Vec<Piece>> {
     }
 
     lines
+}
+
+fn classify_token(text: &str) -> Option<TokenKind> {
+    let b = *text.as_bytes().first()?;
+    if b == b'"' {
+        return Some(TokenKind::StrLit);
+    }
+    if b == b'\'' {
+        return Some(TokenKind::CharLit);
+    }
+    if b.is_ascii_digit() {
+        return Some(TokenKind::IntLit);
+    }
+    if b.is_ascii_alphabetic() || b == b'_' {
+        return Some(match text {
+            "mmio" => TokenKind::KwMmio,
+            "fn" => TokenKind::KwFn,
+            "let" => TokenKind::KwLet,
+            "mut" => TokenKind::KwMut,
+            "const" => TokenKind::KwConst,
+            "static" => TokenKind::KwStatic,
+            "extern" => TokenKind::KwExtern,
+            "volatile" => TokenKind::KwVolatile,
+            "if" => TokenKind::KwIf,
+            "else" => TokenKind::KwElse,
+            "match" => TokenKind::KwMatch,
+            "while" => TokenKind::KwWhile,
+            "for" => TokenKind::KwFor,
+            "in" => TokenKind::KwIn,
+            "loop" => TokenKind::KwLoop,
+            "wait" => TokenKind::KwWait,
+            "critical" => TokenKind::KwCritical,
+            "break" => TokenKind::KwBreak,
+            "continue" => TokenKind::KwContinue,
+            "return" => TokenKind::KwReturn,
+            "as" => TokenKind::KwAs,
+            "true" => TokenKind::KwTrue,
+            "false" => TokenKind::KwFalse,
+            "asm" => TokenKind::KwAsm,
+            "struct" => TokenKind::KwStruct,
+            "enum" => TokenKind::KwEnum,
+            "import" => TokenKind::KwImport,
+            _ => TokenKind::Ident,
+        });
+    }
+    Some(match text {
+        "(" => TokenKind::LParen,
+        ")" => TokenKind::RParen,
+        "{" => TokenKind::LBrace,
+        "}" => TokenKind::RBrace,
+        "[" => TokenKind::LBracket,
+        "]" => TokenKind::RBracket,
+        "@" => TokenKind::At,
+        ":" => TokenKind::Colon,
+        "::" => TokenKind::ColonColon,
+        ";" => TokenKind::Semi,
+        "," => TokenKind::Comma,
+        "." => TokenKind::Dot,
+        ".." => TokenKind::DotDot,
+        "..=" => TokenKind::DotDotEq,
+        "->" => TokenKind::Arrow,
+        "=>" => TokenKind::FatArrow,
+        "=" => TokenKind::Eq,
+        "==" => TokenKind::EqEq,
+        "!" => TokenKind::Bang,
+        "!=" => TokenKind::BangEq,
+        "<" => TokenKind::Lt,
+        "<=" => TokenKind::LtEq,
+        ">" => TokenKind::Gt,
+        ">=" => TokenKind::GtEq,
+        "+" => TokenKind::Plus,
+        "+=" => TokenKind::PlusEq,
+        "+%" => TokenKind::PlusPercent,
+        "+%=" => TokenKind::PlusPercentEq,
+        "+|" => TokenKind::PlusPipe,
+        "+|=" => TokenKind::PlusPipeEq,
+        "-" => TokenKind::Minus,
+        "-=" => TokenKind::MinusEq,
+        "-%" => TokenKind::MinusPercent,
+        "-%=" => TokenKind::MinusPercentEq,
+        "-|" => TokenKind::MinusPipe,
+        "-|=" => TokenKind::MinusPipeEq,
+        "*" => TokenKind::Star,
+        "*=" => TokenKind::StarEq,
+        "*%" => TokenKind::StarPercent,
+        "*%=" => TokenKind::StarPercentEq,
+        "*|" => TokenKind::StarPipe,
+        "*|=" => TokenKind::StarPipeEq,
+        "/" => TokenKind::Slash,
+        "%" => TokenKind::Percent,
+        "&" => TokenKind::Amp,
+        "&=" => TokenKind::AmpEq,
+        "&&" => TokenKind::AmpAmp,
+        "|" => TokenKind::Pipe,
+        "|=" => TokenKind::PipeEq,
+        "||" => TokenKind::PipePipe,
+        "^" => TokenKind::Caret,
+        "^=" => TokenKind::CaretEq,
+        "~" => TokenKind::Tilde,
+        "<<" => TokenKind::Shl,
+        ">>" => TokenKind::Shr,
+        _ => return None,
+    })
 }
 
 fn next_token_end(src: &str, start: usize) -> usize {

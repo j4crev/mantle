@@ -56,6 +56,7 @@ pub enum MirConst {
 pub struct MirStatic {
     pub name: String,
     pub is_extern: bool,
+    pub is_internal: bool,
     pub mutable: bool,
     pub ty: Ty,
     pub init: Option<MirConst>,
@@ -392,12 +393,13 @@ pub fn lower(ast: &Ast, checked: &CheckedProgram, interner: &Interner) -> MirPro
     let mut rodata = Vec::new();
     let mut functions = Vec::new();
 
-    let statics: Vec<MirStatic> = checked
+    let mut statics: Vec<MirStatic> = checked
         .statics
         .iter()
         .map(|s| MirStatic {
             name: s.link_name.clone(),
             is_extern: s.is_extern,
+            is_internal: false,
             mutable: s.mutable,
             ty: s.ty.clone(),
             init: s.init.as_ref().map(|cv| lower_const_value(cv, &mut rodata)),
@@ -409,7 +411,7 @@ pub fn lower(ast: &Ast, checked: &CheckedProgram, interner: &Interner) -> MirPro
         if let Item::Fn(f) = item {
             let fn_id = checked.item_fn_ids[&item_idx];
             let sig = &checked.fn_sigs[fn_id];
-            let builder = FnBuilder::new(ast, checked, interner, &mut rodata, f, sig);
+            let builder = FnBuilder::new(ast, checked, interner, &mut rodata, &mut statics, f, sig);
             let func = builder.build();
             functions.push(func);
         }
@@ -463,11 +465,18 @@ struct LoopCtx {
     critical_depth: usize,
 }
 
+#[derive(Clone)]
+enum LocalBinding {
+    Local(LocalId, Ty),
+    ConstStatic(usize, Ty),
+}
+
 struct FnBuilder<'a> {
     ast: &'a Ast,
     checked: &'a CheckedProgram,
     interner: &'a Interner,
     rodata: &'a mut Vec<Vec<u8>>,
+    statics: &'a mut Vec<MirStatic>,
     decl: &'a FnDecl,
     name: String,
     ret_ty: Ty,
@@ -477,7 +486,7 @@ struct FnBuilder<'a> {
     blocks: Vec<BasicBlock>,
     cur_bb: BlockId,
     cur_terminated: bool,
-    scopes: Vec<HashMap<SymbolId, (LocalId, Ty)>>,
+    scopes: Vec<HashMap<SymbolId, LocalBinding>>,
     loops: Vec<LoopCtx>,
     critical_stack: Vec<LocalId>,
     cur_span: Span,
@@ -489,6 +498,7 @@ impl<'a> FnBuilder<'a> {
         checked: &'a CheckedProgram,
         interner: &'a Interner,
         rodata: &'a mut Vec<Vec<u8>>,
+        statics: &'a mut Vec<MirStatic>,
         decl: &'a FnDecl,
         sig: &crate::sema::FnSig,
     ) -> Self {
@@ -497,6 +507,7 @@ impl<'a> FnBuilder<'a> {
             checked,
             interner,
             rodata,
+            statics,
             decl,
             name: sig.link_name.clone(),
             ret_ty: sig.ret_ty.clone(),
@@ -520,7 +531,7 @@ impl<'a> FnBuilder<'a> {
                 .scopes
                 .last_mut()
                 .unwrap()
-                .insert(*p_sym, (lid, p_ty.clone()));
+                .insert(*p_sym, LocalBinding::Local(lid, p_ty.clone()));
         }
         builder
     }
@@ -562,13 +573,41 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
-    fn lookup_var(&self, sym: SymbolId) -> (LocalId, Ty) {
+    fn lookup_binding(&self, sym: SymbolId) -> LocalBinding {
         for scope in self.scopes.iter().rev() {
             if let Some(v) = scope.get(&sym) {
                 return v.clone();
             }
         }
         panic!("unresolved variable '{}'", self.interner.resolve(sym))
+    }
+
+    fn try_eval_const_mir(&mut self, id: ExprId, expected_ty: &Ty) -> Option<MirConst> {
+        match &self.checked.expr_res[id.0 as usize] {
+            ExprResolution::ConstInt(v) => return Some(MirConst::Int(*v, expected_ty.clone())),
+            ExprResolution::EnumVariant { value, .. } => {
+                return Some(MirConst::Int(*value, expected_ty.clone()));
+            }
+            _ => {}
+        }
+        match &self.ast.expr(id).kind {
+            ExprKind::IntLit(v) => Some(MirConst::Int(*v, expected_ty.clone())),
+            ExprKind::BoolLit(b) => Some(MirConst::Bool(*b)),
+            ExprKind::ArrayLit(elems) => {
+                let Ty::Array { elem, .. } = expected_ty else {
+                    return None;
+                };
+                let mut out = Vec::with_capacity(elems.len());
+                for &e in elems {
+                    out.push(self.try_eval_const_mir(e, elem)?);
+                }
+                Some(MirConst::Array {
+                    elem_ty: (**elem).clone(),
+                    elems: out,
+                })
+            }
+            _ => None,
+        }
     }
 
     fn build(mut self) -> MirFunction {
@@ -603,9 +642,36 @@ impl<'a> FnBuilder<'a> {
     fn lower_stmt(&mut self, stmt_id: StmtId) {
         self.cur_span = self.ast.stmt(stmt_id).span;
         match &self.ast.stmt(stmt_id).kind {
-            StmtKind::Let { name, init, .. } => {
-                // In-place aggregate initialization prevents large SSA values / stealth memcpy.
+            StmtKind::Let {
+                mutable,
+                name,
+                init,
+                ..
+            } => {
+                // Promote immutable constant array literals directly into `.rodata` (zero stack + zero init loop).
                 let init_ty = self.resolved_expr_ty(*init);
+                if !*mutable
+                    && matches!(init_ty, Ty::Array { .. })
+                    && matches!(self.ast.expr(*init).kind, ExprKind::ArrayLit(_))
+                    && let Some(mc) = self.try_eval_const_mir(*init, &init_ty)
+                {
+                    let sid = self.statics.len();
+                    self.statics.push(MirStatic {
+                        name: format!(".ro.const.{sid}"),
+                        is_extern: false,
+                        is_internal: true,
+                        mutable: false,
+                        ty: init_ty.clone(),
+                        init: Some(mc),
+                        section: None,
+                    });
+                    self.scopes
+                        .last_mut()
+                        .unwrap()
+                        .insert(*name, LocalBinding::ConstStatic(sid, init_ty));
+                    return;
+                }
+                // In-place aggregate initialization prevents large SSA values / stealth memcpy.
                 let lid = self.alloc_local(init_ty.clone());
                 let dst_place = MirPlace {
                     base: MirPlaceBase::Local(lid),
@@ -617,7 +683,7 @@ impl<'a> FnBuilder<'a> {
                 self.scopes
                     .last_mut()
                     .unwrap()
-                    .insert(*name, (lid, init_ty));
+                    .insert(*name, LocalBinding::Local(lid, init_ty));
             }
             StmtKind::Assign { op, value, .. } => {
                 let Some(target) = self.checked.assign_targets.get(&stmt_id).cloned() else {
@@ -1063,7 +1129,7 @@ impl<'a> FnBuilder<'a> {
                 self.scopes
                     .last_mut()
                     .unwrap()
-                    .insert(*var, (elem_local, elem_ty));
+                    .insert(*var, LocalBinding::Local(elem_local, elem_ty));
                 self.lower_stmts(body);
                 self.scopes.pop();
                 self.loops.pop();
@@ -1178,11 +1244,14 @@ impl<'a> FnBuilder<'a> {
 
     fn lower_resolved_place(&mut self, rp: &ResolvedPlace) -> MirPlace {
         let base = match &rp.base {
-            PlaceBase::Local(sym) => MirPlaceBase::Local(self.lookup_var(*sym).0),
-            PlaceBase::DerefLocal(sym, _) => {
-                let (lid, pty) = self.lookup_var(*sym);
-                MirPlaceBase::Ptr(Operand::Local(lid, pty))
-            }
+            PlaceBase::Local(sym) => match self.lookup_binding(*sym) {
+                LocalBinding::Local(lid, _) => MirPlaceBase::Local(lid),
+                LocalBinding::ConstStatic(sid, _) => MirPlaceBase::Static(sid),
+            },
+            PlaceBase::DerefLocal(sym, _) => match self.lookup_binding(*sym) {
+                LocalBinding::Local(lid, pty) => MirPlaceBase::Ptr(Operand::Local(lid, pty)),
+                LocalBinding::ConstStatic(_, _) => unreachable!("pointer cannot be const array"),
+            },
             PlaceBase::Static(sid) => MirPlaceBase::Static(*sid),
             PlaceBase::Deref(ptr_expr, _) => MirPlaceBase::Ptr(self.lower_expr(*ptr_expr)),
             PlaceBase::PtrElem {
@@ -1345,15 +1414,20 @@ impl<'a> FnBuilder<'a> {
         }
 
         match &self.ast.expr(id).kind {
-            ExprKind::Ident(sym) => {
-                let (lid, vty) = self.lookup_var(*sym);
-                Some(MirPlace {
+            ExprKind::Ident(sym) => match self.lookup_binding(*sym) {
+                LocalBinding::Local(lid, vty) => Some(MirPlace {
                     base: MirPlaceBase::Local(lid),
                     projs: Vec::new(),
                     ty: vty,
                     volatile: false,
-                })
-            }
+                }),
+                LocalBinding::ConstStatic(sid, vty) => Some(MirPlace {
+                    base: MirPlaceBase::Static(sid),
+                    projs: Vec::new(),
+                    ty: vty,
+                    volatile: false,
+                }),
+            },
             ExprKind::Unary {
                 op: UnaryOp::Deref,
                 expr,
@@ -2169,10 +2243,26 @@ impl<'a> FnBuilder<'a> {
                 self.rodata.push(bytes.clone());
                 Operand::StrConst { id: str_id, len }
             }
-            ExprKind::Ident(sym) => {
-                let (lid, vty) = self.lookup_var(*sym);
-                Operand::Local(lid, vty)
-            }
+            ExprKind::Ident(sym) => match self.lookup_binding(*sym) {
+                LocalBinding::Local(lid, vty) => Operand::Local(lid, vty),
+                LocalBinding::ConstStatic(sid, vty) => {
+                    let lid = self.alloc_local(vty.clone());
+                    let dst = MirPlace {
+                        base: MirPlaceBase::Local(lid),
+                        projs: Vec::new(),
+                        ty: vty.clone(),
+                        volatile: false,
+                    };
+                    let src = MirPlace {
+                        base: MirPlaceBase::Static(sid),
+                        projs: Vec::new(),
+                        ty: vty.clone(),
+                        volatile: false,
+                    };
+                    self.lower_copy_place_to_place(dst, src, &vty);
+                    Operand::Local(lid, vty)
+                }
+            },
             ExprKind::Field { base, field, .. } => {
                 // Only remaining non-MMIO/non-struct field is `slice.len`.
                 let base_op = self.lower_expr(*base);
@@ -2609,8 +2699,9 @@ impl<'a> FnBuilder<'a> {
                 self.checked.expr_res[id.0 as usize],
                 ExprResolution::Static(_)
             )
+            && let LocalBinding::Local(lid, _) = self.lookup_binding(sym)
         {
-            return self.lookup_var(sym).0;
+            return lid;
         }
         let op = self.lower_expr(id);
         match op {

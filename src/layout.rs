@@ -156,12 +156,14 @@ SECTIONS {{
     .rodata : ALIGN(4) {{
         __rodata_start = .;
         *(.rodata .rodata.*)
+        . = ALIGN(4);
         __rodata_end = .;
     }} > FLASH
 
     .data : ALIGN(4) {{
         __data_start = .;
         *(.data .data.*)
+        . = ALIGN(4);
         __data_end = .;
     }} > RAM AT > FLASH
     __data_load = LOADADDR(.data);
@@ -170,6 +172,7 @@ SECTIONS {{
         __bss_start = .;
         *(.bss .bss.*)
         *(COMMON)
+        . = ALIGN(4);
         __bss_end = .;
     }} > RAM
 
@@ -222,6 +225,7 @@ SECTIONS {{
         __rodata_start = .;
         *(.rodata .rodata.*)
         *(.srodata .srodata.*)
+        . = ALIGN(8);
         __rodata_end = .;
     }} > RAM
 
@@ -229,6 +233,7 @@ SECTIONS {{
         __data_start = .;
         *(.data .data.*)
         *(.sdata .sdata.*)
+        . = ALIGN(8);
         __data_end = .;
     }} > RAM
 
@@ -237,6 +242,7 @@ SECTIONS {{
         *(.bss .bss.*)
         *(.sbss .sbss.*)
         *(COMMON)
+        . = ALIGN(8);
         __bss_end = .;
     }} > RAM
 

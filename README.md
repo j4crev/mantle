@@ -64,18 +64,19 @@ Reproducible zero-dependency benchmarks live in [benches/bench.rs](benches/bench
 
 | Metric | Measured |
 | :--- | ---: |
-| `hello_uart` frontend + MIR + `.ll` emit | **0.15 ms** (`58 ms` total build w/ `clang` + `ld.lld`) |
-| `hello_uart` edit → QEMU boot (`mantle run --opt 2`) | **107 ms** (`72 B` `.text`, `0 B` stack) |
-| Frontend throughput (`5,514 LOC` synthetic firmware) | **472 kLOC/s** (`11.7 ms` check, `4.2 ms` fmt, `6.3 ms` LSP diag+hover) |
-| `mantle svd` (200 registers, 57 KB XML) | **0.81 ms** (`72 MB/s`) |
+| `hello_uart` frontend + MIR + `.ll` emit | **0.18 ms** (`66 ms` cold build, **0.25 ms** cached rebuild) |
+| `hello_uart` edit → QEMU boot (`mantle run --opt 2`) | **112 ms** cold / **46.5 ms** cached (`72 B` `.text`, `0 B` stack) |
+| Frontend & editor scaling (`5,514 LOC` synthetic firmware) | **~400–455 kLOC/s** (`4.6 ms` LSP open, **5 µs** cached hover, `5.4 ms` fmt) |
+| `mantle svd` (200 registers, 57 KB XML) | **1.0 ms** (`59 MB/s`) |
 
-### Mantle vs. Freestanding C (Same `clang -O2` + `ld.lld` Backend, QEMU `minstret`)
+### Mantle vs. Freestanding C (Same `clang -O2`/`-Oz` + `ld.lld` Backend, QEMU `minstret`)
 
 | Benchmark | Mantle `.text` / `minstret` | C `.text` / `minstret` | Ratio / Delta |
 | :--- | ---: | ---: | ---: |
-| `hello_uart` (`riscv64`, `-O2`) | `72 B` (`0 B` stack) | `72 B` (`0 B` stack) | **+0 B** |
+| `hello_uart` (`riscv64`, `-O2` / `-Oz`) | `72 B` / `74 B` (`0 B` stack) | `72 B` / `74 B` (`0 B` stack) | **+0 B / +0 B** |
 | `crc32` code size (`riscv64`, `-O2`, checked math) | `184 B` (`0 B` stack) | `184 B` (`0 B` stack) | **+0 B** |
 | CRC32 4 KiB (`minstret`, checked math) | `180,228` | `180,235` | **1.00x** |
+| Ring buffer 1k (`AtomicUsize`, `minstret`) | `19,466` | `19,470` | **1.00x** |
 | FSM `match` / `switch` 2 KiB (`minstret`) | `16,389` | `16,394` | **1.00x** |
 | Volatile DMA ring + 1 KiB slice (`minstret`) | `4,108` | `4,112` | **1.00x** |
 | Ring buffer 1k `critical` IRQ mask (`minstret`) | `18,438` | `17,420` | **1.06x** |

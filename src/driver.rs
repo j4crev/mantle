@@ -264,22 +264,39 @@ pub fn build_file(path: &Path, opts: &CompileOptions) -> Result<BuildOutput, Str
         opts.build_dir.join(format!("{stem}.elf"))
     };
 
-    fs::write(&ll_path, &checked.llvm_ir)
-        .map_err(|e| format!("failed to write '{}': {e}", ll_path.display()))?;
-
-    let ld_path = if let Some(custom) = &opts.linker_script {
-        custom.clone()
+    let ld_text_for_hash = if let Some(custom) = &opts.linker_script {
+        fs::read_to_string(custom).unwrap_or_default()
     } else {
         let entry_sym = if checked.mir.uses_auto_reset() {
             "__mantle_reset"
         } else {
             checked.mir.entry_fn.as_deref().unwrap_or("_start")
         };
-        let ld_text = opts.board.generate_linker_script(entry_sym);
-        let p = opts.build_dir.join(format!("{stem}.ld"));
-        fs::write(&p, ld_text).map_err(|e| format!("failed to write '{}': {e}", p.display()))?;
-        p
+        opts.board.generate_linker_script(entry_sym)
     };
+
+    let ld_path = if let Some(custom) = &opts.linker_script {
+        custom.clone()
+    } else {
+        opts.build_dir.join(format!("{stem}.ld"))
+    };
+
+    // Incremental build cache: skip `clang` + `ld.lld` if LLVM IR, linker script, and target flags match.
+    let cache_key = compute_build_cache_key(&checked.llvm_ir, &ld_text_for_hash, opts);
+    let cache_path = opts.build_dir.join(format!("{stem}.mantle.hash"));
+    let cache_hit = elf_path.is_file()
+        && fs::read_to_string(&cache_path)
+            .map(|s| s.trim() == cache_key)
+            .unwrap_or(false);
+
+    if !cache_hit || opts.emit_ll {
+        fs::write(&ll_path, &checked.llvm_ir)
+            .map_err(|e| format!("failed to write '{}': {e}", ll_path.display()))?;
+    }
+    if (!cache_hit || opts.emit_ld) && opts.linker_script.is_none() {
+        fs::write(&ld_path, &ld_text_for_hash)
+            .map_err(|e| format!("failed to write '{}': {e}", ld_path.display()))?;
+    }
 
     if opts.emit_ll {
         println!("--- {} ---\n{}", ll_path.display(), checked.llvm_ir);
@@ -290,63 +307,67 @@ pub fn build_file(path: &Path, opts: &CompileOptions) -> Result<BuildOutput, Str
         println!("--- {} ---\n{}", ld_path.display(), ld_text);
     }
 
-    // Step 1: Compile LLVM IR (.ll) -> ELF object (.o) via clang
-    let mut clang_cmd = Command::new("clang");
-    clang_cmd.arg(format!("--target={}", opts.board.target_triple));
-    if let Some(march) = opts.board.march {
-        clang_cmd.arg(format!("-march={march}"));
-    }
-    if let Some(mcpu) = opts.board.mcpu {
-        clang_cmd.arg(format!("-mcpu={mcpu}"));
-    }
-    if let Some(mabi) = opts.board.mabi {
-        clang_cmd.arg(format!("-mabi={mabi}"));
-    }
-    if let Some(mcmodel) = opts.board.mcmodel {
-        clang_cmd.arg(format!("-mcmodel={mcmodel}"));
-    }
-    let clang_out = clang_cmd
-        .arg(opts.opt.flag())
-        .arg("-ffreestanding")
-        .arg("-fno-builtin")
-        .arg("-nostdlib")
-        .arg("-ffunction-sections")
-        .arg("-fdata-sections")
-        .arg("-fstack-size-section")
-        .arg("-Wno-override-module")
-        .arg("-c")
-        .arg(&ll_path)
-        .arg("-o")
-        .arg(&obj_path)
-        .output()
-        .map_err(|e| format!("failed to run 'clang' (is clang installed on PATH?): {e}"))?;
+    if !cache_hit {
+        // Step 1: Compile LLVM IR (.ll) -> ELF object (.o) via clang
+        let mut clang_cmd = Command::new("clang");
+        clang_cmd.arg(format!("--target={}", opts.board.target_triple));
+        if let Some(march) = opts.board.march {
+            clang_cmd.arg(format!("-march={march}"));
+        }
+        if let Some(mcpu) = opts.board.mcpu {
+            clang_cmd.arg(format!("-mcpu={mcpu}"));
+        }
+        if let Some(mabi) = opts.board.mabi {
+            clang_cmd.arg(format!("-mabi={mabi}"));
+        }
+        if let Some(mcmodel) = opts.board.mcmodel {
+            clang_cmd.arg(format!("-mcmodel={mcmodel}"));
+        }
+        let clang_out = clang_cmd
+            .arg(opts.opt.flag())
+            .arg("-ffreestanding")
+            .arg("-fno-builtin")
+            .arg("-nostdlib")
+            .arg("-ffunction-sections")
+            .arg("-fdata-sections")
+            .arg("-fstack-size-section")
+            .arg("-Wno-override-module")
+            .arg("-c")
+            .arg(&ll_path)
+            .arg("-o")
+            .arg(&obj_path)
+            .output()
+            .map_err(|e| format!("failed to run 'clang' (is clang installed on PATH?): {e}"))?;
 
-    if !clang_out.status.success() {
-        let stderr = String::from_utf8_lossy(&clang_out.stderr);
-        return Err(format!("clang codegen failed:\n{stderr}"));
-    }
+        if !clang_out.status.success() {
+            let stderr = String::from_utf8_lossy(&clang_out.stderr);
+            return Err(format!("clang codegen failed:\n{stderr}"));
+        }
 
-    // Step 2: Link ELF object (.o) -> freestanding ELF via ld.lld
-    if let Some(parent) = elf_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create '{}': {e}", parent.display()))?;
-    }
+        // Step 2: Link ELF object (.o) -> freestanding ELF via ld.lld
+        if let Some(parent) = elf_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create '{}': {e}", parent.display()))?;
+        }
 
-    let lld_out = Command::new("ld.lld")
-        .arg("-T")
-        .arg(&ld_path)
-        .arg("--gc-sections")
-        .arg("-o")
-        .arg(&elf_path)
-        .arg(&obj_path)
-        .output()
-        .map_err(|e| format!("failed to run 'ld.lld' (is lld installed on PATH?): {e}"))?;
+        let lld_out = Command::new("ld.lld")
+            .arg("-T")
+            .arg(&ld_path)
+            .arg("--gc-sections")
+            .arg("-o")
+            .arg(&elf_path)
+            .arg(&obj_path)
+            .output()
+            .map_err(|e| format!("failed to run 'ld.lld' (is lld installed on PATH?): {e}"))?;
 
-    if !lld_out.status.success() {
-        let stderr = String::from_utf8_lossy(&lld_out.stderr);
-        return Err(format!("ld.lld linking failed:\n{stderr}"));
+        if !lld_out.status.success() {
+            let stderr = String::from_utf8_lossy(&lld_out.stderr);
+            return Err(format!("ld.lld linking failed:\n{stderr}"));
+        }
+
+        let _ = fs::write(&cache_path, &cache_key);
     }
 
     // Step 3: Post-link ELF audit (zero hidden runtime calls + exact .stack_sizes budget)
@@ -621,4 +642,33 @@ pub fn test_file(path: &Path, opts: &CompileOptions) -> Result<TestRunReport, St
         failed,
         raw_stdout: res.stdout,
     })
+}
+
+fn compute_build_cache_key(llvm_ir: &str, ld_text: &str, opts: &CompileOptions) -> String {
+    fn fnv1a_step(mut h: u64, bytes: &[u8]) -> u64 {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x1000_0000_01b3);
+        }
+        h
+    }
+    let mut h1 = 0xcbf2_9ce4_8422_2325u64;
+    let mut h2 = 0x8422_2325_cbf2_9ce4u64;
+    for piece in [
+        opts.board.target_triple.as_bytes(),
+        opts.board.march.unwrap_or("").as_bytes(),
+        opts.board.mcpu.unwrap_or("").as_bytes(),
+        opts.board.mabi.unwrap_or("").as_bytes(),
+        opts.board.mcmodel.unwrap_or("").as_bytes(),
+        opts.opt.flag().as_bytes(),
+        if opts.debug_info { b"dbg1" } else { b"dbg0" },
+        b"\0",
+        ld_text.as_bytes(),
+        b"\0",
+        llvm_ir.as_bytes(),
+    ] {
+        h1 = fnv1a_step(h1, piece);
+        h2 = fnv1a_step(h2 ^ 0x9e37_79b9_7f4a_7c15, piece);
+    }
+    format!("{h1:016x}{h2:016x}")
 }

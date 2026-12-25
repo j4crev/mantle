@@ -292,6 +292,7 @@ struct AnalyzedDoc {
 /// Zero-dependency Language Server for Mantle (diagnostics, hardware-aware hover, go-to-def, formatting).
 pub struct LspServer {
     docs: HashMap<String, String>,
+    cache: HashMap<String, AnalyzedDoc>,
     board: BoardProfile,
     shutdown_requested: bool,
 }
@@ -306,6 +307,7 @@ impl LspServer {
     pub fn new(board: BoardProfile) -> Self {
         Self {
             docs: HashMap::new(),
+            cache: HashMap::new(),
             board,
             shutdown_requested: false,
         }
@@ -353,6 +355,7 @@ impl LspServer {
                     )
                 {
                     self.docs.insert(uri.to_owned(), text.to_owned());
+                    self.cache.remove(uri);
                     return (vec![self.publish_diagnostics(uri)], false);
                 }
                 (Vec::new(), false)
@@ -368,6 +371,7 @@ impl LspServer {
                     && let Some(text) = last.get("text").and_then(|v| v.as_str())
                 {
                     self.docs.insert(uri.to_owned(), text.to_owned());
+                    self.cache.remove(uri);
                     return (vec![self.publish_diagnostics(uri)], false);
                 }
                 (Vec::new(), false)
@@ -378,6 +382,7 @@ impl LspServer {
                     .and_then(|t| t.get("uri"))
                     .and_then(|v| v.as_str())
                 {
+                    self.cache.remove(uri);
                     return (vec![self.publish_diagnostics(uri)], false);
                 }
                 (Vec::new(), false)
@@ -389,6 +394,7 @@ impl LspServer {
                     .and_then(|v| v.as_str())
                 {
                     self.docs.remove(uri);
+                    self.cache.remove(uri);
                 }
                 (Vec::new(), false)
             }
@@ -502,9 +508,17 @@ impl LspServer {
         })
     }
 
-    fn publish_diagnostics(&self, uri: &str) -> JsonVal {
+    fn get_or_analyze(&mut self, uri: &str) -> Option<&AnalyzedDoc> {
+        if !self.cache.contains_key(uri) {
+            let doc = self.analyze(uri)?;
+            self.cache.insert(uri.to_owned(), doc);
+        }
+        self.cache.get(uri)
+    }
+
+    fn publish_diagnostics(&mut self, uri: &str) -> JsonVal {
         let mut diag_arr = Vec::new();
-        if let Some(doc) = self.analyze(uri) {
+        if let Some(doc) = self.get_or_analyze(uri) {
             for d in doc.diags.items() {
                 if let Some((fname, fsrc, local_span)) = doc.files.resolve(d.span)
                     && fname == uri
@@ -542,14 +556,16 @@ impl LspServer {
         ])
     }
 
-    fn handle_hover(&self, params: Option<&JsonVal>) -> Option<JsonVal> {
+    fn handle_hover(&mut self, params: Option<&JsonVal>) -> Option<JsonVal> {
         let (uri, line, character) = extract_doc_pos(params?)?;
-        let src = self.docs.get(uri)?;
-        let byte_off = lsp_pos_to_offset(src, line, character)?;
-        let doc = self.analyze(uri)?;
-        let (ident, prev_ident) = ident_and_qualifier_at(src, byte_off)?;
+        let (ident, prev_ident) = {
+            let src = self.docs.get(uri)?;
+            let byte_off = lsp_pos_to_offset(src, line, character)?;
+            ident_and_qualifier_at(src, byte_off)?
+        };
+        let doc = self.get_or_analyze(uri)?;
 
-        let markdown = lookup_hover_markdown(&doc, &ident, prev_ident.as_deref())?;
+        let markdown = lookup_hover_markdown(doc, &ident, prev_ident.as_deref())?;
         Some(JsonVal::Obj(vec![(
             "contents".into(),
             JsonVal::Obj(vec![
@@ -559,14 +575,16 @@ impl LspServer {
         )]))
     }
 
-    fn handle_definition(&self, params: Option<&JsonVal>) -> Option<JsonVal> {
+    fn handle_definition(&mut self, params: Option<&JsonVal>) -> Option<JsonVal> {
         let (uri, line, character) = extract_doc_pos(params?)?;
-        let src = self.docs.get(uri)?;
-        let byte_off = lsp_pos_to_offset(src, line, character)?;
-        let doc = self.analyze(uri)?;
-        let (ident, prev_ident) = ident_and_qualifier_at(src, byte_off)?;
+        let (ident, prev_ident) = {
+            let src = self.docs.get(uri)?;
+            let byte_off = lsp_pos_to_offset(src, line, character)?;
+            ident_and_qualifier_at(src, byte_off)?
+        };
+        let doc = self.get_or_analyze(uri)?;
 
-        let target_span = lookup_definition_span(&doc, &ident, prev_ident.as_deref())?;
+        let target_span = lookup_definition_span(doc, &ident, prev_ident.as_deref())?;
         let (def_uri, def_src, local_span) = doc.files.resolve(target_span)?;
         let (sl, sc) = offset_to_lsp_pos(def_src, local_span.start as usize);
         let (el, ec) = offset_to_lsp_pos(def_src, local_span.end as usize);

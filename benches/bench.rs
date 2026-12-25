@@ -212,9 +212,9 @@ fn run_compile_suite(work_dir: &Path) {
     // 1B. Frontend, Formatter, LSP, and SVD Scaling
     println!("### 1B. Frontend, Formatter, LSP, and SVD Scaling (median of 5 runs)\n");
     println!(
-        "| Workload | Size | `check` (FE+IR) | Throughput | `mantle fmt` | `mantle lsp` (diag+hover) |"
+        "| Workload | Size | `check` (FE+IR) | Throughput | `mantle fmt` | `lsp` open (diag) | `lsp` hover (cached) |"
     );
-    println!("| :--- | ---: | ---: | ---: | ---: | ---: |");
+    println!("| :--- | ---: | ---: | ---: | ---: | ---: | ---: |");
 
     for (label, n_funcs) in [
         ("small (~150 LOC)", 12),
@@ -226,7 +226,8 @@ fn run_compile_suite(work_dir: &Path) {
 
         let mut chk_s = Vec::new();
         let mut fmt_s = Vec::new();
-        let mut lsp_s = Vec::new();
+        let mut lsp_open_s = Vec::new();
+        let mut lsp_hover_s = Vec::new();
         for _ in 0..5 {
             let t0 = Instant::now();
             let _ = check_source("synth.mantle", &src, &rv).expect("synth check failed");
@@ -236,7 +237,6 @@ fn run_compile_suite(work_dir: &Path) {
             let _ = format_source(&src).expect("synth fmt failed");
             fmt_s.push(t1.elapsed().as_micros());
 
-            let t2 = Instant::now();
             let mut srv = LspServer::default();
             let uri = "file:///tmp/synth.mantle";
             let open = JsonVal::Obj(vec![
@@ -253,7 +253,10 @@ fn run_compile_suite(work_dir: &Path) {
                     )]),
                 ),
             ]);
+            let t2 = Instant::now();
             let _ = srv.handle_message(&open);
+            lsp_open_s.push(t2.elapsed().as_micros());
+
             let hover = JsonVal::Obj(vec![
                 ("jsonrpc".into(), JsonVal::Str("2.0".into())),
                 ("id".into(), JsonVal::Num(1)),
@@ -275,18 +278,20 @@ fn run_compile_suite(work_dir: &Path) {
                     ]),
                 ),
             ]);
+            let t3 = Instant::now();
             let _ = srv.handle_message(&hover);
-            lsp_s.push(t2.elapsed().as_micros());
+            lsp_hover_s.push(t3.elapsed().as_micros());
         }
 
         let chk_us = median_us(chk_s);
         let kloc_s = (loc as f64 / 1000.0) / (chk_us / 1_000_000.0);
         println!(
-            "| {label} | {loc} LOC | {} | {:.0} kLOC/s | {} | {} |",
+            "| {label} | {loc} LOC | {} | {:.0} kLOC/s | {} | {} | {} |",
             fmt_ms(chk_us),
             kloc_s,
             fmt_ms(median_us(fmt_s)),
-            fmt_ms(median_us(lsp_s)),
+            fmt_ms(median_us(lsp_open_s)),
+            fmt_ms(median_us(lsp_hover_s)),
         );
     }
 
@@ -301,7 +306,7 @@ fn run_compile_suite(work_dir: &Path) {
     }
     let svd_us = median_us(svd_s);
     println!(
-        "| `mantle svd` (200 regs) | {} KB XML | {} | {:.1} MB/s | — | — |",
+        "| `mantle svd` (200 regs) | {} KB XML | {} | {:.1} MB/s | — | — | — |",
         svd_xml.len() / 1024,
         fmt_ms(svd_us),
         (svd_xml.len() as f64 / 1_000_000.0) / (svd_us / 1_000_000.0),
@@ -310,8 +315,8 @@ fn run_compile_suite(work_dir: &Path) {
 
     // 1C. End-to-End Edit -> QEMU Boot Loop
     println!("### 1C. End-to-End Edit → QEMU Loop (`--opt 2`, median of 3 runs)\n");
-    println!("| Command | Build + Audit | QEMU Exec | Total Wall Time |");
-    println!("| :--- | ---: | ---: | ---: |");
+    println!("| Command | Cold Build | Cached Rebuild | QEMU Exec | Total (Cold / Cached) |");
+    println!("| :--- | ---: | ---: | ---: | ---: |");
 
     for (label, path_str) in [
         (
@@ -328,36 +333,41 @@ fn run_compile_suite(work_dir: &Path) {
         ),
     ] {
         let path = Path::new(path_str);
-        let bdir = work_dir.join(format!(
-            "e2e_{}",
-            path.file_stem().unwrap().to_str().unwrap()
-        ));
-        let opts = CompileOptions {
-            board: rv.clone(),
-            opt: OptLevel::O2,
-            build_dir: bdir,
-            ..CompileOptions::default()
-        };
-        let mut build_s = Vec::new();
+        let stem = path.file_stem().unwrap().to_str().unwrap();
+        let mut cold_s = Vec::new();
+        let mut warm_s = Vec::new();
         let mut qemu_s = Vec::new();
-        let mut tot_s = Vec::new();
-        for _ in 0..3 {
+        for run in 0..3 {
+            let bdir = work_dir.join(format!("e2e_{stem}_{run}"));
+            let opts = CompileOptions {
+                board: rv.clone(),
+                opt: OptLevel::O2,
+                build_dir: bdir,
+                ..CompileOptions::default()
+            };
             let t0 = Instant::now();
             let built = build_file(path, &opts).expect("build failed");
             let t1 = Instant::now();
+            let _ = build_file(path, &opts).expect("cached build failed");
+            let t2 = Instant::now();
             let res = run_captured(&opts.board, &built.elf_path, Duration::from_secs(5))
                 .expect("qemu run failed");
             assert_eq!(res.exit_code, 0);
-            let t2 = Instant::now();
-            build_s.push((t1 - t0).as_micros());
-            qemu_s.push((t2 - t1).as_micros());
-            tot_s.push((t2 - t0).as_micros());
+            let t3 = Instant::now();
+            cold_s.push((t1 - t0).as_micros());
+            warm_s.push((t2 - t1).as_micros());
+            qemu_s.push((t3 - t2).as_micros());
         }
+        let cold_us = median_us(cold_s);
+        let warm_us = median_us(warm_s);
+        let q_us = median_us(qemu_s);
         println!(
-            "| `{label}` | {} | {} | **{}** |",
-            fmt_ms(median_us(build_s)),
-            fmt_ms(median_us(qemu_s)),
-            fmt_ms(median_us(tot_s)),
+            "| `{label}` | {} | {} | {} | **{} / {}** |",
+            fmt_ms(cold_us),
+            fmt_ms(warm_us),
+            fmt_ms(q_us),
+            fmt_ms(cold_us + q_us),
+            fmt_ms(warm_us + q_us),
         );
     }
 
@@ -377,7 +387,7 @@ fn run_compile_suite(work_dir: &Path) {
         test_s.push(t0.elapsed().as_micros());
     }
     println!(
-        "| `mantle test examples/timer_scheduler.mantle` | — | — | **{}** |",
+        "| `mantle test examples/timer_scheduler.mantle` | — | — | — | **{}** |",
         fmt_ms(median_us(test_s))
     );
     println!();
