@@ -96,6 +96,23 @@ fn code(m: Mode) -> u8 {
 }
 ```
 
+### Atomic Types (`AtomicBool`, `AtomicU8`, `AtomicU16`, `AtomicU32`, `AtomicU64`, `AtomicUsize`)
+Built-in lock-free atomic types for sharing flags and counters with `@irq` handlers without disabling interrupts. Initialize directly with constant literals (no constructor ceremony or `mut` required):
+
+```rust
+static TICKS: AtomicU64 = 0;
+static RX_READY: AtomicBool = false;
+```
+
+Methods:
+- `.load() -> T` (`acquire` load; automatically counts as volatile for `wait`)
+- `.store(val: T)` (`release` store)
+- `.swap(val: T) -> T` (`acq_rel` atomic exchange, returns previous value)
+- `.cas(expected: T, new: T) -> bool` (`acq_rel`/`acquire` compare-and-swap, returns `true` on swap)
+- `.add(val: T) -> T`, `.sub(val: T) -> T`, `.or(val: T) -> T`, `.and(val: T) -> T` (`acq_rel` atomic RMW on integer atomics, returns previous value)
+
+`AtomicU64` is rejected at compile time on 32-bit targets (`arm-cortex-m4`, `E0605`) to guarantee zero hidden runtime libcalls.
+
 ### Constants (`const`) & Statics (`static` / `static mut`)
 Top-level compile-time integer constants (`const`) and fixed-address globals (`static` in `.rodata`, `static mut` in `.data` or `.bss`):
 
@@ -110,7 +127,7 @@ static mut RING: [u8; 256] = [0; 256];              // custom section, 0 bytes i
 
 - `static` initializers must be compile-time constant expressions (zero runtime `.init_array` constructors).
 - All-zero `static mut` initializers emit LLVM `zeroinitializer` so `ld.lld` places them in `.bss`.
-- Optional `@section(".name")` and `@no_mangle` attributes are supported on `static` declarations.
+- Optional `@section(".name")`, `@no_mangle`, and `@allow(irq_race)` attributes are supported on `static` declarations.
 
 ---
 
@@ -177,6 +194,19 @@ match mode {
 
 - Missing enum variants, uncovered integer/bool cases (`E0091`), and duplicate/unreachable patterns (`E0092`) are compile errors.
 - Lowers to native LLVM `switch` (jump tables / binary search), with compact range guards for wide integer ranges.
+
+### Critical Sections (`critical { ... }`)
+Use `critical { ... }` to guard multi-word `static mut` state shared with `@irq` handlers:
+
+```rust
+critical {
+    RING.buf[RING.head] = c;
+    RING.head = (RING.head +% 1) & 63;
+}
+```
+
+- Automatically saves, disables, and restores target-native interrupt masks (`mstatus.MIE` on `riscv64`, `primask` on `arm-cortex-m4`, `daif` on `aarch64`) with compiler memory barriers, so nested `critical` blocks and early `return`/`break`/`continue` exits always restore prior interrupt state safely.
+- Unbounded `wait` inside `critical` is rejected (`E0603`) to prevent deadlocks.
 
 ### Hardware Polling with `wait`
 Use `wait <cond>;` to busy-wait on a hardware condition without empty `{}` braces, or `wait <cond> or <max_iters> { ... }` to bound the poll loop and run a recovery block on timeout:

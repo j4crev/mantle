@@ -916,3 +916,273 @@ fn sat_ops(a: u8, b: u8, s: i8, t: i8) -> u8 {
     assert!(sat_ir.contains("@llvm.smul.with.overflow.i8"));
     assert!(!sat_ir.contains("@llvm.trap()"));
 }
+
+#[test]
+fn atomics_types_methods_and_target_guards() {
+    let ir = check_ok(
+        r#"
+struct Meta {
+    head: AtomicUsize,
+    tail: AtomicUsize,
+}
+
+static TICKS: AtomicU64 = 0;
+static READY: AtomicBool = false;
+static FLAGS: AtomicU32 = 0;
+static META: Meta = Meta { head: 0, tail: 0 };
+
+fn exercise() -> u64 {
+    TICKS.store(10);
+    let prev: u64 = TICKS.add(5);
+    let _ = TICKS.sub(1);
+    let ok: bool = TICKS.cas(14, 20);
+    let _ = FLAGS.or(0x0f);
+    let _ = FLAGS.and(0x03);
+    let _ = META.head.add(1);
+    READY.store(ok);
+    wait READY.load();
+    let _ = READY.swap(false);
+    return prev + TICKS.load();
+}
+"#,
+    );
+    assert!(ir.contains("@TICKS = dso_local global i64 zeroinitializer, align 8"));
+    assert!(ir.contains("@READY = dso_local global i8 zeroinitializer, align 1"));
+    assert!(ir.contains("@META = dso_local global %struct.Meta zeroinitializer"));
+    assert!(ir.contains("load atomic i64, ptr @TICKS acquire, align 8"));
+    assert!(ir.contains("store atomic i64 10, ptr @TICKS release, align 8"));
+    assert!(ir.contains("atomicrmw add ptr @TICKS, i64 5 acq_rel, align 8"));
+    assert!(ir.contains("cmpxchg ptr @TICKS, i64 14, i64 20 acq_rel acquire, align 8"));
+    assert!(ir.contains("atomicrmw xchg ptr @READY, i8 "));
+    assert!(ir.contains("acq_rel, align 1"));
+
+    // static mut on atomic rejected
+    check_err_code(
+        r#"
+static mut BAD: AtomicU64 = 0;
+"#,
+        "E0606",
+    );
+
+    // integer-only atomic method on AtomicBool rejected
+    check_err_code(
+        r#"
+static B: AtomicBool = false;
+fn bad() { let _ = B.add(1); }
+"#,
+        "E0607",
+    );
+
+    // AtomicU64 rejected on 32-bit arm-cortex-m4 (prevents __atomic_*_8 libcalls)
+    let cm4 = BoardProfile::arm_cortex_m4();
+    let err = check_source("cm4.mantle", "static BIG: AtomicU64 = 0;\n", &cm4)
+        .expect_err("expected E0605 on 32-bit target");
+    assert!(
+        err.items().iter().any(|d| d.code == "E0605"),
+        "expected E0605, got {:?}",
+        err.items()
+    );
+
+    // AtomicU32 / AtomicBool / AtomicUsize allowed on 32-bit arm-cortex-m4
+    let cm4_ok = check_source(
+        "cm4.mantle",
+        r#"
+static CNT: AtomicU32 = 0;
+static FLAG: AtomicBool = false;
+fn bump() -> u32 {
+    FLAG.store(true);
+    return CNT.add(1);
+}
+"#,
+        &cm4,
+    )
+    .expect("expected 32-bit atomics to succeed on Cortex-M4");
+    assert!(
+        cm4_ok
+            .llvm_ir
+            .contains("atomicrmw add ptr @CNT, i32 1 acq_rel, align 4")
+    );
+}
+
+#[test]
+fn irq_shared_state_policy2_and_critical_guards() {
+    // 1. Main-vs-IRQ unguarded access rejected (follows asm `tail kmain` from @entry)
+    check_err_code(
+        r#"
+static mut COUNT: u32 = 0;
+
+@irq
+fn timer_isr() {
+    COUNT += 1;
+}
+
+@entry
+@naked
+fn _start() -> ! {
+    asm("la sp, __stack_top; tail kmain", options(noreturn));
+}
+
+fn kmain() -> ! {
+    let x: u32 = COUNT;
+    let _ = x;
+    loop { asm("wfi"); }
+}
+"#,
+        "E0601",
+    );
+
+    // 2. Guarding main with `critical { ... }` passes (single owning @irq needs no `critical`),
+    //    and early `return` inside `critical` restores mstatus!
+    let ir = check_ok(
+        r#"
+static mut COUNT: u32 = 0;
+
+@irq
+fn timer_isr() {
+    COUNT += 1;
+}
+
+fn read_count() -> u32 {
+    critical {
+        if COUNT == 0 {
+            return 0;
+        }
+        return COUNT;
+    }
+}
+
+@entry
+@naked
+fn _start() -> ! {
+    asm("la sp, __stack_top; tail kmain", options(noreturn));
+}
+
+fn kmain() -> ! {
+    let _ = read_count();
+    loop { asm("wfi"); }
+}
+"#,
+    );
+    assert!(ir.contains("csrrci $0, mstatus, 8"));
+    assert!(ir.contains("csrs mstatus, $0"));
+
+    // 3. Helper called ONLY from inside `critical` passes
+    check_ok(
+        r#"
+static mut COUNT: u32 = 0;
+
+@irq
+fn timer_isr() {
+    COUNT += 1;
+}
+
+fn inc_inner() {
+    COUNT += 1;
+}
+
+fn main_step() {
+    critical {
+        inc_inner();
+    }
+}
+"#,
+    );
+
+    // 4. Policy 2: two distinct @irq handlers sharing a written static mut require `critical`
+    check_err_code(
+        r#"
+static mut LOG: u32 = 0;
+
+@irq
+fn uart_isr() {
+    LOG += 1;
+}
+
+@irq
+fn timer_isr() {
+    LOG += 2;
+}
+"#,
+        "E0601",
+    );
+
+    // Guarding both @irq handlers passes Policy 2
+    check_ok(
+        r#"
+static mut LOG: u32 = 0;
+
+@irq
+fn uart_isr() {
+    critical { LOG += 1; }
+}
+
+@irq
+fn timer_isr() {
+    critical { LOG += 2; }
+}
+"#,
+    );
+
+    // 5. @allow(irq_race) opt-out works
+    check_ok(
+        r#"
+@allow(irq_race)
+static mut SPSC: u32 = 0;
+
+@irq
+fn isr() { SPSC += 1; }
+
+fn poll() -> u32 { return SPSC; }
+"#,
+    );
+
+    // 6. Unbounded `wait` inside `critical` rejected as deadlock (E0603)
+    check_err_code(
+        r#"
+mmio Dev at 0x1000_0000 {
+    sr: ro u8 @ 0x00 { ready: bit 0 },
+}
+fn bad() {
+    critical {
+        wait Dev.sr.ready;
+    }
+}
+"#,
+        "E0603",
+    );
+
+    // 7. Pointer to IRQ-shared static cannot escape `critical` block (E0604)
+    check_err_code(
+        r#"
+static mut SHARED: u32 = 0;
+
+@irq
+fn isr() { SHARED += 1; }
+
+fn bad_escape() -> *u32 {
+    critical {
+        return &mut SHARED;
+    }
+}
+"#,
+        "E0604",
+    );
+
+    check_err_code(
+        r#"
+static mut SHARED: u32 = 0;
+
+@irq
+fn isr() { SHARED += 1; }
+
+fn bad_outer_assign() {
+    let mut leaked: *u32 = 0 as *u32;
+    critical {
+        leaked = &mut SHARED;
+    }
+    *leaked = 9;
+}
+"#,
+        "E0604",
+    );
+}

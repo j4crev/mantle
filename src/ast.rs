@@ -230,6 +230,7 @@ pub struct MmioBitfield {
 #[derive(Debug, Clone)]
 pub enum AllowRule {
     Recursion { max_depth: Option<u64> },
+    IrqRace,
 }
 
 #[derive(Debug, Clone)]
@@ -414,6 +415,9 @@ pub enum StmtKind {
         cond: ExprId,
         timeout: Option<(ExprId, Vec<StmtId>)>,
     },
+    Critical {
+        body: Vec<StmtId>,
+    },
     If {
         cond: ExprId,
         then_body: Vec<StmtId>,
@@ -524,6 +528,12 @@ pub enum ExprKind {
         ns_span: Span,
         callee: SymbolId,
         callee_span: Span,
+        args: Vec<ExprId>,
+    },
+    MethodCall {
+        receiver: ExprId,
+        method: SymbolId,
+        method_span: Span,
         args: Vec<ExprId>,
     },
     Unary {

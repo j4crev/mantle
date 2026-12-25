@@ -358,33 +358,29 @@ Diagnostics include file, line/column, underlined source snippet, and concrete f
 
 ## 8. Roadmap
 
-The core compiler, static safety passes, `.stack_sizes` / zero-runtime-call audits, multi-file namespaced imports, `@irq` handlers, `.bin`/`.hex` output, multi-arch board profiles, `mantle svd` importer, and core firmware primitives (`static`/`static mut` globals, pointers + sub-slicing with `@llvm.trap()` dynamic bounds, exhaustive `match` → LLVM `switch`, and named inline `asm` operands) are implemented. The next milestones focus on making Mantle a daily-driver firmware language for real hardware:
+The core compiler, static safety passes, `.stack_sizes` / zero-runtime-call audits, multi-file namespaced imports, `@irq` handlers, `.bin`/`.hex` output, multi-arch board profiles, `mantle svd` importer, core firmware primitives (`static`/`static mut`, pointers + sub-slicing, exhaustive `match`, named `asm`, checked/wrapping/saturating math), and compile-time main-vs-IRQ shared state safety (`AtomicBool`/`AtomicU8`–`AtomicU64`/`AtomicUsize`, `critical { ... }`, and Policy 2 cross-context race analysis) are implemented. The next milestones focus on making Mantle a daily-driver firmware language for real hardware:
 
-### 1. Compile-Time Main-vs-IRQ Shared State Safety
-- Leverage Mantle's existing `@irq` / `@irq_safe` call-graph tracking and per-function `static` read/write sets to statically prevent data races between main execution and interrupt handlers—without requiring a borrow checker.
-- Reject unsynchronized access to mutable globals shared across main and `@irq` contexts unless guarded by atomics or an explicit compiler-checked critical-section block.
-
-### 2. Reusable Drivers: Parameterized `mmio` & Register Arrays
+### 1. Reusable Drivers: Parameterized `mmio` & Register Arrays
 - Allow `mmio` definitions to act as reusable register-block templates instantiated at multiple base addresses (or passed as driver handles) so a single UART/SPI/timer driver can serve multiple peripheral instances.
 - Support indexed register arrays within `mmio` blocks (e.g., PLIC priority tables, DMA channel banks, GPIO ports) with static bounds and stride/alignment checks.
 
-### 3. Preemptive Interrupt Stack-Budget Accounting
+### 2. Preemptive Interrupt Stack-Budget Accounting
 - Upgrade `.stack_sizes` verification from checking `@entry` and `@irq` roots independently (`max(entry, irq)`) to computing true preemptive worst-case depth (`worst_main_path + worst_irq_path`).
 - Account for hardware trap-frame pushes and optional nested interrupt priority levels so stack budgets remain sound under real interrupt preemption.
 
-### 4. Turnkey Multi-Arch Boot & Vector Tables (Cortex-M4 & AArch64)
+### 3. Turnkey Multi-Arch Boot & Vector Tables (Cortex-M4 & AArch64)
 - Add declarative interrupt vector table generation (`.vectors`) and automatic `.data` copy / `.bss` zeroing startup support for Flash-based MCUs like `arm-cortex-m4`.
 - Tailor `mantle run` QEMU launch arguments per board profile (e.g., Cortex-M4 `lm3s6965evb`/`mps2-an385` without `-bios none`) so `riscv64-qemu-virt`, `aarch64-qemu-virt`, and `arm-cortex-m4` all boot out of the box.
 
-### 5. Bare-Metal Testing & Diagnostics (`mantle test`, DWARF/GDB, and `mantle size`)
+### 4. Bare-Metal Testing & Diagnostics (`mantle test`, DWARF/GDB, and `mantle size`)
 - Add `mantle test` to compile and run `@test` functions headlessly in QEMU with per-test pass/fail reporting.
 - Emit DWARF debug metadata (`-g`) and support `mantle run --gdb` (launching QEMU with `-s -S`) for source-level debugging.
 - Add `mantle size` to display Flash/RAM section breakdowns alongside a call-graph stack-frame tree.
 
-### 6. DMA, Volatile Pointers, and Linker Symbol Access
+### 5. DMA, Volatile Pointers, and Linker Symbol Access
 - Provide typed access to linker-exported symbols (`__bss_start`, `__data_load`, `__stack_top`, etc.) directly from Mantle code.
 - Support explicit volatile pointer/slice operations for DMA descriptor rings and shared hardware buffers outside fixed `mmio` blocks.
 
-### 7. Editor Tooling (`mantle lsp`, `mantle fmt`) & Reference Firmware Examples
+### 6. Editor Tooling (`mantle lsp`, `mantle fmt`) & Reference Firmware Examples
 - Build a lightweight, zero-dependency LSP (`mantle lsp`) and formatter (`mantle fmt`) reusing Mantle's fast frontend for inline diagnostics, go-to-definition, and hardware-aware hover info (computed MMIO addresses, bitfield ranges, and stack frame sizes).
 - Expand `examples/` beyond `hello_uart.mantle` with real-world reference firmware—such as an interrupt-driven UART shell, a timer-IRQ cooperative scheduler, and turnkey AArch64 / Cortex-M4 boot demos.

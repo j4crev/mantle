@@ -1013,3 +1013,213 @@ fn kmain() -> ! {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_live_clint_timer_irq_atomics_and_critical_in_qemu() {
+    let dir = temp_build_dir("irq_atomics_critical");
+    let src_path = dir.join("irq_demo.mantle");
+    fs::write(
+        &src_path,
+        r#"
+mmio Uart0 at 0x1000_0000 {
+    thr: wo u8 @ 0x00,
+    lsr: ro u8 @ 0x05 { tx_empty: bit 5 },
+}
+
+mmio Power at 0x0010_0000 {
+    finisher: wo u32 @ 0x00,
+}
+
+mmio Clint at 0x0200_0000 {
+    mtimecmp: rw u64 @ 0x4000,
+    mtime:    ro u64 @ 0xBFF8,
+}
+
+struct Ring {
+    len: usize,
+    buf: [u8; 8],
+}
+
+static TICKS: AtomicU64 = 0;
+static DONE: AtomicBool = false;
+static FLAGS: AtomicU32 = 0;
+static mut RING: Ring = Ring { len: 0, buf: [0; 8] };
+
+fn putc(c: u8) {
+    wait Uart0.lsr.tx_empty;
+    Uart0.thr = c;
+}
+
+fn puts(s: []const u8) {
+    for b in s {
+        putc(b);
+    }
+}
+
+@allow(recursion; max_depth = 20)
+fn put_dec(n: u64) {
+    if n >= 10 {
+        put_dec(n / 10);
+    }
+    putc(('0' as u64 + (n % 10)) as u8);
+}
+
+@irq
+fn timer_isr() {
+    let prev: u64 = TICKS.add(1);
+    let idx: usize = RING.len;
+    if idx < 8 {
+        RING.buf[idx] = ('a' as u64 + prev) as u8;
+        RING.len = idx + 1;
+    }
+    if prev + 1 >= 3 {
+        // Silence further timer IRQs and notify main loop
+        Clint.mtimecmp = 0xFFFF_FFFF_FFFF_FFFF;
+        DONE.store(true);
+    } else {
+        Clint.mtimecmp = Clint.mtime +% 2000;
+    }
+}
+
+fn read_ring_len_early() -> usize {
+    critical {
+        if RING.len == 0 {
+            return 0;
+        }
+        return RING.len;
+    }
+}
+
+@entry
+@naked
+fn _start() -> ! {
+    asm("la sp, __stack_top; tail kmain", options(noreturn));
+}
+
+fn kmain() -> ! {
+    // Wire timer_isr to mtvec, schedule first CLINT timer tick, enable MTIE (bit 7) + MIE (bit 3)
+    asm("la t0, timer_isr; csrw mtvec, t0", clobber("t0"));
+    Clint.mtimecmp = Clint.mtime +% 2000;
+    asm("csrsi mie, 0; li t0, 0x80; csrs mie, t0; csrsi mstatus, 8", clobber("t0"));
+
+    // Spin lock-free on AtomicBool until 3 hardware timer interrupts have fired!
+    wait DONE.load();
+
+    let count: u64 = TICKS.load();
+    let rlen: usize = read_ring_len_early();
+
+    // Verify mstatus.MIE is still enabled after early-return `critical { ... }`
+    let mut mstatus_after: u64 = 0;
+    asm("csrr {m}, mstatus", m = out(reg) mstatus_after);
+    let mie_restored: u64 = ((mstatus_after & 8) != 0) as u64;
+
+    // Copy RING bytes out inside `critical`
+    let mut snap: [u8; 8] = [0; 8];
+    critical {
+        let mut i: usize = 0;
+        while i < rlen {
+            snap[i] = RING.buf[i];
+            i += 1;
+        }
+    }
+
+    // Exercise cas, swap, sub, or, and
+    let cas_ok: u64 = TICKS.cas(3, 10) as u64;
+    let old_swap: u64 = TICKS.swap(42);
+    let _ = TICKS.sub(2);
+    let _ = FLAGS.or(0x05);
+    let _ = FLAGS.and(0x03);
+
+    puts("irq=");
+    put_dec(count);
+    puts(" mie=");
+    put_dec(mie_restored);
+    puts(" ring=");
+    puts(snap[0..rlen]);
+    puts(" cas=");
+    put_dec(cas_ok);
+    puts(" old=");
+    put_dec(old_swap);
+    puts(" cur=");
+    put_dec(TICKS.load());
+    puts(" fl=");
+    put_dec(FLAGS.load() as u64);
+    putc('\n');
+
+    Power.finisher = 0x5555;
+    loop {
+        asm("wfi");
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("build"),
+        ..CompileOptions::default()
+    };
+
+    let built = build_file(&src_path, &opts).expect("irq_atomics_critical build failed");
+    let res = qemu::run_captured(&opts.board, &built.elf_path, Duration::from_secs(10))
+        .expect("qemu run failed");
+    assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+    assert_eq!(
+        res.stdout,
+        "irq=3 mie=1 ring=abc cas=1 old=10 cur=40 fl=1\n"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_cortex_m4_atomics_and_critical_build() {
+    let dir = temp_build_dir("cm4_atomics_critical");
+    let src_path = dir.join("cm4_sync.mantle");
+    fs::write(
+        &src_path,
+        r#"
+static TICKS: AtomicU32 = 0;
+static READY: AtomicBool = false;
+static mut LOG: u32 = 0;
+
+@irq
+fn isr_a() {
+    let _ = TICKS.add(1);
+    critical { LOG +%= 1; }
+    READY.store(true);
+}
+
+@irq
+fn isr_b() {
+    critical { LOG +%= 2; }
+}
+
+@entry
+fn _start() -> ! {
+    wait READY.load();
+    let _ = TICKS.cas(1, 2);
+    let mut snap: u32 = 0;
+    critical { snap = LOG; }
+    let _ = snap;
+    loop {
+        asm("wfi");
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let opts = CompileOptions {
+        board: BoardProfile::arm_cortex_m4(),
+        opt: OptLevel::Oz,
+        build_dir: dir.join("build"),
+        ..CompileOptions::default()
+    };
+
+    let built = build_file(&src_path, &opts).expect("cm4 atomics/critical build failed");
+    assert!(built.audit.text_bytes > 0);
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use crate::ast::*;
 use crate::intern::{Interner, SymbolId};
 use crate::sema::{
-    AssignTarget, CheckedProgram, ConstValue, ExprResolution, FnEffects, PlaceBase, PlaceProj,
-    ResolvedAsmOperand, ResolvedMatch, ResolvedPattern, ResolvedPlace, Ty,
+    AssignTarget, AtomicKind, AtomicMethod, CheckedProgram, ConstValue, ExprResolution, FnEffects,
+    PlaceBase, PlaceProj, ResolvedAsmOperand, ResolvedMatch, ResolvedPattern, ResolvedPlace, Ty,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -234,6 +234,22 @@ pub enum Rvalue {
     },
     PlaceRead(MirPlace),
     AddrOf(MirPlace),
+    AtomicLoad {
+        place: MirPlace,
+        kind: AtomicKind,
+    },
+    AtomicRmw {
+        place: MirPlace,
+        kind: AtomicKind,
+        op: AtomicMethod,
+        value: Operand,
+    },
+    AtomicCas {
+        place: MirPlace,
+        kind: AtomicKind,
+        expected: Operand,
+        new: Operand,
+    },
     Call {
         callee: String,
         args: Vec<Operand>,
@@ -278,6 +294,17 @@ pub enum MirStmt {
         value: Operand,
     },
     Trap,
+    CriticalEnter {
+        saved: LocalId,
+    },
+    CriticalExit {
+        saved: LocalId,
+    },
+    AtomicStore {
+        place: MirPlace,
+        kind: AtomicKind,
+        value: Operand,
+    },
     Asm(MirAsm),
     CallVoid {
         callee: String,
@@ -409,6 +436,7 @@ pub fn lower(ast: &Ast, checked: &CheckedProgram, interner: &Interner) -> MirPro
 struct LoopCtx {
     break_bb: BlockId,
     continue_bb: BlockId,
+    critical_depth: usize,
 }
 
 struct FnBuilder<'a> {
@@ -427,6 +455,7 @@ struct FnBuilder<'a> {
     cur_terminated: bool,
     scopes: Vec<HashMap<SymbolId, (LocalId, Ty)>>,
     loops: Vec<LoopCtx>,
+    critical_stack: Vec<LocalId>,
 }
 
 impl<'a> FnBuilder<'a> {
@@ -454,6 +483,7 @@ impl<'a> FnBuilder<'a> {
             cur_terminated: false,
             scopes: vec![HashMap::new()],
             loops: Vec::new(),
+            critical_stack: Vec::new(),
         };
         let entry = builder.new_block();
         builder.cur_bb = entry;
@@ -643,7 +673,10 @@ impl<'a> FnBuilder<'a> {
                 }
             }
             StmtKind::Expr(e) => {
-                if let ExprKind::Call { args, .. } | ExprKind::NsCall { args, .. } =
+                if !matches!(
+                    self.checked.expr_res[e.0 as usize],
+                    ExprResolution::AtomicOp { .. }
+                ) && let ExprKind::Call { args, .. } | ExprKind::NsCall { args, .. } =
                     &self.ast.expr(*e).kind
                 {
                     let fn_id = self.checked.call_targets[e];
@@ -665,7 +698,12 @@ impl<'a> FnBuilder<'a> {
                 let _ = self.lower_expr(*e);
             }
             StmtKind::Return(opt) => {
+                // Evaluate return expression BEFORE exiting critical sections so shared reads are protected.
                 let val = opt.map(|e| self.lower_expr(e));
+                let active: Vec<LocalId> = self.critical_stack.iter().rev().copied().collect();
+                for saved in active {
+                    self.push_stmt(MirStmt::CriticalExit { saved });
+                }
                 self.terminate(Terminator::Return(val));
             }
             StmtKind::Wait { cond, timeout } => {
@@ -748,6 +786,18 @@ impl<'a> FnBuilder<'a> {
                     self.switch_to(done_bb);
                 }
             }
+            StmtKind::Critical { body } => {
+                let saved = self.alloc_local(Ty::Usize);
+                self.push_stmt(MirStmt::CriticalEnter { saved });
+                self.critical_stack.push(saved);
+                self.scopes.push(HashMap::new());
+                self.lower_stmts(body);
+                self.scopes.pop();
+                self.critical_stack.pop();
+                if !self.cur_terminated {
+                    self.push_stmt(MirStmt::CriticalExit { saved });
+                }
+            }
             StmtKind::If {
                 cond,
                 then_body,
@@ -813,6 +863,7 @@ impl<'a> FnBuilder<'a> {
                 self.loops.push(LoopCtx {
                     break_bb: exit_bb,
                     continue_bb: hdr_bb,
+                    critical_depth: self.critical_stack.len(),
                 });
                 self.scopes.push(HashMap::new());
                 self.lower_stmts(body);
@@ -833,6 +884,7 @@ impl<'a> FnBuilder<'a> {
                 self.loops.push(LoopCtx {
                     break_bb: exit_bb,
                     continue_bb: body_bb,
+                    critical_depth: self.critical_stack.len(),
                 });
                 self.scopes.push(HashMap::new());
                 self.lower_stmts(body);
@@ -956,6 +1008,7 @@ impl<'a> FnBuilder<'a> {
                 self.loops.push(LoopCtx {
                     break_bb: exit_bb,
                     continue_bb: latch_bb,
+                    critical_depth: self.critical_stack.len(),
                 });
                 self.scopes.push(HashMap::new());
                 self.scopes
@@ -991,12 +1044,30 @@ impl<'a> FnBuilder<'a> {
             StmtKind::Break => {
                 if let Some(ctx) = self.loops.last() {
                     let target = ctx.break_bb;
+                    let cdepth = ctx.critical_depth;
+                    let active: Vec<LocalId> = self.critical_stack[cdepth..]
+                        .iter()
+                        .rev()
+                        .copied()
+                        .collect();
+                    for saved in active {
+                        self.push_stmt(MirStmt::CriticalExit { saved });
+                    }
                     self.terminate(Terminator::Goto(target));
                 }
             }
             StmtKind::Continue => {
                 if let Some(ctx) = self.loops.last() {
                     let target = ctx.continue_bb;
+                    let cdepth = ctx.critical_depth;
+                    let active: Vec<LocalId> = self.critical_stack[cdepth..]
+                        .iter()
+                        .rev()
+                        .copied()
+                        .collect();
+                    for saved in active {
+                        self.push_stmt(MirStmt::CriticalExit { saved });
+                    }
                     self.terminate(Terminator::Goto(target));
                 }
             }
@@ -1059,6 +1130,10 @@ impl<'a> FnBuilder<'a> {
     fn lower_resolved_place(&mut self, rp: &ResolvedPlace) -> MirPlace {
         let base = match &rp.base {
             PlaceBase::Local(sym) => MirPlaceBase::Local(self.lookup_var(*sym).0),
+            PlaceBase::DerefLocal(sym, _) => {
+                let (lid, pty) = self.lookup_var(*sym);
+                MirPlaceBase::Ptr(Operand::Local(lid, pty))
+            }
             PlaceBase::Static(sid) => MirPlaceBase::Static(*sid),
             PlaceBase::Deref(ptr_expr, _) => MirPlaceBase::Ptr(self.lower_expr(*ptr_expr)),
             PlaceBase::PtrElem {
@@ -1205,7 +1280,8 @@ impl<'a> FnBuilder<'a> {
             | ExprResolution::ConstInt(_)
             | ExprResolution::EnumVariant { .. }
             | ExprResolution::AddrOf(_)
-            | ExprResolution::Slice { .. } => return None,
+            | ExprResolution::Slice { .. }
+            | ExprResolution::AtomicOp { .. } => return None,
             ExprResolution::None => {}
         }
 
@@ -1649,6 +1725,71 @@ impl<'a> FnBuilder<'a> {
                 self.push_stmt(MirStmt::Assign(lid, Rvalue::AddrOf(mp)));
                 return Operand::Local(lid, ty);
             }
+            ExprResolution::AtomicOp {
+                place,
+                kind,
+                method,
+            } => {
+                let args: Vec<ExprId> = match &self.ast.expr(id).kind {
+                    ExprKind::NsCall { args, .. } | ExprKind::MethodCall { args, .. } => {
+                        args.clone()
+                    }
+                    _ => Vec::new(),
+                };
+                let mp = self.lower_resolved_place(&place);
+                match method {
+                    AtomicMethod::Load => {
+                        let lid = self.alloc_local(ty.clone());
+                        self.push_stmt(MirStmt::Assign(
+                            lid,
+                            Rvalue::AtomicLoad { place: mp, kind },
+                        ));
+                        return Operand::Local(lid, ty);
+                    }
+                    AtomicMethod::Store => {
+                        let v = self.lower_expr(args[0]);
+                        self.push_stmt(MirStmt::AtomicStore {
+                            place: mp,
+                            kind,
+                            value: v,
+                        });
+                        return Operand::IntConst(0, Ty::Unit);
+                    }
+                    AtomicMethod::Swap
+                    | AtomicMethod::Add
+                    | AtomicMethod::Sub
+                    | AtomicMethod::Or
+                    | AtomicMethod::And => {
+                        let v = self.lower_expr(args[0]);
+                        let lid = self.alloc_local(ty.clone());
+                        self.push_stmt(MirStmt::Assign(
+                            lid,
+                            Rvalue::AtomicRmw {
+                                place: mp,
+                                kind,
+                                op: method,
+                                value: v,
+                            },
+                        ));
+                        return Operand::Local(lid, ty);
+                    }
+                    AtomicMethod::Cas => {
+                        let exp = self.lower_expr(args[0]);
+                        let new_v = self.lower_expr(args[1]);
+                        let lid = self.alloc_local(Ty::Bool);
+                        self.push_stmt(MirStmt::Assign(
+                            lid,
+                            Rvalue::AtomicCas {
+                                place: mp,
+                                kind,
+                                expected: exp,
+                                new: new_v,
+                            },
+                        ));
+                        return Operand::Local(lid, Ty::Bool);
+                    }
+                }
+            }
             ExprResolution::Slice {
                 base_place,
                 elem_ty,
@@ -1914,6 +2055,7 @@ impl<'a> FnBuilder<'a> {
                     Operand::Local(res_lid, ty)
                 }
             }
+            ExprKind::MethodCall { .. } => unreachable!("method calls handled via ExprResolution"),
             ExprKind::Call { args, .. } | ExprKind::NsCall { args, .. } => {
                 let fn_id = self.checked.call_targets[&id];
                 let callee_name = self.checked.fn_sigs[fn_id].link_name.clone();

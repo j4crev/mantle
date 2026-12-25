@@ -3,7 +3,7 @@ use std::fmt::Write;
 
 use crate::ast::{BinaryOp, RegWidth, UnaryOp};
 use crate::mir::*;
-use crate::sema::Ty;
+use crate::sema::{AtomicKind, AtomicMethod, Ty};
 
 pub fn emit_llvm_ir(program: &MirProgram, target_triple: &str, ptr_bits: u8) -> String {
     let mut out = String::with_capacity(4096);
@@ -59,14 +59,25 @@ pub fn emit_llvm_ir(program: &MirProgram, target_triple: &str, ptr_bits: u8) -> 
 
     // Emit static globals (.rodata / .data / .bss)
     for st in &program.statics {
-        let kind = if st.mutable { "global" } else { "constant" };
+        let is_writable = st.mutable || ty_contains_atomic(&st.ty, program);
+        let kind = if is_writable { "global" } else { "constant" };
         let lt = llvm_ty(&st.ty, program, ptr_bits);
         let init_str = emit_mir_const(&st.init, &st.ty, program, ptr_bits);
         let sec = match &st.section {
             Some(s) => format!(", section \"{s}\""),
             None => String::new(),
         };
-        writeln!(out, "@{} = dso_local {kind} {lt} {init_str}{sec}", st.name).unwrap();
+        let align = if let Ty::Atomic(ak) = st.ty {
+            format!(", align {}", atomic_align(ak, ptr_bits))
+        } else {
+            String::new()
+        };
+        writeln!(
+            out,
+            "@{} = dso_local {kind} {lt} {init_str}{sec}{align}",
+            st.name
+        )
+        .unwrap();
     }
     if !program.statics.is_empty() {
         writeln!(out).unwrap();
@@ -129,14 +140,18 @@ pub fn emit_llvm_ir(program: &MirProgram, target_triple: &str, ptr_bits: u8) -> 
     }
 
     for func in &program.functions {
-        emit_function(&mut out, program, func, ptr_bits, is_riscv);
+        emit_function(&mut out, program, func, target_triple, ptr_bits, is_riscv);
         writeln!(out).unwrap();
     }
 
-    writeln!(out, "attributes #0 = {{ nounwind nobuiltin }}").unwrap();
     writeln!(
         out,
-        "attributes #1 = {{ naked noreturn nounwind nobuiltin }}"
+        "attributes #0 = {{ nounwind nobuiltin \"no-builtins\" }}"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "attributes #1 = {{ naked noreturn nounwind nobuiltin \"no-builtins\" }}"
     )
     .unwrap();
     writeln!(out, "attributes #2 = {{ noreturn nounwind }}").unwrap();
@@ -144,11 +159,15 @@ pub fn emit_llvm_ir(program: &MirProgram, target_triple: &str, ptr_bits: u8) -> 
     if is_riscv {
         writeln!(
             out,
-            "attributes #4 = {{ nounwind nobuiltin \"interrupt\"=\"machine\" }}"
+            "attributes #4 = {{ nounwind nobuiltin \"no-builtins\" \"interrupt\"=\"machine\" }}"
         )
         .unwrap();
     } else {
-        writeln!(out, "attributes #4 = {{ nounwind nobuiltin }}").unwrap();
+        writeln!(
+            out,
+            "attributes #4 = {{ nounwind nobuiltin \"no-builtins\" }}"
+        )
+        .unwrap();
     }
     if uses_trap {
         writeln!(out, "attributes #5 = {{ cold noreturn nounwind }}").unwrap();
@@ -164,6 +183,7 @@ fn emit_function(
     out: &mut String,
     program: &MirProgram,
     func: &MirFunction,
+    target_triple: &str,
     ptr_bits: u8,
     is_riscv: bool,
 ) {
@@ -215,6 +235,7 @@ fn emit_function(
         out,
         program,
         func,
+        target_triple,
         ptr_bits,
         tmp_counter: 0,
     };
@@ -227,6 +248,7 @@ struct FnEmitter<'a> {
     out: &'a mut String,
     program: &'a MirProgram,
     func: &'a MirFunction,
+    target_triple: &'a str,
     ptr_bits: u8,
     tmp_counter: u32,
 }
@@ -583,6 +605,75 @@ impl<'a> FnEmitter<'a> {
             }
             MirStmt::Trap => {
                 writeln!(self.out, "  call void @llvm.trap()").unwrap();
+            }
+            MirStmt::CriticalEnter { saved } => {
+                let p_int = self.ptr_int();
+                let res = self.next_tmp();
+                if self.target_triple.starts_with("riscv") {
+                    writeln!(
+                        self.out,
+                        "  {res} = call {p_int} asm sideeffect \"csrrci $0, mstatus, 8\", \"=&r,~{{memory}}\"() #3"
+                    )
+                    .unwrap();
+                } else if self.target_triple.starts_with("aarch64") {
+                    writeln!(
+                        self.out,
+                        "  {res} = call {p_int} asm sideeffect \"mrs $0, daif; msr daifset, #2\", \"=&r,~{{memory}}\"() #3"
+                    )
+                    .unwrap();
+                } else {
+                    // ARM Cortex-M (thumbv7em / arm)
+                    writeln!(
+                        self.out,
+                        "  {res} = call {p_int} asm sideeffect \"mrs $0, primask; cpsid i\", \"=&r,~{{memory}}\"() #3"
+                    )
+                    .unwrap();
+                }
+                writeln!(self.out, "  store {p_int} {res}, ptr %l{}", saved.0).unwrap();
+            }
+            MirStmt::CriticalExit { saved } => {
+                let p_int = self.ptr_int();
+                let s = self.next_tmp();
+                writeln!(self.out, "  {s} = load {p_int}, ptr %l{}", saved.0).unwrap();
+                if self.target_triple.starts_with("riscv") {
+                    let mie = self.next_tmp();
+                    writeln!(self.out, "  {mie} = and {p_int} {s}, 8").unwrap();
+                    writeln!(
+                        self.out,
+                        "  call void asm sideeffect \"csrs mstatus, $0\", \"r,~{{memory}}\"({p_int} {mie}) #3"
+                    )
+                    .unwrap();
+                } else if self.target_triple.starts_with("aarch64") {
+                    writeln!(
+                        self.out,
+                        "  call void asm sideeffect \"msr daif, $0\", \"r,~{{memory}}\"({p_int} {s}) #3"
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        self.out,
+                        "  call void asm sideeffect \"msr primask, $0\", \"r,~{{memory}}\"({p_int} {s}) #3"
+                    )
+                    .unwrap();
+                }
+            }
+            MirStmt::AtomicStore { place, kind, value } => {
+                let ptr = self.emit_place_ptr(place);
+                let raw = self.emit_operand(value);
+                let mem_ty = atomic_llvm_ty(*kind, self.ptr_bits);
+                let align = atomic_align(*kind, self.ptr_bits);
+                let v = if *kind == AtomicKind::Bool {
+                    let z = self.next_tmp();
+                    writeln!(self.out, "  {z} = zext i1 {raw} to i8").unwrap();
+                    z
+                } else {
+                    raw
+                };
+                writeln!(
+                    self.out,
+                    "  store atomic {mem_ty} {v}, ptr {ptr} release, align {align}"
+                )
+                .unwrap();
             }
             MirStmt::Asm(asm) => {
                 let esc = escape_llvm_asm(&asm.llvm_template);
@@ -1035,6 +1126,97 @@ impl<'a> FnEmitter<'a> {
                 val
             }
             Rvalue::AddrOf(place) => self.emit_place_ptr(place),
+            Rvalue::AtomicLoad { place, kind } => {
+                let ptr = self.emit_place_ptr(place);
+                let mem_ty = atomic_llvm_ty(*kind, self.ptr_bits);
+                let align = atomic_align(*kind, self.ptr_bits);
+                let raw = self.next_tmp();
+                writeln!(
+                    self.out,
+                    "  {raw} = load atomic {mem_ty}, ptr {ptr} acquire, align {align}"
+                )
+                .unwrap();
+                if *kind == AtomicKind::Bool {
+                    let b = self.next_tmp();
+                    writeln!(self.out, "  {b} = icmp ne i8 {raw}, 0").unwrap();
+                    b
+                } else {
+                    raw
+                }
+            }
+            Rvalue::AtomicRmw {
+                place,
+                kind,
+                op,
+                value,
+            } => {
+                let ptr = self.emit_place_ptr(place);
+                let raw = self.emit_operand(value);
+                let mem_ty = atomic_llvm_ty(*kind, self.ptr_bits);
+                let align = atomic_align(*kind, self.ptr_bits);
+                let v = if *kind == AtomicKind::Bool {
+                    let z = self.next_tmp();
+                    writeln!(self.out, "  {z} = zext i1 {raw} to i8").unwrap();
+                    z
+                } else {
+                    raw
+                };
+                let rmw_op = match op {
+                    AtomicMethod::Swap => "xchg",
+                    AtomicMethod::Add => "add",
+                    AtomicMethod::Sub => "sub",
+                    AtomicMethod::Or => "or",
+                    AtomicMethod::And => "and",
+                    _ => unreachable!(),
+                };
+                let prev = self.next_tmp();
+                writeln!(
+                    self.out,
+                    "  {prev} = atomicrmw {rmw_op} ptr {ptr}, {mem_ty} {v} acq_rel, align {align}"
+                )
+                .unwrap();
+                if *kind == AtomicKind::Bool {
+                    let b = self.next_tmp();
+                    writeln!(self.out, "  {b} = icmp ne i8 {prev}, 0").unwrap();
+                    b
+                } else {
+                    prev
+                }
+            }
+            Rvalue::AtomicCas {
+                place,
+                kind,
+                expected,
+                new,
+            } => {
+                let ptr = self.emit_place_ptr(place);
+                let raw_exp = self.emit_operand(expected);
+                let raw_new = self.emit_operand(new);
+                let mem_ty = atomic_llvm_ty(*kind, self.ptr_bits);
+                let align = atomic_align(*kind, self.ptr_bits);
+                let (e_v, n_v) = if *kind == AtomicKind::Bool {
+                    let ze = self.next_tmp();
+                    let zn = self.next_tmp();
+                    writeln!(self.out, "  {ze} = zext i1 {raw_exp} to i8").unwrap();
+                    writeln!(self.out, "  {zn} = zext i1 {raw_new} to i8").unwrap();
+                    (ze, zn)
+                } else {
+                    (raw_exp, raw_new)
+                };
+                let pair = self.next_tmp();
+                let ok = self.next_tmp();
+                writeln!(
+                    self.out,
+                    "  {pair} = cmpxchg ptr {ptr}, {mem_ty} {e_v}, {mem_ty} {n_v} acq_rel acquire, align {align}"
+                )
+                .unwrap();
+                writeln!(
+                    self.out,
+                    "  {ok} = extractvalue {{ {mem_ty}, i1 }} {pair}, 1"
+                )
+                .unwrap();
+                ok
+            }
             Rvalue::Call {
                 callee,
                 args,
@@ -1143,7 +1325,13 @@ fn emit_mir_const(c: &MirConst, ty: &Ty, program: &MirProgram, ptr_bits: u8) -> 
                 format!("{masked}")
             }
         }
-        MirConst::Bool(b) => if *b { "true" } else { "false" }.into(),
+        MirConst::Bool(b) => {
+            if matches!(ty, Ty::Atomic(AtomicKind::Bool)) {
+                if *b { "1" } else { "0" }.into()
+            } else {
+                if *b { "true" } else { "false" }.into()
+            }
+        }
         MirConst::Str { id, len } => {
             format!("{{ ptr @.str.{id}, {ptr_int} {len} }}")
         }
@@ -1200,6 +1388,50 @@ fn overflow_intrinsic_name(op: MirOverflowOp, signed: bool, lt: &str) -> String 
     format!("llvm.{s}{o}.with.overflow.{lt}")
 }
 
+fn atomic_llvm_ty(kind: AtomicKind, ptr_bits: u8) -> &'static str {
+    match kind {
+        AtomicKind::Bool | AtomicKind::U8 => "i8",
+        AtomicKind::U16 => "i16",
+        AtomicKind::U32 => "i32",
+        AtomicKind::U64 => "i64",
+        AtomicKind::Usize => {
+            if ptr_bits == 32 {
+                "i32"
+            } else {
+                "i64"
+            }
+        }
+    }
+}
+
+fn atomic_align(kind: AtomicKind, ptr_bits: u8) -> u32 {
+    match kind {
+        AtomicKind::Bool | AtomicKind::U8 => 1,
+        AtomicKind::U16 => 2,
+        AtomicKind::U32 => 4,
+        AtomicKind::U64 => 8,
+        AtomicKind::Usize => {
+            if ptr_bits == 32 {
+                4
+            } else {
+                8
+            }
+        }
+    }
+}
+
+fn ty_contains_atomic(ty: &Ty, program: &MirProgram) -> bool {
+    match ty {
+        Ty::Atomic(_) => true,
+        Ty::Array { elem, .. } => ty_contains_atomic(elem, program),
+        Ty::Struct(idx) => program.structs[*idx]
+            .fields
+            .iter()
+            .any(|f| ty_contains_atomic(f, program)),
+        _ => false,
+    }
+}
+
 fn is_zst(ty: &Ty) -> bool {
     matches!(ty, Ty::Unit | Ty::Never)
 }
@@ -1218,6 +1450,7 @@ fn llvm_ty(ty: &Ty, program: &MirProgram, ptr_bits: u8) -> String {
             }
         }
         Ty::Bool => "i1".into(),
+        Ty::Atomic(ak) => atomic_llvm_ty(*ak, ptr_bits).into(),
         Ty::Unit | Ty::Never => "void".into(),
         Ty::Slice { .. } => "%Slice".into(),
         Ty::Array { elem, len } => format!("[{len} x {}]", llvm_ty(elem, program, ptr_bits)),

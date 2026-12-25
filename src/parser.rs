@@ -370,11 +370,22 @@ impl<'a> Parser<'a> {
                 }
                 Some((AllowRule::Recursion { max_depth }, rp.span))
             }
+            "irq_race" => {
+                if !opts.is_empty() {
+                    self.diags.error(
+                        "E0026",
+                        opts[0].1,
+                        format!("unknown option '{}' for '@allow(irq_race)'", opts[0].0),
+                    );
+                    return None;
+                }
+                Some((AllowRule::IrqRace, rp.span))
+            }
             other => {
                 self.diags.error(
                     "E0028",
                     rule_tok.span,
-                    format!("unknown '@allow' rule '{other}' (supported: 'recursion')"),
+                    format!("unknown '@allow' rule '{other}' (supported: 'recursion', 'irq_race')"),
                 );
                 None
             }
@@ -828,6 +839,7 @@ impl<'a> Parser<'a> {
             TokenKind::KwLet => self.parse_let_stmt(),
             TokenKind::KwReturn => self.parse_return_stmt(),
             TokenKind::KwWait => self.parse_wait_stmt(),
+            TokenKind::KwCritical => self.parse_critical_stmt(),
             TokenKind::KwIf => self.parse_if_stmt(),
             TokenKind::KwMatch => self.parse_match_stmt(),
             TokenKind::KwWhile => self.parse_while_stmt(),
@@ -956,6 +968,15 @@ impl<'a> Parser<'a> {
                 kw.span.merge(semi.span),
             ))
         }
+    }
+
+    fn parse_critical_stmt(&mut self) -> Option<StmtId> {
+        let kw = self.expect(TokenKind::KwCritical, "'critical'")?;
+        let (body, end_span) = self.parse_block()?;
+        Some(
+            self.ast
+                .alloc_stmt(StmtKind::Critical { body }, kw.span.merge(end_span)),
+        )
     }
 
     fn parse_if_stmt(&mut self) -> Option<StmtId> {
@@ -1143,6 +1164,7 @@ impl<'a> Parser<'a> {
                 TokenKind::KwLet
                 | TokenKind::KwReturn
                 | TokenKind::KwWait
+                | TokenKind::KwCritical
                 | TokenKind::KwIf
                 | TokenKind::KwWhile
                 | TokenKind::KwLoop
@@ -1720,6 +1742,26 @@ impl<'a> Parser<'a> {
                         );
                         continue;
                     }
+                }
+                if self.eat(TokenKind::LParen).is_some() {
+                    let mut args = Vec::new();
+                    while !self.at(TokenKind::RParen) && !self.at_eof() {
+                        args.push(self.parse_expr()?);
+                        if self.eat(TokenKind::Comma).is_none() {
+                            break;
+                        }
+                    }
+                    let rp = self.expect(TokenKind::RParen, "')'")?;
+                    expr = self.ast.alloc_expr(
+                        ExprKind::MethodCall {
+                            receiver: expr,
+                            method: field,
+                            method_span: field_span,
+                            args,
+                        },
+                        base_node.span.merge(rp.span),
+                    );
+                    continue;
                 }
                 let span = base_node.span.merge(field_span);
                 expr = self.ast.alloc_expr(

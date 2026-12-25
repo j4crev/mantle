@@ -4,6 +4,56 @@ use crate::ast::*;
 use crate::diag::{Diagnostic, Diagnostics, Span};
 use crate::intern::{Interner, SymbolId};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AtomicKind {
+    Bool,
+    U8,
+    U16,
+    U32,
+    U64,
+    Usize,
+}
+
+impl AtomicKind {
+    pub fn inner_ty(self) -> Ty {
+        match self {
+            AtomicKind::Bool => Ty::Bool,
+            AtomicKind::U8 => Ty::U8,
+            AtomicKind::U16 => Ty::U16,
+            AtomicKind::U32 => Ty::U32,
+            AtomicKind::U64 => Ty::U64,
+            AtomicKind::Usize => Ty::Usize,
+        }
+    }
+
+    pub fn is_int(self) -> bool {
+        !matches!(self, AtomicKind::Bool)
+    }
+
+    pub fn display(self) -> &'static str {
+        match self {
+            AtomicKind::Bool => "AtomicBool",
+            AtomicKind::U8 => "AtomicU8",
+            AtomicKind::U16 => "AtomicU16",
+            AtomicKind::U32 => "AtomicU32",
+            AtomicKind::U64 => "AtomicU64",
+            AtomicKind::Usize => "AtomicUsize",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtomicMethod {
+    Load,
+    Store,
+    Swap,
+    Cas,
+    Add,
+    Sub,
+    Or,
+    And,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ty {
     U8,
@@ -17,6 +67,7 @@ pub enum Ty {
     I64,
     Isize,
     Bool,
+    Atomic(AtomicKind),
     Unit,
     Never,
     Slice {
@@ -111,6 +162,7 @@ impl Ty {
             Ty::I64 => "i64".into(),
             Ty::Isize => "isize".into(),
             Ty::Bool => "bool".into(),
+            Ty::Atomic(ak) => ak.display().into(),
             Ty::Unit => "()".into(),
             Ty::Never => "!".into(),
             Ty::Slice { mutable, elem } => {
@@ -153,6 +205,7 @@ pub struct FnEffects {
     pub is_irq: bool,
     pub is_no_mangle: bool,
     pub allow_recursion: bool,
+    pub allow_irq_race: bool,
     pub recursion_max_depth: Option<u64>,
     pub section: Option<String>,
     pub effects: Effects,
@@ -249,6 +302,7 @@ pub struct ResolvedStatic {
     pub name: SymbolId,
     pub link_name: String,
     pub mutable: bool,
+    pub allow_irq_race: bool,
     pub ty: Ty,
     pub init: ConstValue,
     pub section: Option<String>,
@@ -259,6 +313,7 @@ pub struct ResolvedStatic {
 #[derive(Debug, Clone)]
 pub enum PlaceBase {
     Local(SymbolId),
+    DerefLocal(SymbolId, Ty),
     Static(usize),
     Deref(ExprId, Ty),
     PtrElem {
@@ -386,6 +441,11 @@ pub enum ExprResolution {
         array_len: Option<u64>,
         is_local_root: bool,
     },
+    AtomicOp {
+        place: ResolvedPlace,
+        kind: AtomicKind,
+        method: AtomicMethod,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -426,10 +486,16 @@ pub struct CheckedProgram {
     pub call_graph: HashMap<usize, Vec<(usize, Span)>>,
 }
 
-pub fn check(ast: &Ast, interner: &Interner, diags: &mut Diagnostics) -> CheckedProgram {
+pub fn check(
+    ast: &Ast,
+    interner: &Interner,
+    ptr_bits: u8,
+    diags: &mut Diagnostics,
+) -> CheckedProgram {
     let mut checker = Checker {
         ast,
         interner,
+        ptr_bits,
         diags,
         mmio_blocks: Vec::new(),
         mmio_by_mod: HashMap::new(),
@@ -454,6 +520,9 @@ pub fn check(ast: &Ast, interner: &Interner, diags: &mut Diagnostics) -> Checked
         resolved_asms: HashMap::new(),
         static_reads: HashMap::new(),
         static_writes: HashMap::new(),
+        fn_static_accesses: HashMap::new(),
+        call_edges_crit: HashMap::new(),
+        critical_ptr_escapes: Vec::new(),
         call_graph: HashMap::new(),
         fn_reads_volatile: HashMap::new(),
         wait_checks: Vec::new(),
@@ -462,12 +531,14 @@ pub fn check(ast: &Ast, interner: &Interner, diags: &mut Diagnostics) -> Checked
         current_fn: None,
         current_ret_ty: Ty::Unit,
         loop_depth: 0,
+        critical_depth: 0,
     };
 
     checker.collect_items();
     checker.check_functions();
     checker.check_wait_volatility();
     checker.check_effects_and_call_graph();
+    checker.check_irq_shared_state();
 
     CheckedProgram {
         mmio_blocks: checker.mmio_blocks,
@@ -493,11 +564,21 @@ pub fn check(ast: &Ast, interner: &Interner, diags: &mut Diagnostics) -> Checked
 struct VarInfo {
     ty: Ty,
     mutable: bool,
+    decl_critical_depth: usize,
+}
+
+#[derive(Debug, Clone)]
+struct StaticAccess {
+    static_id: usize,
+    is_write: bool,
+    in_critical: bool,
+    span: Span,
 }
 
 struct Checker<'a> {
     ast: &'a Ast,
     interner: &'a Interner,
+    ptr_bits: u8,
     diags: &'a mut Diagnostics,
     mmio_blocks: Vec<ResolvedMmio>,
     mmio_by_mod: HashMap<(ModuleId, SymbolId), usize>,
@@ -522,6 +603,9 @@ struct Checker<'a> {
     resolved_asms: HashMap<StmtId, ResolvedAsm>,
     static_reads: HashMap<usize, HashSet<usize>>,
     static_writes: HashMap<usize, HashSet<usize>>,
+    fn_static_accesses: HashMap<usize, Vec<StaticAccess>>,
+    call_edges_crit: HashMap<usize, Vec<(usize, bool, Span)>>,
+    critical_ptr_escapes: Vec<(usize, Span)>,
     call_graph: HashMap<usize, Vec<(usize, Span)>>,
     fn_reads_volatile: HashMap<usize, bool>,
     wait_checks: Vec<(ExprId, Span)>,
@@ -530,6 +614,7 @@ struct Checker<'a> {
     current_fn: Option<usize>,
     current_ret_ty: Ty,
     loop_depth: usize,
+    critical_depth: usize,
 }
 
 impl<'a> Checker<'a> {
@@ -640,15 +725,37 @@ impl<'a> Checker<'a> {
         None
     }
 
-    fn record_static_read(&mut self, static_id: usize) {
+    fn record_static_read(&mut self, static_id: usize, span: Span) {
         if let Some(fid) = self.current_fn {
             self.static_reads.entry(fid).or_default().insert(static_id);
+            if self.statics[static_id].mutable {
+                self.fn_static_accesses
+                    .entry(fid)
+                    .or_default()
+                    .push(StaticAccess {
+                        static_id,
+                        is_write: false,
+                        in_critical: self.critical_depth > 0,
+                        span,
+                    });
+            }
         }
     }
 
-    fn record_static_write(&mut self, static_id: usize) {
+    fn record_static_write(&mut self, static_id: usize, span: Span) {
         if let Some(fid) = self.current_fn {
             self.static_writes.entry(fid).or_default().insert(static_id);
+            if self.statics[static_id].mutable {
+                self.fn_static_accesses
+                    .entry(fid)
+                    .or_default()
+                    .push(StaticAccess {
+                        static_id,
+                        is_write: true,
+                        in_critical: self.critical_depth > 0,
+                        span,
+                    });
+            }
         }
     }
 
@@ -979,6 +1086,7 @@ impl<'a> Checker<'a> {
 
         let mut section = None;
         let mut is_no_mangle = false;
+        let mut allow_irq_race = false;
         for attr in &s.attrs {
             match &attr.kind {
                 AttrKind::Section(sec) => {
@@ -990,11 +1098,12 @@ impl<'a> Checker<'a> {
                     }
                 }
                 AttrKind::NoMangle => is_no_mangle = true,
+                AttrKind::Allow(AllowRule::IrqRace) => allow_irq_race = true,
                 _ => {
                     self.diags.error(
                         "E0014",
                         attr.span,
-                        "only '@section(...)' and '@no_mangle' attributes are supported on 'static' declarations",
+                        "only '@section(...)', '@no_mangle', and '@allow(irq_race)' attributes are supported on 'static' declarations",
                     );
                 }
             }
@@ -1002,6 +1111,20 @@ impl<'a> Checker<'a> {
 
         let ty = self.resolve_type(s.ty);
         if ty == Ty::Error {
+            return;
+        }
+        if s.mutable && matches!(ty, Ty::Atomic(_)) {
+            self.diags.push(
+                Diagnostic::error(
+                    "E0606",
+                    s.span,
+                    format!(
+                        "atomic static '{}' cannot be declared 'static mut'",
+                        self.interner.resolve(s.name)
+                    ),
+                )
+                .with_note("atomic types use interior mutability; declare with 'static' instead"),
+            );
             return;
         }
         if matches!(ty, Ty::Unit | Ty::Never) {
@@ -1031,6 +1154,7 @@ impl<'a> Checker<'a> {
             name: s.name,
             link_name,
             mutable: s.mutable,
+            allow_irq_race,
             ty,
             init,
             section,
@@ -1161,6 +1285,7 @@ impl<'a> Checker<'a> {
                     None
                 }
             },
+            Ty::Atomic(ak) => self.eval_const_value(id, &ak.inner_ty()),
             Ty::Bool => {
                 if let ExprKind::BoolLit(b) = node.kind {
                     Some(ConstValue::Bool(b))
@@ -1448,6 +1573,7 @@ impl<'a> Checker<'a> {
             is_irq: false,
             is_no_mangle: false,
             allow_recursion: false,
+            allow_irq_race: false,
             recursion_max_depth: None,
             section: None,
             effects: Effects {
@@ -1480,6 +1606,9 @@ impl<'a> Checker<'a> {
                     if max_depth.is_some() {
                         meta.recursion_max_depth = *max_depth;
                     }
+                }
+                AttrKind::Allow(AllowRule::IrqRace) => {
+                    meta.allow_irq_race = true;
                 }
                 AttrKind::Section(s) => {
                     if s.is_empty() {
@@ -1641,6 +1770,26 @@ impl<'a> Checker<'a> {
                 "i64" => Ty::I64,
                 "isize" => Ty::Isize,
                 "bool" => Ty::Bool,
+                "AtomicBool" => Ty::Atomic(AtomicKind::Bool),
+                "AtomicU8" => Ty::Atomic(AtomicKind::U8),
+                "AtomicU16" => Ty::Atomic(AtomicKind::U16),
+                "AtomicU32" => Ty::Atomic(AtomicKind::U32),
+                "AtomicU64" => {
+                    if self.ptr_bits < 64 {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E0605",
+                                node.span,
+                                "'AtomicU64' is not natively supported on 32-bit targets (would require runtime libcalls)",
+                            )
+                            .with_note("use 'AtomicU32', 'AtomicUsize', or guard a 'static mut u64' with 'critical { ... }'"),
+                        );
+                        Ty::Error
+                    } else {
+                        Ty::Atomic(AtomicKind::U64)
+                    }
+                }
+                "AtomicUsize" => Ty::Atomic(AtomicKind::Usize),
                 other => {
                     if let Some(idx) = self.lookup_struct(None, *sym) {
                         Ty::Struct(idx)
@@ -1761,7 +1910,14 @@ impl<'a> Checker<'a> {
 
     fn define_var(&mut self, name: SymbolId, ty: Ty, mutable: bool) {
         if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name, VarInfo { ty, mutable });
+            scope.insert(
+                name,
+                VarInfo {
+                    ty,
+                    mutable,
+                    decl_critical_depth: self.critical_depth,
+                },
+            );
         }
     }
 
@@ -1840,6 +1996,12 @@ impl<'a> Checker<'a> {
                                 ),
                             );
                         }
+                        if self.critical_depth > 0
+                            && let Some(sid) = self.expr_static_ptr_root(*e)
+                        {
+                            self.critical_ptr_escapes
+                                .push((sid, self.ast.expr(*e).span));
+                        }
                     }
                     None => {
                         if *ret_ty != Ty::Unit && *ret_ty != Ty::Error {
@@ -1854,6 +2016,18 @@ impl<'a> Checker<'a> {
                 true
             }
             StmtKind::Wait { cond, timeout } => {
+                if self.critical_depth > 0 && timeout.is_none() {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0603",
+                            span,
+                            "unbounded 'wait' is forbidden inside a 'critical' block",
+                        )
+                        .with_note(
+                            "interrupts are disabled inside 'critical', so waiting on an interrupt-driven condition would deadlock; use 'wait <cond> or <timeout> { ... }' or move 'wait' outside 'critical'",
+                        ),
+                    );
+                }
                 let ty = self.check_expr(*cond, Some(&Ty::Bool));
                 if ty != Ty::Bool && ty != Ty::Error {
                     self.diags.error(
@@ -1871,6 +2045,14 @@ impl<'a> Checker<'a> {
                     self.pop_scope();
                 }
                 false
+            }
+            StmtKind::Critical { body } => {
+                self.critical_depth += 1;
+                self.push_scope();
+                let diverges = self.check_block(body, ret_ty);
+                self.pop_scope();
+                self.critical_depth -= 1;
+                diverges
             }
             StmtKind::If {
                 cond,
@@ -1971,6 +2153,26 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn expr_static_ptr_root(&self, id: ExprId) -> Option<usize> {
+        match &self.expr_res[id.0 as usize] {
+            ExprResolution::AddrOf(place) => match place.base {
+                PlaceBase::Static(sid) if self.statics[sid].mutable => Some(sid),
+                _ => None,
+            },
+            ExprResolution::Slice {
+                base_place: Some(place),
+                ..
+            } => match place.base {
+                PlaceBase::Static(sid) if self.statics[sid].mutable => Some(sid),
+                _ => None,
+            },
+            _ => match &self.ast.expr(id).kind {
+                ExprKind::Cast { expr, .. } => self.expr_static_ptr_root(*expr),
+                _ => None,
+            },
+        }
+    }
+
     fn expr_escapes_local(&self, id: ExprId) -> bool {
         match &self.expr_res[id.0 as usize] {
             ExprResolution::AddrOf(place) => place.is_local_root,
@@ -2057,10 +2259,10 @@ impl<'a> Checker<'a> {
                     if matches!(op.kind, AsmOperandKind::InOutReg)
                         && let PlaceBase::Static(sid) = place.base
                     {
-                        self.record_static_read(sid);
+                        self.record_static_read(sid, self.ast.expr(op.expr).span);
                     }
                     if let PlaceBase::Static(sid) = place.base {
-                        self.record_static_write(sid);
+                        self.record_static_write(sid, self.ast.expr(op.expr).span);
                     }
                     match op.kind {
                         AsmOperandKind::OutReg => resolved_ops.push(ResolvedAsmOperand::OutReg {
@@ -2248,6 +2450,32 @@ impl<'a> Checker<'a> {
         for &ii in &in_indices {
             if let Some(op) = slots[ii].take() {
                 ordered_ops.push(op);
+            }
+        }
+
+        // Discover asm call/tail targets (e.g. `tail kmain` in `_start`) for context reachability.
+        // Skip `@irq` functions (installed into `mtvec` via `la`, never directly called).
+        if let Some(cur) = self.current_fn {
+            let cur_name = self.fn_sigs[cur].link_name.as_str();
+            let mut asm_targets: Vec<usize> = Vec::new();
+            for tok in template
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .filter(|s| !s.is_empty())
+            {
+                if tok != cur_name
+                    && let Some(sig) = self.fn_sigs.iter().find(|s| s.link_name == tok)
+                    && !sig.meta.is_irq
+                    && !asm_targets.contains(&sig.id)
+                {
+                    asm_targets.push(sig.id);
+                }
+            }
+            for target_id in asm_targets {
+                self.call_edges_crit.entry(cur).or_default().push((
+                    target_id,
+                    self.critical_depth > 0,
+                    stmt_span,
+                ));
             }
         }
 
@@ -2875,9 +3103,9 @@ impl<'a> Checker<'a> {
             return;
         };
         if let PlaceBase::Static(sid) = place.base {
-            self.record_static_write(sid);
+            self.record_static_write(sid, target_node.span);
             if op != AssignOp::Assign {
-                self.record_static_read(sid);
+                self.record_static_read(sid, target_node.span);
             }
         }
         let target_ty = place.ty.clone();
@@ -2893,6 +3121,17 @@ impl<'a> Checker<'a> {
         }
         let val_ty = self.check_expr(value, Some(&target_ty));
         self.expect_assignable(&target_ty, &val_ty, self.ast.expr(value).span);
+        // Check if a pointer/slice to a `static mut` is escaping a `critical` block into an outer local
+        if self.critical_depth > 0
+            && let PlaceBase::Local(sym) = place.base
+            && place.projs.is_empty()
+            && let Some(vinfo) = self.lookup_var(sym)
+            && vinfo.decl_critical_depth < self.critical_depth
+            && let Some(sid) = self.expr_static_ptr_root(value)
+        {
+            self.critical_ptr_escapes
+                .push((sid, self.ast.expr(value).span));
+        }
         self.assign_targets
             .insert(stmt_id, AssignTarget::Place(place));
     }
@@ -2976,7 +3215,7 @@ impl<'a> Checker<'a> {
                 if let Some(v) = self.lookup_var(*sym) {
                     v.ty.clone()
                 } else if let Some(sid) = self.lookup_static(None, *sym) {
-                    self.record_static_read(sid);
+                    self.record_static_read(sid, span);
                     self.expr_res[id.0 as usize] = ExprResolution::Static(sid);
                     self.statics[sid].ty.clone()
                 } else if let Some(target_mod) = self.resolve_ns_alias(*sym) {
@@ -3006,7 +3245,7 @@ impl<'a> Checker<'a> {
                         if let Some(block_idx) = self.lookup_mmio(Some(target_mod), *field) {
                             Ty::MmioBlock(block_idx)
                         } else if let Some(sid) = self.lookup_static(Some(target_mod), *field) {
-                            self.record_static_read(sid);
+                            self.record_static_read(sid, span);
                             self.expr_res[id.0 as usize] = ExprResolution::Static(sid);
                             self.statics[sid].ty.clone()
                         } else if let Some((cty, cval)) =
@@ -3216,7 +3455,7 @@ impl<'a> Checker<'a> {
                 let base_place = self.try_resolve_place_no_err(*base);
                 let base_ty = if let Some(ref p) = base_place {
                     if let PlaceBase::Static(sid) = p.base {
-                        self.record_static_read(sid);
+                        self.record_static_read(sid, span);
                     }
                     p.ty.clone()
                 } else {
@@ -3263,7 +3502,7 @@ impl<'a> Checker<'a> {
                             && let Some(ref p) = base_place
                             && let PlaceBase::Static(sid) = p.base
                         {
-                            self.record_static_write(sid);
+                            self.record_static_write(sid, span);
                         }
                         self.expr_res[id.0 as usize] = ExprResolution::Slice {
                             base_place,
@@ -3332,33 +3571,66 @@ impl<'a> Checker<'a> {
                 callee_span,
                 args,
             } => {
-                let Some(target_mod) = self.resolve_ns_alias(*ns) else {
+                if let Some(target_mod) = self.resolve_ns_alias(*ns) {
+                    let Some(fn_id) = self.lookup_fn(Some(target_mod), *callee) else {
+                        self.diags.error(
+                            "E0065",
+                            *callee_span,
+                            format!(
+                                "namespace '{}' has no function '{}'",
+                                self.interner.resolve(*ns),
+                                self.interner.resolve(*callee)
+                            ),
+                        );
+                        for a in args {
+                            self.check_expr(*a, None);
+                        }
+                        return Ty::Error;
+                    };
+                    self.check_call_target(id, fn_id, *callee_span, args, span)
+                } else if let Some(place) = self.resolve_ident_atomic_place(*ns, *ns_span) {
+                    self.check_atomic_method(id, place, *callee, *callee_span, args, span)
+                } else {
                     self.diags.error(
                         "E0081",
                         *ns_span,
-                        format!("unknown import namespace '{}'", self.interner.resolve(*ns)),
-                    );
-                    for a in args {
-                        self.check_expr(*a, None);
-                    }
-                    return Ty::Error;
-                };
-                let Some(fn_id) = self.lookup_fn(Some(target_mod), *callee) else {
-                    self.diags.error(
-                        "E0065",
-                        *callee_span,
                         format!(
-                            "namespace '{}' has no function '{}'",
-                            self.interner.resolve(*ns),
-                            self.interner.resolve(*callee)
+                            "unknown import namespace or atomic variable '{}'",
+                            self.interner.resolve(*ns)
                         ),
                     );
                     for a in args {
                         self.check_expr(*a, None);
                     }
-                    return Ty::Error;
-                };
-                self.check_call_target(id, fn_id, *callee_span, args, span)
+                    Ty::Error
+                }
+            }
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                method_span,
+                args,
+            } => {
+                if let Some(place) = self.resolve_expr_atomic_place(*receiver) {
+                    self.check_atomic_method(id, place, *method, *method_span, args, span)
+                } else {
+                    let rty = self.check_expr(*receiver, None);
+                    for a in args {
+                        self.check_expr(*a, None);
+                    }
+                    if rty != Ty::Error {
+                        self.diags.error(
+                            "E0065",
+                            *method_span,
+                            format!(
+                                "type '{}' has no method '{}'",
+                                rty.display(),
+                                self.interner.resolve(*method)
+                            ),
+                        );
+                    }
+                    Ty::Error
+                }
             }
             ExprKind::Unary { op, expr } => {
                 let inner_ty = match op {
@@ -3466,9 +3738,9 @@ impl<'a> Checker<'a> {
                             Ty::Error
                         } else if let Some(place) = self.resolve_place(*expr, req_mut) {
                             if let PlaceBase::Static(sid) = place.base {
-                                self.record_static_read(sid);
+                                self.record_static_read(sid, span);
                                 if req_mut {
-                                    self.record_static_write(sid);
+                                    self.record_static_write(sid, span);
                                 }
                             }
                             let elem_ty = place.ty.clone();
@@ -3911,6 +4183,11 @@ impl<'a> Checker<'a> {
                 .entry(cur)
                 .or_default()
                 .push((fn_id, callee_span));
+            self.call_edges_crit.entry(cur).or_default().push((
+                fn_id,
+                self.critical_depth > 0,
+                callee_span,
+            ));
         }
         if args.len() != sig.params.len() {
             self.diags.error(
@@ -4467,8 +4744,439 @@ impl<'a> Checker<'a> {
                         }
                     })
             }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                self.expr_reads_volatile(*receiver)
+                    || args.iter().any(|&a| self.expr_reads_volatile(a))
+            }
             ExprKind::Field { base, .. } => self.expr_reads_volatile(*base),
             _ => false,
+        }
+    }
+
+    fn resolve_ident_atomic_place(
+        &self,
+        sym: SymbolId,
+        _span: Span,
+    ) -> Option<(ResolvedPlace, AtomicKind)> {
+        if let Some(v) = self.lookup_var(sym) {
+            match &v.ty {
+                Ty::Atomic(ak) => {
+                    return Some((
+                        ResolvedPlace {
+                            base: PlaceBase::Local(sym),
+                            projs: Vec::new(),
+                            ty: Ty::Atomic(*ak),
+                            mutable: false,
+                            is_local_root: true,
+                        },
+                        *ak,
+                    ));
+                }
+                Ty::Ptr { elem, .. } => {
+                    if let Ty::Atomic(ak) = **elem {
+                        return Some((
+                            ResolvedPlace {
+                                base: PlaceBase::DerefLocal(sym, Ty::Atomic(ak)),
+                                projs: Vec::new(),
+                                ty: Ty::Atomic(ak),
+                                mutable: false,
+                                is_local_root: false,
+                            },
+                            ak,
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(sid) = self.lookup_static(None, sym)
+            && let Ty::Atomic(ak) = self.statics[sid].ty
+        {
+            return Some((
+                ResolvedPlace {
+                    base: PlaceBase::Static(sid),
+                    projs: Vec::new(),
+                    ty: Ty::Atomic(ak),
+                    mutable: false,
+                    is_local_root: false,
+                },
+                ak,
+            ));
+        }
+        None
+    }
+
+    fn resolve_expr_atomic_place(
+        &mut self,
+        expr_id: ExprId,
+    ) -> Option<(ResolvedPlace, AtomicKind)> {
+        if let Some(place) = self.try_resolve_place_no_err(expr_id) {
+            match place.ty {
+                Ty::Atomic(ak) => return Some((place, ak)),
+                Ty::Ptr { ref elem, .. } => {
+                    if let Ty::Atomic(ak) = **elem {
+                        let _ = self.check_expr(expr_id, None);
+                        return Some((
+                            ResolvedPlace {
+                                base: PlaceBase::Deref(expr_id, Ty::Atomic(ak)),
+                                projs: Vec::new(),
+                                ty: Ty::Atomic(ak),
+                                mutable: false,
+                                is_local_root: false,
+                            },
+                            ak,
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn check_atomic_method(
+        &mut self,
+        expr_id: ExprId,
+        (place, kind): (ResolvedPlace, AtomicKind),
+        method_sym: SymbolId,
+        method_span: Span,
+        args: &[ExprId],
+        span: Span,
+    ) -> Ty {
+        let mname = self.interner.resolve(method_sym);
+        let method = match mname {
+            "load" => AtomicMethod::Load,
+            "store" => AtomicMethod::Store,
+            "swap" => AtomicMethod::Swap,
+            "cas" => AtomicMethod::Cas,
+            "add" => AtomicMethod::Add,
+            "sub" => AtomicMethod::Sub,
+            "or" => AtomicMethod::Or,
+            "and" => AtomicMethod::And,
+            other => {
+                self.diags.error(
+                    "E0607",
+                    method_span,
+                    format!(
+                        "atomic type '{}' has no method '{other}' (supported: load, store, swap, cas, add, sub, or, and)",
+                        kind.display()
+                    ),
+                );
+                for a in args {
+                    self.check_expr(*a, None);
+                }
+                return Ty::Error;
+            }
+        };
+
+        if matches!(
+            method,
+            AtomicMethod::Add | AtomicMethod::Sub | AtomicMethod::Or | AtomicMethod::And
+        ) && !kind.is_int()
+        {
+            self.diags.error(
+                "E0607",
+                method_span,
+                format!(
+                    "atomic method '{mname}' is only supported on integer atomics, not '{}'",
+                    kind.display()
+                ),
+            );
+            for a in args {
+                self.check_expr(*a, None);
+            }
+            return Ty::Error;
+        }
+
+        let inner = kind.inner_ty();
+        let expected_argc = match method {
+            AtomicMethod::Load => 0,
+            AtomicMethod::Store
+            | AtomicMethod::Swap
+            | AtomicMethod::Add
+            | AtomicMethod::Sub
+            | AtomicMethod::Or
+            | AtomicMethod::And => 1,
+            AtomicMethod::Cas => 2,
+        };
+        if args.len() != expected_argc {
+            self.diags.error(
+                "E0066",
+                span,
+                format!(
+                    "atomic method '{}.{mname}' expects {expected_argc} argument(s), found {}",
+                    kind.display(),
+                    args.len()
+                ),
+            );
+        }
+        for &a in args {
+            let aty = self.check_expr(a, Some(&inner));
+            self.expect_assignable(&inner, &aty, self.ast.expr(a).span);
+        }
+
+        // Atomic reads/RMWs count as volatile for `wait` polling!
+        if !matches!(method, AtomicMethod::Store) {
+            self.expr_volatile[expr_id.0 as usize] = true;
+            if let Some(cur) = self.current_fn {
+                self.fn_reads_volatile.insert(cur, true);
+            }
+        }
+
+        self.expr_res[expr_id.0 as usize] = ExprResolution::AtomicOp {
+            place,
+            kind,
+            method,
+        };
+
+        match method {
+            AtomicMethod::Store => Ty::Unit,
+            AtomicMethod::Cas => Ty::Bool,
+            AtomicMethod::Load
+            | AtomicMethod::Swap
+            | AtomicMethod::Add
+            | AtomicMethod::Sub
+            | AtomicMethod::Or
+            | AtomicMethod::And => inner,
+        }
+    }
+
+    /// Policy 2 Cross-Context Race Analysis:
+    /// - Partitions execution into `Main` (`@entry`, or non-IRQ-only roots if no `@entry`)
+    ///   and one distinct context per `@irq` handler.
+    /// - Propagates `(fn_id, in_critical)` across direct calls and `asm` tail/call edges.
+    /// - Rejects unguarded accesses when a written `static mut` is touched by >=2 contexts:
+    ///   * `Main` vs any `@irq`: unguarded accesses in `Main` fail with `E0601`.
+    ///   * Two distinct `@irq` handlers: unguarded accesses in those `@irq` handlers also fail with `E0601`.
+    ///   * Single owning `@irq` + `Main`: accesses inside that `@irq` need no `critical` block.
+    fn check_irq_shared_state(&mut self) {
+        if self.statics.is_empty() {
+            return;
+        }
+        let irq_roots: Vec<usize> = self
+            .fn_sigs
+            .iter()
+            .filter(|s| s.meta.is_irq)
+            .map(|s| s.id)
+            .collect();
+        if irq_roots.is_empty() {
+            return;
+        }
+
+        // Helper: BFS from a set of root functions, tracking `(fn_id, guarded: bool)`.
+        let reach_context = |roots: &[usize],
+                             edges: &HashMap<usize, Vec<(usize, bool, Span)>>|
+         -> HashSet<(usize, bool)> {
+            let mut visited: HashSet<(usize, bool)> = HashSet::new();
+            let mut queue: Vec<(usize, bool)> = Vec::new();
+            for &r in roots {
+                if visited.insert((r, false)) {
+                    queue.push((r, false));
+                }
+            }
+            while let Some((fid, guarded)) = queue.pop() {
+                if let Some(callees) = edges.get(&fid) {
+                    for &(callee, edge_crit, _) in callees {
+                        let next_g = guarded || edge_crit;
+                        if visited.insert((callee, next_g)) {
+                            queue.push((callee, next_g));
+                        }
+                    }
+                }
+            }
+            visited
+        };
+
+        // Per-IRQ reachability
+        let irq_contexts: Vec<(usize, HashSet<(usize, bool)>)> = irq_roots
+            .iter()
+            .map(|&rid| (rid, reach_context(&[rid], &self.call_edges_crit)))
+            .collect();
+
+        // Main context roots: `@entry` if present; otherwise top-level non-IRQ functions
+        // (not exclusively IRQ-reachable and not only called as helpers by another non-IRQ function).
+        let main_roots: Vec<usize> = if let Some(entry_id) = self.entry_fn {
+            vec![entry_id]
+        } else {
+            let all_irq_fns: HashSet<usize> = irq_contexts
+                .iter()
+                .flat_map(|(_, vis)| vis.iter().map(|&(fid, _)| fid))
+                .collect();
+            let called_by_non_irq: HashSet<usize> = self
+                .call_edges_crit
+                .iter()
+                .filter(|&(&caller, _)| !self.fn_sigs[caller].meta.is_irq)
+                .flat_map(|(_, edges)| edges.iter().map(|&(callee, _, _)| callee))
+                .collect();
+            let roots: Vec<usize> = self
+                .fn_sigs
+                .iter()
+                .filter(|s| {
+                    !s.meta.is_irq
+                        && !all_irq_fns.contains(&s.id)
+                        && !called_by_non_irq.contains(&s.id)
+                })
+                .map(|s| s.id)
+                .collect();
+            if roots.is_empty() {
+                self.fn_sigs
+                    .iter()
+                    .filter(|s| !s.meta.is_irq && !all_irq_fns.contains(&s.id))
+                    .map(|s| s.id)
+                    .collect()
+            } else {
+                roots
+            }
+        };
+        let main_reach = reach_context(&main_roots, &self.call_edges_crit);
+
+        // Summarize accesses per static_id for a given reachability set:
+        // returns `(touched, wrote, unguarded_spans: Vec<(usize, Span)>)`
+        let summarize = |reach: &HashSet<(usize, bool)>,
+                         sid: usize,
+                         accesses: &HashMap<usize, Vec<StaticAccess>>|
+         -> (bool, bool, Vec<(usize, Span)>) {
+            let mut touched = false;
+            let mut wrote = false;
+            let mut unguarded: Vec<(usize, Span)> = Vec::new();
+            let mut seen_fn_guard: HashMap<usize, (bool, bool)> = HashMap::new();
+            for &(fid, g) in reach {
+                let entry = seen_fn_guard.entry(fid).or_insert((false, false));
+                if g {
+                    entry.1 = true;
+                } else {
+                    entry.0 = true;
+                }
+            }
+            for (fid, (reached_unguarded, _)) in seen_fn_guard {
+                if let Some(list) = accesses.get(&fid) {
+                    for acc in list {
+                        if acc.static_id != sid {
+                            continue;
+                        }
+                        touched = true;
+                        if acc.is_write {
+                            wrote = true;
+                        }
+                        if reached_unguarded && !acc.in_critical {
+                            unguarded.push((fid, acc.span));
+                        }
+                    }
+                }
+            }
+            (touched, wrote, unguarded)
+        };
+
+        let mut shared_statics: HashSet<usize> = HashSet::new();
+
+        for st in &self.statics {
+            if !st.mutable || st.allow_irq_race {
+                continue;
+            }
+            let sid = st.id;
+            let sname = self.interner.resolve(st.name);
+
+            let (main_touches, main_writes, main_unguarded) =
+                summarize(&main_reach, sid, &self.fn_static_accesses);
+
+            struct IrqTouch {
+                irq_id: usize,
+                writes: bool,
+                unguarded: Vec<(usize, Span)>,
+            }
+            let mut irq_touchers: Vec<IrqTouch> = Vec::new();
+            for (irq_id, ireach) in &irq_contexts {
+                let (t, w, u) = summarize(ireach, sid, &self.fn_static_accesses);
+                if t {
+                    irq_touchers.push(IrqTouch {
+                        irq_id: *irq_id,
+                        writes: w,
+                        unguarded: u,
+                    });
+                }
+            }
+
+            let total_contexts = usize::from(main_touches) + irq_touchers.len();
+            let any_writer = main_writes || irq_touchers.iter().any(|it| it.writes);
+            if total_contexts < 2 || !any_writer {
+                continue;
+            }
+
+            shared_statics.insert(sid);
+
+            // 1. Main-vs-IRQ race: every unguarded access in Main is an error
+            if main_touches && !irq_touchers.is_empty() {
+                let irq_names: Vec<&str> = irq_touchers
+                    .iter()
+                    .map(|it| self.interner.resolve(self.fn_sigs[it.irq_id].name))
+                    .collect();
+                for (fid, sp) in main_unguarded {
+                    if self.fn_sigs[fid].meta.allow_irq_race {
+                        continue;
+                    }
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0601",
+                            sp,
+                            format!(
+                                "unguarded access to IRQ-shared static '{sname}' (also accessed by '@irq' handler '{}')",
+                                irq_names.join("', '")
+                            ),
+                        )
+                        .with_note(
+                            "wrap the access in 'critical { ... }', use an atomic type (e.g. 'AtomicU64'/'AtomicBool'), or annotate '@allow(irq_race)'",
+                        ),
+                    );
+                }
+            }
+
+            // 2. Policy 2: IRQ-vs-IRQ race when >= 2 distinct @irq handlers share a written static mut
+            if irq_touchers.len() >= 2 {
+                for it in &irq_touchers {
+                    let other_names: Vec<&str> = irq_touchers
+                        .iter()
+                        .filter(|o| o.irq_id != it.irq_id)
+                        .map(|o| self.interner.resolve(self.fn_sigs[o.irq_id].name))
+                        .collect();
+                    for &(fid, sp) in &it.unguarded {
+                        if self.fn_sigs[fid].meta.allow_irq_race {
+                            continue;
+                        }
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E0601",
+                                sp,
+                                format!(
+                                    "unguarded access to static '{sname}' shared between multiple '@irq' handlers (conflicts with '{}')",
+                                    other_names.join("', '")
+                                ),
+                            )
+                            .with_note(
+                                "nested interrupts can preempt another '@irq'; wrap in 'critical { ... }', use an atomic type, or annotate '@allow(irq_race)'",
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Check pointer escapes out of `critical { ... }` for IRQ-shared statics
+        for &(sid, sp) in &self.critical_ptr_escapes {
+            if shared_statics.contains(&sid) {
+                let sname = self.interner.resolve(self.statics[sid].name);
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0604",
+                        sp,
+                        format!(
+                            "pointer or slice to IRQ-shared static '{sname}' cannot escape a 'critical' block"
+                        ),
+                    )
+                    .with_note(
+                        "using a reference to IRQ-shared state after interrupts are re-enabled would allow unsynchronized access",
+                    ),
+                );
+            }
         }
     }
 
@@ -4669,6 +5377,7 @@ fn block_has_break(ast: &Ast, stmts: &[StmtId]) -> bool {
                 timeout: Some((_, on_timeout)),
                 ..
             } if block_has_break(ast, on_timeout) => return true,
+            StmtKind::Critical { body } if block_has_break(ast, body) => return true,
             _ => {}
         }
     }

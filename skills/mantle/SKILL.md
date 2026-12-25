@@ -75,18 +75,24 @@ import uart from "drivers/uart.mantle"; // namespaced: uart.puts("hi\n"), uart.U
 import "arch/riscv64/trap.mantle";      // flat import
 ```
 
-### Bounded `wait` & `@irq` Handlers
+### Bounded `wait`, `@irq` Handlers, Atomics, & `critical { ... }`
 ```rust
-fn poll_ready() -> bool {
-    wait Uart0.lsr.data_ready or 1000 {
-        return false;
-    }
-    return true;
-}
+static TICKS: AtomicU64 = 0;         // built-in atomic (no `mut`, no `::new`)
+static READY: AtomicBool = false;
+static mut RING: [u8; 64] = [0; 64]; // shared with @irq -> main must use `critical`
 
 @irq
 fn timer_isr() {
-    Timer.status.expired = true; // implies @irq_safe; emits RISC-V "interrupt"="machine"
+    let _ = TICKS.add(1);            // atomicrmw add (returns previous value)
+    RING[0] = 42;                    // single owning @irq needs no `critical`
+    READY.store(true);               // release store
+}
+
+fn poll_ready() -> u8 {
+    wait READY.load();               // acquire load (volatile for `wait`!)
+    critical {                       // saves/disables/restores IRQ mask (even on early return!)
+        return RING[0];
+    }
 }
 ```
 
@@ -120,6 +126,7 @@ Avoid these frequent first-try errors:
 - **No reading `wo` registers or updating `wo` bitfields (`E0102` / `E0103`):** Write the full register value to a `wo` register; bitfield assignment requires RMW, which is illegal on `wo` hardware.
 - **`w1c` writes do NOT read-modify-write:** Writing `Irq.status.tx_done = true;` on a `w1c` register emits a direct volatile store of `1 << bit` so other latched interrupt bits aren't accidentally cleared.
 - **No `wait` on plain locals (`E0201`):** `wait <cond>;` statically requires `<cond>` to read an `mmio` register (directly or via a helper function). Use `while` for ordinary non-hardware loops.
+- **IRQ-shared `static mut` race checking (`E0601` / `E0603` / `E0604`):** Any `static mut` shared between `Main` and `@irq` (or between two distinct `@irq` handlers) must be guarded with `critical { ... }`, converted to an atomic (`AtomicBool`/`AtomicU8`–`AtomicU64`/`AtomicUsize` with `.load()`, `.store()`, `.swap()`, `.cas()`, `.add()`, `.sub()`, `.or()`, `.and()`), or opted out with `@allow(irq_race)`. Never put unbounded `wait` inside `critical` (`E0603`) or let `&mut SHARED` escape `critical` (`E0604`). On 32-bit `arm-cortex-m4`, `AtomicU64` is rejected (`E0605`).
 - **No `&mmio` (`E0114`) or returning `&local`/`local[..]` (`E0501`):** Raw pointers cannot alias MMIO registers, and stack references cannot be returned directly.
 - **Exhaustive `match` (`E0091` / `E0092`):** Every enum variant (or `_`) must be covered; duplicate/unreachable arms are compile errors.
 - **Named `asm(...)` syntax:** Use `asm("la sp, __stack_top; tail kmain", options(noreturn));` and `asm("csrr {v}, mstatus", v = out(reg) val);` (no `: : :` GCC colons).

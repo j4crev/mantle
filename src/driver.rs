@@ -100,7 +100,7 @@ pub fn check_source(
         return Err(diags);
     }
 
-    let checked = check(&ast, &interner, &mut diags);
+    let checked = check(&ast, &interner, board.ptr_bits, &mut diags);
     if diags.has_errors() {
         return Err(diags);
     }
@@ -132,7 +132,7 @@ pub fn check_file(path: &Path, board: &BoardProfile) -> Result<CheckOutput, Stri
         return Err(diags.render_all_with_files(&files));
     }
 
-    let checked = check(&ast, &interner, &mut diags);
+    let checked = check(&ast, &interner, board.ptr_bits, &mut diags);
     if diags.has_errors() {
         return Err(diags.render_all_with_files(&files));
     }
