@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use crate::driver::{CompileOptions, OptLevel};
 use crate::layout::BoardProfile;
+use crate::objfmt::OutputFormat;
 
 #[derive(Debug, Clone)]
 pub struct ProjectManifest {
@@ -11,6 +12,7 @@ pub struct ProjectManifest {
     pub entry: PathBuf,
     pub board: BoardProfile,
     pub opt: OptLevel,
+    pub format: OutputFormat,
     pub linker_script: Option<PathBuf>,
 }
 
@@ -28,6 +30,7 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
     let mut entry_rel = String::from("src/main.mantle");
     let mut board = BoardProfile::riscv64_qemu_virt();
     let mut opt = OptLevel::O2;
+    let mut format = OutputFormat::Elf;
     let mut ram_origin_override: Option<u64> = None;
     let mut ram_length_override: Option<u64> = None;
     let mut stack_override: Option<u64> = None;
@@ -72,6 +75,16 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
                 opt = OptLevel::parse(&o).ok_or_else(|| {
                     format!(
                         "{}:{}: invalid opt level '{o}' (expected '0', '2', or 'z')",
+                        manifest_path.display(),
+                        line_no
+                    )
+                })?;
+            }
+            ("target", "format") => {
+                let f = parse_toml_string(val, manifest_path, line_no)?;
+                format = OutputFormat::parse(&f).ok_or_else(|| {
+                    format!(
+                        "{}:{}: invalid format '{f}' (expected 'elf', 'bin', or 'hex')",
                         manifest_path.display(),
                         line_no
                     )
@@ -158,6 +171,7 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
         name,
         board,
         opt,
+        format,
         linker_script,
     })
 }
@@ -167,6 +181,7 @@ impl ProjectManifest {
         CompileOptions {
             board: self.board.clone(),
             opt: self.opt,
+            format: self.format,
             emit_ll: false,
             emit_ld: false,
             output: None,

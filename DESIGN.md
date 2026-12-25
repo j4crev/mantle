@@ -357,40 +357,39 @@ Diagnostics include file, line/column, underlined source snippet, and concrete f
 
 ## 8. Implementation Milestones
 
-### Milestone 0 — Toolchain & Project Scaffold
+### Milestone 0 — Toolchain & Project Scaffold *(Done)*
 - Initialize Cargo crate, CLI argument parsing (`check` / `build` / `run`), diagnostic renderer.
 - Verify external tools (`clang`, `ld.lld`, `qemu-system-riscv64`) with clear actionable error messages if any is missing.
-  - *Current host status:* `rustc 1.100.0`, `cargo 1.100.0`, and `clang 19.1.7` are installed; `lld` (`ld.lld`) and `qemu-system-riscv64` will need to be installed for Milestone 3 linking & execution.
 
-### Milestone 1 — Frontend & Static Safety Checks
+### Milestone 1 — Frontend & Static Safety Checks *(Done)*
 - Zero-copy lexer, arena-indexed parser, and type checker covering v1 core (`mmio`, `fn`, `wait`, `for` over slices, `while`, `loop`, `if`/`else`, `asm`, primitive types, string literals, attributes).
 - Static checks:
   - MMIO access modes (`ro`/`wo`/`rw`/`w1c`), width/alignment, bitfield range validation.
   - `wait` volatile-dependency enforcement.
   - `@entry`, `@naked`, `@no_fp`, `@irq_safe` enforcement.
-  - Static call-graph cycle detection.
+  - Static call-graph cycle detection (`@allow(recursion[; max_depth = N])`).
 - Comprehensive unit test suite (valid programs + compile-fail diagnostics).
 
-### Milestone 2 — MIR, LLVM `.ll` Codegen & Linker Generation
+### Milestone 2 — MIR, LLVM `.ll` Codegen & Linker Generation *(Done)*
 - Lower typed HIR into Mantle IR (MIR) with explicit basic blocks and typed volatile MMIO ops.
 - Emit valid `riscv64-unknown-none-elf` textual LLVM IR (`.ll`) with `nobuiltin` hygiene.
 - Generate `link.ld` for `riscv64-qemu-virt` placing `.text.entry` at `0x8000_0000` and exporting `__stack_top`.
 
-### Milestone 3 — v1 Vertical Slice: Boot Hello UART in QEMU
+### Milestone 3 — v1 Vertical Slice: Boot Hello UART in QEMU *(Done)*
 - Compile `examples/hello_uart.mantle` through `mantle run examples/hello_uart.mantle`.
 - Boot in `qemu-system-riscv64` (`virt`, `-bios none`), verify exact `"hello from mantle\n"` UART output and clean exit code `0` via `Power.finisher = 0x5555`.
 - Add automated end-to-end integration test.
 
-### Milestone 4 — Static Safety Depth & Polish
+### Milestone 4 — Static Safety Depth & Polish *(Done)*
 - Exact stack-depth budget check by combining Mantle's static call graph with LLVM `.stack_sizes` ELF data.
 - Post-link ELF symbol audit verifying zero hidden runtime calls.
-- Structs, enums, fixed arrays, `w1c` bitfield write lowering, and `mantle.toml` multi-file project support.
+- Structs, enums, fixed arrays, `w1c` bitfield write lowering, explicit `import "path.mantle";`, and `mantle.toml` multi-file project support.
 - Benchmark compile latency and `-O2` vs `-Oz` binary size.
 
----
-
-## 9. Post-v1 Roadmap Ideas
-- `wait <cond> or <timeout>;` and interrupt-driven `wfi` wait patterns.
-- First-class `@irq` handlers and declarative interrupt vector tables.
-- Additional board profiles (`arm-cortex-m` / `thumbv7em`, `aarch64-qemu-virt`, `x86_64` multiboot/limine).
-- SVD → `mmio` block generator for importing vendor microcontroller peripheral maps directly into Mantle.
+### Milestone 5 — Firmware Ergonomics & Ecosystem Expansion *(Done)*
+- **`mantle build --format <elf|bin|hex>`:** Emit raw flat binary (`.bin`) and Intel HEX (`.hex`) flash images directly from the linked ELF64/ELF32 segments without requiring a manual `objcopy` step.
+- **Namespaced imports:** Support `import uart from "drivers/uart.mantle";` enabling `uart.puts(...)`, `uart.Uart0.thr = c`, and qualified types/constants alongside flat `import "path.mantle";`.
+- **Bounded hardware polling (`wait <cond> or <timeout> { ... }`):** Timeout-bounded `wait` loops that execute a recovery block if a hardware bit never asserts within `<timeout>` iterations (preserving volatile-dependency enforcement).
+- **First-class `@irq` handlers:** Enforce `@irq_safe` + `() -> ()` and lower to hardware interrupt calling conventions (e.g., RISC-V `"interrupt"="machine"` emitting full register save/restore + `mret`).
+- **Additional board profiles:** Add `aarch64-qemu-virt` and `arm-cortex-m4` (`thumbv7em-none-eabi`) board profiles with tailored linker scripts and codegen flags.
+- **SVD → `mmio` generator (`mantle svd <file.svd>`):** Pure-Rust CMSIS-SVD XML importer emitting idiomatic Mantle `mmio` register & bitfield blocks directly from vendor microcontroller descriptions.

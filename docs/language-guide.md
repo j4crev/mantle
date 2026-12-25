@@ -139,12 +139,19 @@ mmio Irq at 0x2000_0000 {
 Standard statements: `let`, `let mut`, `if` / `else if` / `else`, `while`, `for x in slice_or_array`, `loop`, `break`, `continue`, `return`, and compound assignments (`+=`, `-=`, `&=`, `|=`, `^=`).
 
 ### Hardware Polling with `wait`
-Use `wait <cond>;` to busy-wait on a hardware condition without empty `{}` braces:
+Use `wait <cond>;` to busy-wait on a hardware condition without empty `{}` braces, or `wait <cond> or <max_iters> { ... }` to bound the poll loop and run a recovery block on timeout:
 
 ```rust
 fn uart_putc(c: u8) {
     wait Uart0.lsr.tx_empty;
     Uart0.thr = c;
+}
+
+fn try_uart_getc() -> bool {
+    wait Uart0.lsr.data_ready or 10000 {
+        return false;
+    }
+    return true;
 }
 ```
 
@@ -179,8 +186,9 @@ fn halt() -> ! {
 
 | Attribute | Purpose |
 | :--- | :--- |
-| `@entry` | Marks the linker entry point (placed in `.text.entry` at RAM origin, must take no params and return `!`). |
+| `@entry` | Marks the linker entry point (placed in `.text.entry` at RAM/Flash origin, must take no params and return `!`). |
 | `@naked` | Suppresses compiler prologue/epilogue; body may only contain `asm(...)` statements. |
+| `@irq` | Hardware interrupt handler: must be `() -> ()`, implies `@irq_safe` (`@no_fp` + `@no_alloc`), included as a `.stack_sizes` root, and emits `"interrupt"="machine"` + `align 4` on RISC-V. |
 | `@no_fp` | Statically forbids calls to non-`@no_fp` functions. |
 | `@irq_safe` | Implies `@no_fp` + `@no_alloc`; statically forbids calls to non-`@irq_safe` functions. |
 | `@no_alloc` | Marks no dynamic allocation (default across v1). |
@@ -192,14 +200,18 @@ fn halt() -> ! {
 
 ## 6. Explicit File-Path Imports & `mantle.toml`
 
-Multi-file projects include other `.mantle` files using explicit relative paths:
+Multi-file projects include other `.mantle` files using explicit relative paths—either **namespaced** or **flat**:
 
 ```rust
-import "drivers/uart.mantle";
+// Namespaced import: call via `uart.puts(...)`, access `uart.Uart0`, `uart.Mode::Fast`, etc.
+import uart from "drivers/uart.mantle";
+
+// Flat import: brings items directly into the importing file's scope
 import "arch/riscv64/trap.mantle";
 ```
 
 - Paths resolve strictly relative to the importing file's directory and are deduplicated by canonical path.
+- Namespaced imports isolate each module's functions, `mmio` blocks, constants, structs, and enums so different drivers can define `puts(...)`, `init()`, or `Mode` without colliding.
 - Directories are ordinary folders—there is no `mod.mantle` convention and no implicit submodule auto-discovery.
 
 Project configuration lives in an optional `mantle.toml`:
@@ -210,8 +222,9 @@ name = "my_firmware"
 entry = "src/main.mantle"
 
 [target]
-board = "riscv64-qemu-virt"
-opt = "2"
+board = "riscv64-qemu-virt" # or "aarch64-qemu-virt", "arm-cortex-m4"
+opt = "2"                   # "0" | "2" | "z"
+format = "elf"              # "elf" | "bin" | "hex"
 
 [memory]
 ram = { origin = 0x8000_0000, length = "128M" }
@@ -219,4 +232,4 @@ stack = "64K"
 # linker_script = "custom.ld"
 ```
 
-Memory sizes accept hex (`0x8000_0000`), plain bytes, or suffixes (`K`/`KiB`, `M`/`MiB`, `G`/`GiB`). Any CLI flag (`--board`, `--opt`, `--linker-script`, `-o`) overrides the manifest value.
+Memory sizes accept hex (`0x8000_0000`), plain bytes, or suffixes (`K`/`KiB`, `M`/`MiB`, `G`/`GiB`). Any CLI flag (`--board`, `--opt`, `--format`, `--linker-script`, `-o`) overrides the manifest value.

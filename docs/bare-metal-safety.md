@@ -25,7 +25,7 @@ In Mantle, writing a bitfield on a `w1c` register (`Irq.status.tx_done = true;`)
 
 ## 2. Volatile Polling (`wait`)
 
-`wait <cond>;` statically checks that `<cond>` reads at least one `mmio` register—either directly (`wait Uart0.lsr.tx_empty;`) or transitively through a helper function (`wait uart_tx_ready();`).
+`wait <cond>;` and bounded `wait <cond> or <max_iters> { ... }` statically check that `<cond>` reads at least one `mmio` register—either directly (`wait Uart0.lsr.tx_empty;`) or transitively through a helper function (`wait uart_tx_ready();`).
 
 - **`E0201`:** Rejected if `<cond>` only reads plain locals/constants, preventing accidental infinite loops caused by missing `volatile` qualifiers.
 
@@ -34,11 +34,12 @@ In Mantle, writing a bitfield on a `w1c` register (`Irq.status.tx_done = true;`)
 ## 3. Effect Tracking & Structural Attributes
 
 - **`E0301` (`@naked`):** A `@naked` function must contain only `asm(...)` statements and emits zero `alloca` or frame setup in LLVM IR.
-- **`E0302` (`@entry`):** At most one `@entry` per program; must take zero parameters and return `!`. Automatically placed in `.text.entry` at the start of RAM (`0x8000_0000` on `riscv64-qemu-virt`).
+- **`E0302` (`@entry`):** At most one `@entry` per program; must take zero parameters and return `!`. Automatically placed in `.text.entry` at the start of RAM/Flash.
 - **`E0303` (Effect propagation):**
-  - `@irq_safe` implies `@no_fp` and `@no_alloc`.
-  - An `@irq_safe` function may only call `@irq_safe` functions.
+  - `@irq` and `@irq_safe` imply `@no_fp` and `@no_alloc`.
+  - An `@irq` or `@irq_safe` function may only call `@irq_safe` functions.
   - A `@no_fp` function may only call `@no_fp` functions.
+- **`E0305` (`@irq`):** Must take zero parameters and return `()`. On RISC-V targets, emits `"interrupt"="machine"` + `align 4` so LLVM saves/restores all caller-saved registers and returns with `mret`; also registered as a call-graph root in `.stack_sizes` stack-budget verification.
 
 ---
 
@@ -62,7 +63,7 @@ Using `@allow(...)` keeps every safety escape hatch visually distinct and easy t
 During `mantle build`:
 1. `clang` compiles with `-fstack-size-section`, emitting exact machine stack frame byte sizes for every function.
 2. `ld.lld --gc-sections` merges surviving entries into a non-alloc `.stack_sizes` section (0 bytes of target RAM) with resolved function addresses.
-3. Mantle's pure-Rust ELF64 auditor (`src/stack_audit.rs`) maps `.stack_sizes` to `.symtab`, walks the call graph from `@entry` (connecting `asm` `tail`/`call` targets such as `_start -> kmain`), multiplies bounded recursive cycles by `max_depth`, and fails the build if worst-case stack usage exceeds the board/manifest `stack` size:
+3. Mantle's pure-Rust ELF32/ELF64 auditor (`src/stack_audit.rs`) maps `.stack_sizes` to `.symtab`, walks the call graph from `@entry` and `@irq` roots (connecting `asm` `tail`/`call` targets such as `_start -> kmain`), multiplies bounded recursive cycles by `max_depth`, and fails the build if worst-case stack usage exceeds the board/manifest `stack` size:
 
 ```text
 stack budget exceeded: worst-case call path requires 2096 bytes, budget is 512 bytes

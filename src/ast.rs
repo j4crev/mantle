@@ -10,9 +10,22 @@ pub struct StmtId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TypeId(pub u32);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct ModuleId(pub u32);
+
+#[derive(Debug, Clone)]
+pub struct ModuleImport {
+    pub alias: Option<SymbolId>,
+    pub alias_span: Option<Span>,
+    pub target: ModuleId,
+}
+
 #[derive(Debug, Default)]
 pub struct Ast {
     pub items: Vec<Item>,
+    pub item_modules: Vec<ModuleId>,
+    pub module_names: Vec<String>,
+    pub module_imports: Vec<Vec<ModuleImport>>,
     pub exprs: Vec<ExprNode>,
     pub stmts: Vec<StmtNode>,
     pub types: Vec<TypeNode>,
@@ -20,7 +33,22 @@ pub struct Ast {
 
 impl Ast {
     pub fn new() -> Self {
-        Self::default()
+        let mut ast = Self::default();
+        ast.module_names.push("root".into());
+        ast.module_imports.push(Vec::new());
+        ast
+    }
+
+    pub fn add_module(&mut self, name: String) -> ModuleId {
+        let id = ModuleId(self.module_names.len() as u32);
+        self.module_names.push(name);
+        self.module_imports.push(Vec::new());
+        id
+    }
+
+    pub fn push_item(&mut self, module: ModuleId, item: Item) {
+        self.items.push(item);
+        self.item_modules.push(module);
     }
 
     pub fn alloc_expr(&mut self, kind: ExprKind, span: Span) -> ExprId {
@@ -66,6 +94,7 @@ pub enum Item {
 
 #[derive(Debug, Clone)]
 pub struct ImportDecl {
+    pub alias: Option<(SymbolId, Span)>,
     pub path: String,
     pub path_span: Span,
     pub span: Span,
@@ -195,6 +224,7 @@ pub enum AllowRule {
 pub enum AttrKind {
     Entry,
     Naked,
+    Irq,
     NoFp,
     IrqSafe,
     NoAlloc,
@@ -248,11 +278,26 @@ pub struct TypeNode {
 #[derive(Debug, Clone)]
 pub enum TypeKind {
     Named(SymbolId),
+    Qualified {
+        ns: SymbolId,
+        ns_span: Span,
+        name: SymbolId,
+        name_span: Span,
+    },
     Unit,
     Never,
-    Slice { mutable: bool, elem: TypeId },
-    Array { elem: TypeId, len: u64 },
-    Ptr { mutable: bool, elem: TypeId },
+    Slice {
+        mutable: bool,
+        elem: TypeId,
+    },
+    Array {
+        elem: TypeId,
+        len: u64,
+    },
+    Ptr {
+        mutable: bool,
+        elem: TypeId,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -289,6 +334,7 @@ pub enum StmtKind {
     Return(Option<ExprId>),
     Wait {
         cond: ExprId,
+        timeout: Option<(ExprId, Vec<StmtId>)>,
     },
     If {
         cond: ExprId,
@@ -371,6 +417,13 @@ pub enum ExprKind {
         callee_span: Span,
         args: Vec<ExprId>,
     },
+    NsCall {
+        ns: SymbolId,
+        ns_span: Span,
+        callee: SymbolId,
+        callee_span: Span,
+        args: Vec<ExprId>,
+    },
     Unary {
         op: UnaryOp,
         expr: ExprId,
@@ -385,12 +438,14 @@ pub enum ExprKind {
         ty: TypeId,
     },
     Path {
+        ns: Option<(SymbolId, Span)>,
         base: SymbolId,
         base_span: Span,
         member: SymbolId,
         member_span: Span,
     },
     StructLit {
+        ns: Option<(SymbolId, Span)>,
         name: SymbolId,
         name_span: Span,
         fields: Vec<(SymbolId, Span, ExprId)>,

@@ -9,8 +9,9 @@
 
 Local CLI workflow once built (`cargo build --release`):
 - `mantle check [file.mantle | dir | mantle.toml]` — fast frontend + MMIO/`wait`/effect/recursion checks
-- `mantle build [target] [--opt 0|2|z] [--emit-ll] [--emit-ld]` — compile, link, and run ELF64 runtime-call + `.stack_sizes` stack-budget audit
+- `mantle build [target] [--board ...] [--opt 0|2|z] [--format elf|bin|hex] [--emit-ll] [--emit-ld]` — compile, link, run ELF32/ELF64 runtime-call + `.stack_sizes` stack-budget audit, and optionally emit `.bin`/`.hex`
 - `mantle run [target]` — build and boot directly in `qemu-system-riscv64` (`virt`, `-bios none`) with UART on stdout
+- `mantle svd <chip.svd> [-o regs.mantle]` — generate `mmio` blocks from CMSIS-SVD XML
 
 ## Core Documentation
 
@@ -26,8 +27,9 @@ Local CLI workflow once built (`cargo build --release`):
 - `src/sema.rs` — type checker, MMIO/bitfield checks, `wait` volatile propagation, effect tracking, call-graph cycle detection
 - `src/mir.rs` — Mantle IR (explicit CFG, in-place aggregate/array init, volatile MMIO ops)
 - `src/codegen_llvm.rs` — pure-Rust LLVM IR (`.ll`, opaque pointers, `nobuiltin`, `@naked`, `.text.entry`)
-- `src/layout.rs` & `src/project.rs` — `riscv64-qemu-virt` board profile, `link.ld` generator, and `mantle.toml` parser
-- `src/stack_audit.rs` — pure-Rust ELF64 `.symtab` + `.stack_sizes` stack-budget and zero-runtime-call auditor
+- `src/layout.rs` & `src/project.rs` — `riscv64-qemu-virt`, `aarch64-qemu-virt`, and `arm-cortex-m4` board profiles, `link.ld` generator, and `mantle.toml` parser
+- `src/objfmt.rs` & `src/svd.rs` — pure-Rust ELF → `.bin`/`.hex` image converter and CMSIS-SVD → `mmio` generator
+- `src/stack_audit.rs` — pure-Rust ELF32/ELF64 `.symtab` + `.stack_sizes` stack-budget and zero-runtime-call auditor
 - `src/driver.rs`, `src/qemu.rs`, `src/main.rs` — multi-file `import` loader, `clang`/`ld.lld` pipeline, QEMU runner, and CLI
 - `tests/frontend_tests.rs` & `tests/e2e_qemu.rs` — compile-pass/compile-fail unit tests and automated QEMU boot tests
 

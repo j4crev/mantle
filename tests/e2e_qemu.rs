@@ -399,3 +399,314 @@ fn kmain() -> ! {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_format_bin_and_hex() {
+    use mantle::objfmt::OutputFormat;
+
+    let example = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/hello_uart.mantle");
+    let dir = temp_build_dir("formats");
+
+    let bin_opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O2,
+        format: OutputFormat::Bin,
+        build_dir: dir.join("bin_build"),
+        ..CompileOptions::default()
+    };
+    let bin_out = build_file(&example, &bin_opts).expect("bin build failed");
+    assert!(bin_out.artifact_path.ends_with("hello_uart.bin"));
+    let bin_bytes = fs::read(&bin_out.artifact_path).unwrap();
+    assert!(bin_bytes.len() >= 72);
+    assert!(
+        bin_bytes
+            .windows(b"hello from mantle\n".len())
+            .any(|w| w == b"hello from mantle\n"),
+        "expected string payload in flat .bin image"
+    );
+
+    let hex_opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O2,
+        format: OutputFormat::Hex,
+        build_dir: dir.join("hex_build"),
+        ..CompileOptions::default()
+    };
+    let hex_out = build_file(&example, &hex_opts).expect("hex build failed");
+    assert!(hex_out.artifact_path.ends_with("hello_uart.hex"));
+    let hex_text = fs::read_to_string(&hex_out.artifact_path).unwrap();
+    assert!(hex_text.starts_with(":0200000480007A\n"));
+    assert!(hex_text.contains(":040000058000000077\n"));
+    assert!(hex_text.ends_with(":00000001FF\n"));
+    // Verify checksum of every Intel HEX record
+    for line in hex_text.lines() {
+        let raw = line.strip_prefix(':').expect("missing ':' prefix");
+        let bytes: Vec<u8> = (0..raw.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&raw[i..i + 2], 16).unwrap())
+            .collect();
+        let sum: u8 = bytes.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        assert_eq!(sum, 0, "invalid Intel HEX checksum on line: {line}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_namespaced_imports_in_qemu() {
+    let dir = temp_build_dir("namespaced");
+    let drivers_dir = dir.join("drivers");
+    fs::create_dir_all(&drivers_dir).unwrap();
+
+    fs::write(
+        drivers_dir.join("uart.mantle"),
+        r#"
+mmio Uart0 at 0x1000_0000 {
+    thr: wo u8 @ 0x00,
+    lsr: ro u8 @ 0x05 { tx_empty: bit 5 },
+}
+
+const TAG: u8 = 'A';
+
+enum Mode: u8 {
+    Slow = 0,
+    Fast = 1,
+}
+
+fn putc(c: u8) {
+    wait Uart0.lsr.tx_empty;
+    Uart0.thr = c;
+}
+
+fn puts(s: []const u8) {
+    for b in s {
+        putc(b);
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    // Second module also defines `puts` and `TAG` — must NOT collide!
+    fs::write(
+        drivers_dir.join("alt.mantle"),
+        r#"
+import uart from "uart.mantle";
+
+const TAG: u8 = 'B';
+
+fn puts(s: []const u8) {
+    uart.puts(s);
+}
+"#,
+    )
+    .unwrap();
+
+    let main_path = dir.join("main.mantle");
+    fs::write(
+        &main_path,
+        r#"
+import uart from "drivers/uart.mantle";
+import alt from "drivers/alt.mantle";
+
+mmio Power at 0x0010_0000 {
+    finisher: wo u32 @ 0x00,
+}
+
+@entry
+@naked
+fn _start() -> ! {
+    asm("la sp, __stack_top; tail kmain" : : : "noreturn");
+}
+
+fn kmain() -> ! {
+    let m: uart.Mode = uart.Mode::Fast;
+    alt.puts("ns:");
+    uart.putc(uart.TAG);
+    uart.putc(alt.TAG);
+    if m == uart.Mode::Fast {
+        uart.putc('\n');
+    }
+    Power.finisher = 0x5555;
+    loop {
+        asm("wfi");
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("build"),
+        ..CompileOptions::default()
+    };
+
+    let built = build_file(&main_path, &opts).expect("namespaced build failed");
+    let res = qemu::run_captured(&opts.board, &built.elf_path, Duration::from_secs(10))
+        .expect("qemu run failed");
+    assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+    assert_eq!(res.stdout, "ns:AB\n");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_wait_timeout_executes_in_qemu() {
+    let dir = temp_build_dir("wait_timeout");
+    let src_path = dir.join("wait_timeout.mantle");
+    fs::write(
+        &src_path,
+        r#"
+mmio Uart0 at 0x1000_0000 {
+    thr: wo u8 @ 0x00,
+    lsr: ro u8 @ 0x05 {
+        data_ready: bit 0,
+        tx_empty: bit 5,
+    },
+}
+
+mmio Power at 0x0010_0000 {
+    finisher: wo u32 @ 0x00,
+}
+
+fn uart_putc(c: u8) {
+    wait Uart0.lsr.tx_empty or 1000 {
+        return;
+    }
+    Uart0.thr = c;
+}
+
+fn uart_puts(s: []const u8) {
+    for b in s {
+        uart_putc(b);
+    }
+}
+
+fn rx_poll_times_out() -> bool {
+    wait Uart0.lsr.data_ready or 8 {
+        return true;
+    }
+    return false;
+}
+
+@entry
+@naked
+fn _start() -> ! {
+    asm("la sp, __stack_top; tail kmain" : : : "noreturn");
+}
+
+fn kmain() -> ! {
+    if rx_poll_times_out() {
+        uart_puts("timeout=ok\n");
+    } else {
+        uart_puts("timeout=bad\n");
+    }
+    Power.finisher = 0x5555;
+    loop {
+        asm("wfi");
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("build"),
+        ..CompileOptions::default()
+    };
+
+    let built = build_file(&src_path, &opts).expect("wait_timeout build failed");
+    let res = qemu::run_captured(&opts.board, &built.elf_path, Duration::from_secs(10))
+        .expect("qemu run failed");
+    assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+    assert_eq!(res.stdout, "timeout=ok\n");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_cross_target_aarch64_and_cortex_m4_build() {
+    use mantle::objfmt::OutputFormat;
+
+    let dir = temp_build_dir("cross_targets");
+
+    // 1. AArch64 QEMU virt ELF64 + .bin
+    let aarch64_src = dir.join("aarch64_app.mantle");
+    fs::write(
+        &aarch64_src,
+        r#"
+mmio Pl011 at 0x0900_0000 {
+    dr: wo u32 @ 0x00,
+    fr: ro u32 @ 0x18 { tx_full: bit 5 },
+}
+
+fn putc(c: u8) {
+    wait !Pl011.fr.tx_full;
+    Pl011.dr = c as u32;
+}
+
+@entry
+fn _start() -> ! {
+    putc('A');
+    loop {
+        asm("wfi");
+    }
+}
+"#,
+    )
+    .unwrap();
+    let aarch64_opts = CompileOptions {
+        board: BoardProfile::aarch64_qemu_virt(),
+        opt: OptLevel::O2,
+        format: OutputFormat::Bin,
+        build_dir: dir.join("build_aarch64"),
+        ..CompileOptions::default()
+    };
+    let a64 = build_file(&aarch64_src, &aarch64_opts).expect("aarch64 build failed");
+    assert_eq!(a64.entry_addr, 0x4000_0000);
+    assert!(a64.artifact_bytes > 0);
+
+    // 2. ARM Cortex-M4 (thumbv7em-none-eabi) ELF32 + .hex + .stack_sizes audit
+    let cm4_src = dir.join("cm4_app.mantle");
+    fs::write(
+        &cm4_src,
+        r#"
+mmio Gpio at 0x4002_0000 {
+    odr: rw u32 @ 0x14 { led: bit 5 },
+}
+
+@irq
+fn systick_isr() {
+    Gpio.odr.led = true;
+}
+
+@entry
+fn _start() -> ! {
+    Gpio.odr.led = true;
+    loop {
+        asm("wfi");
+    }
+}
+"#,
+    )
+    .unwrap();
+    let cm4_opts = CompileOptions {
+        board: BoardProfile::arm_cortex_m4(),
+        opt: OptLevel::Oz,
+        format: OutputFormat::Hex,
+        build_dir: dir.join("build_cm4"),
+        ..CompileOptions::default()
+    };
+    let cm4 = build_file(&cm4_src, &cm4_opts).expect("cortex-m4 build failed");
+    // Entry address on Thumb has LSB=1 (0x0800_0001)
+    assert_eq!(cm4.entry_addr & !1, 0x0800_0000);
+    let hex = fs::read_to_string(&cm4.artifact_path).unwrap();
+    assert!(hex.starts_with(":020000040800F2\n"));
+    assert!(hex.ends_with(":00000001FF\n"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

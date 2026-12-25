@@ -85,19 +85,21 @@ cargo test
 
 ```sh
 mantle check [target]                  # Lex, parse, typecheck, and run static safety checks
-mantle build [target] [options]        # Compile, link, and run ELF64 + .stack_sizes audit
+mantle build [target] [options]        # Compile, link, and run ELF + .stack_sizes audit
 mantle run   [target] [options]        # Build and boot in QEMU with UART streamed to stdout
+mantle svd   <chip.svd> [-o out.mantle] # Generate `mmio` blocks from CMSIS-SVD XML
 ```
 
 `[target]` can be a single `.mantle` file, a project directory, a `mantle.toml` path, or omitted (auto-loads `./mantle.toml`).
 
 Common options:
-- `--board <name>` — target board profile (default: `riscv64-qemu-virt`)
+- `--board <name>` — target board profile (`riscv64-qemu-virt`, `aarch64-qemu-virt`, `arm-cortex-m4`; default: `riscv64-qemu-virt`)
 - `--opt <0|2|z>` — optimization level (default: `2`)
+- `--format <elf|bin|hex>` — output image format for `build` (`elf`, flat binary `bin`, or Intel HEX `hex`; default: `elf`)
 - `--emit-ll` — print generated LLVM IR (`.ll`)
 - `--emit-ld` — print generated linker script (`.ld`)
 - `--linker-script <path>` — override auto-generated `link.ld` with a custom script
-- `-o <path>` — output ELF path
+- `-o <path>` — output path
 
 ## Multi-File Projects (`mantle.toml`)
 
@@ -118,10 +120,10 @@ stack = "64K"
 # linker_script = "custom.ld"
 ```
 
-Include other source files using explicit relative paths (no `mod.mantle` convention or implicit directory discovery):
+Include other source files using explicit relative paths—either namespaced (`import uart from ...;` for `uart.puts(...)`) or flat (`import "...";`), with no `mod.mantle` convention or implicit directory discovery:
 
 ```rust
-import "drivers/uart.mantle";
+import uart from "drivers/uart.mantle";
 import "arch/riscv64/trap.mantle";
 ```
 

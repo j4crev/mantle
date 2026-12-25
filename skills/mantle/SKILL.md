@@ -11,13 +11,15 @@ Use this skill when authoring, porting, debugging, or verifying freestanding pro
 
 ```sh
 mantle check <target>                     # millisecond lex/parse/type/MMIO/wait/effect/recursion check
-mantle build <target> --emit-ll --emit-ld # compile, link, audit ELF64 + .stack_sizes, print IR & link.ld
+mantle build <target> --emit-ll --emit-ld # compile, link, audit ELF + .stack_sizes, print IR & link.ld
+mantle build <target> --format bin        # emit flat binary (.bin) or Intel HEX (--format hex)
 mantle run   <target>                     # build + boot in qemu-system-riscv64 (UART on stdout)
+mantle svd   <chip.svd> -o regs.mantle    # generate Mantle `mmio` blocks from CMSIS-SVD XML
 ```
 
 `<target>` may be a `.mantle` file, a project directory containing `mantle.toml`, a `mantle.toml` path, or omitted (auto-loads `./mantle.toml`).
 
-Options: `--board riscv64-qemu-virt`, `--opt 0|2|z` (default `2`), `--linker-script <path>`, `-o <elf>`.
+Options: `--board riscv64-qemu-virt|aarch64-qemu-virt|arm-cortex-m4`, `--opt 0|2|z` (default `2`), `--format elf|bin|hex` (default `elf`), `--linker-script <path>`, `-o <path>`.
 
 ## 2. Core Mantle Patterns
 
@@ -69,8 +71,23 @@ stack = "64K"
 
 ```rust
 // src/main.mantle — paths are explicit and relative to the importing file
-import "drivers/uart.mantle";
-import "arch/riscv64/trap.mantle";
+import uart from "drivers/uart.mantle"; // namespaced: uart.puts("hi\n"), uart.Uart0, uart.Mode::Fast
+import "arch/riscv64/trap.mantle";      // flat import
+```
+
+### Bounded `wait` & `@irq` Handlers
+```rust
+fn poll_ready() -> bool {
+    wait Uart0.lsr.data_ready or 1000 {
+        return false;
+    }
+    return true;
+}
+
+@irq
+fn timer_isr() {
+    Timer.status.expired = true; // implies @irq_safe; emits RISC-V "interrupt"="machine"
+}
 ```
 
 ### Aggregates & Enums

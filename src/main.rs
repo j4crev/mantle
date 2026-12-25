@@ -1,12 +1,15 @@
 use std::env;
+use std::fs;
 use std::path::PathBuf;
 use std::process;
 
 use mantle::driver::{CompileOptions, OptLevel, build_file, check_file};
 use mantle::layout::BoardProfile;
+use mantle::objfmt::OutputFormat;
 use mantle::project::load_manifest;
 use mantle::qemu;
 use mantle::stack_audit::StackUsage;
+use mantle::svd::svd_to_mantle;
 
 fn print_usage() {
     eprintln!(
@@ -14,21 +17,24 @@ fn print_usage() {
 
 USAGE:
     mantle <command> [file.mantle | project_dir | mantle.toml] [options]
+    mantle svd <file.svd> [-o <out.mantle>]
 
 COMMANDS:
     check [target]      Lex, parse, typecheck, and run static bare-metal safety checks
-    build [target]      Compile and link into a freestanding ELF binary
+    build [target]      Compile and link into a freestanding ELF/BIN/HEX binary
     run   [target]      Build and boot directly in QEMU with UART streamed to terminal
+    svd   <file.svd>    Generate Mantle `mmio` blocks from a CMSIS-SVD XML file
 
     If [target] is omitted, Mantle looks for 'mantle.toml' in the current directory.
 
 OPTIONS:
-    --board <name>      Target board profile (default: riscv64-qemu-virt)
+    --board <name>      Target board profile (riscv64-qemu-virt, aarch64-qemu-virt, arm-cortex-m4)
     --opt <0|2|z>       Optimization level (default: 2)
+    --format <elf|bin|hex> Output image format for 'build' (default: elf)
     --emit-ll           Print generated LLVM IR (.ll)
     --emit-ld           Print generated linker script (.ld)
     --linker-script <p> Use a custom linker script instead of generating one
-    -o <path>           Output ELF path
+    -o <path>           Output path
     -h, --help          Show this help message"#
     );
 }
@@ -41,6 +47,10 @@ fn main() {
     }
 
     let cmd = args[0].as_str();
+    if cmd == "svd" {
+        run_svd_cmd(&args[1..]);
+        return;
+    }
     if !matches!(cmd, "check" | "build" | "run") {
         eprintln!("error: unknown command '{cmd}'\n");
         print_usage();
@@ -50,6 +60,7 @@ fn main() {
     let mut input: Option<PathBuf> = None;
     let mut cli_board: Option<BoardProfile> = None;
     let mut cli_opt: Option<OptLevel> = None;
+    let mut cli_format: Option<OutputFormat> = None;
     let mut cli_emit_ll = false;
     let mut cli_emit_ld = false;
     let mut cli_linker_script: Option<PathBuf> = None;
@@ -67,7 +78,10 @@ fn main() {
                 match BoardProfile::from_name(name) {
                     Some(b) => cli_board = Some(b),
                     None => {
-                        eprintln!("error: unknown board '{name}' (supported: riscv64-qemu-virt)");
+                        eprintln!(
+                            "error: unknown board '{name}' (supported: {})",
+                            BoardProfile::supported_names()
+                        );
                         process::exit(2);
                     }
                 }
@@ -82,6 +96,20 @@ fn main() {
                     Some(o) => cli_opt = Some(o),
                     None => {
                         eprintln!("error: invalid --opt '{val}' (expected 0, 2, or z)");
+                        process::exit(2);
+                    }
+                }
+            }
+            "--format" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("error: --format requires a value (elf, bin, or hex)");
+                    process::exit(2);
+                };
+                match OutputFormat::parse(val) {
+                    Some(f) => cli_format = Some(f),
+                    None => {
+                        eprintln!("error: invalid --format '{val}' (expected elf, bin, or hex)");
                         process::exit(2);
                     }
                 }
@@ -178,6 +206,9 @@ fn main() {
     if let Some(o) = cli_opt {
         opts.opt = o;
     }
+    if let Some(f) = cli_format {
+        opts.format = f;
+    }
     opts.emit_ll = cli_emit_ll;
     opts.emit_ld = cli_emit_ld;
     if let Some(ls) = cli_linker_script {
@@ -211,10 +242,10 @@ fn main() {
                     StackUsage::Unbounded { .. } => "stack unbounded (@allow(recursion))".into(),
                 };
                 eprintln!(
-                    "built '{}' (.text {} B, elf {} B, entry 0x{:08x}, {})",
-                    out.elf_path.display(),
+                    "built '{}' (.text {} B, output {} B, entry 0x{:08x}, {})",
+                    out.artifact_path.display(),
                     out.audit.text_bytes,
-                    out.elf_bytes,
+                    out.artifact_bytes,
                     out.entry_addr,
                     stack_summary,
                 );
@@ -238,5 +269,67 @@ fn main() {
             }
         },
         _ => unreachable!(),
+    }
+}
+
+fn run_svd_cmd(args: &[String]) {
+    let mut input: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" => {
+                i += 1;
+                let Some(p) = args.get(i) else {
+                    eprintln!("error: -o requires an output path");
+                    process::exit(2);
+                };
+                output = Some(PathBuf::from(p));
+            }
+            "-h" | "--help" => {
+                print_usage();
+                return;
+            }
+            other if other.starts_with('-') => {
+                eprintln!("error: unknown option '{other}'");
+                process::exit(2);
+            }
+            p => {
+                if input.is_some() {
+                    eprintln!("error: unexpected extra argument '{p}'");
+                    process::exit(2);
+                }
+                input = Some(PathBuf::from(p));
+            }
+        }
+        i += 1;
+    }
+    let Some(svd_path) = input else {
+        eprintln!("error: missing SVD input file (<file.svd>)");
+        process::exit(2);
+    };
+    let xml = match fs::read_to_string(&svd_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: failed to read '{}': {e}", svd_path.display());
+            process::exit(1);
+        }
+    };
+    match svd_to_mantle(&xml) {
+        Ok(generated) => {
+            if let Some(out_path) = output {
+                if let Err(e) = fs::write(&out_path, generated) {
+                    eprintln!("error: failed to write '{}': {e}", out_path.display());
+                    process::exit(1);
+                }
+                eprintln!("generated '{}'", out_path.display());
+            } else {
+                print!("{generated}");
+            }
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            process::exit(1);
+        }
     }
 }

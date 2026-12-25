@@ -40,7 +40,7 @@ pub struct ElfAuditReport {
     pub stack: StackUsage,
 }
 
-/// Audits a linked ELF64 little-endian binary for:
+/// Audits a linked ELF32 or ELF64 little-endian binary for:
 /// 1. Zero undefined external symbols and zero banned hidden runtime calls.
 /// 2. Exact worst-case stack depth via `.stack_sizes` + MIR call graph against `stack_budget`.
 pub fn audit_elf64(
@@ -48,32 +48,66 @@ pub fn audit_elf64(
     mir: &MirProgram,
     stack_budget: u64,
 ) -> Result<ElfAuditReport, String> {
-    if data.len() < 64 || &data[0..4] != b"\x7fELF" {
+    if data.len() < 52 || &data[0..4] != b"\x7fELF" {
         return Err("post-link audit failed: output is not a valid ELF file".into());
     }
-    if data[4] != 2 || data[5] != 1 {
-        return Err("post-link audit failed: expected 64-bit little-endian ELF".into());
+    if data[5] != 1 {
+        return Err("post-link audit failed: expected little-endian ELF".into());
     }
+    let is_64 = match data[4] {
+        2 => {
+            if data.len() < 64 {
+                return Err("post-link audit failed: truncated ELF64 header".into());
+            }
+            true
+        }
+        1 => false,
+        other => {
+            return Err(format!(
+                "post-link audit failed: unsupported ELF class {other}"
+            ));
+        }
+    };
 
-    let entry_addr = read_u64(data, 24);
-    let e_shoff = read_u64(data, 40) as usize;
-    let e_shentsize = read_u16(data, 58) as usize;
-    let e_shnum = read_u16(data, 60) as usize;
-    let e_shstrndx = read_u16(data, 62) as usize;
+    let (entry_addr, e_shoff, e_shentsize, e_shnum, e_shstrndx) = if is_64 {
+        (
+            read_u64(data, 24),
+            read_u64(data, 40) as usize,
+            read_u16(data, 58) as usize,
+            read_u16(data, 60) as usize,
+            read_u16(data, 62) as usize,
+        )
+    } else {
+        (
+            read_u32(data, 24) as u64,
+            read_u32(data, 32) as usize,
+            read_u16(data, 46) as usize,
+            read_u16(data, 48) as usize,
+            read_u16(data, 50) as usize,
+        )
+    };
 
+    let min_sh = if is_64 { 64 } else { 40 };
     let sh_slice = |idx: usize| -> Option<&[u8]> {
-        if e_shoff == 0 || e_shentsize < 64 || idx >= e_shnum {
+        if e_shoff == 0 || e_shentsize < min_sh || idx >= e_shnum {
             return None;
         }
         let off = e_shoff.checked_add(idx.checked_mul(e_shentsize)?)?;
         data.get(off..off + e_shentsize)
     };
 
+    let sh_off_size = |sh: &[u8]| -> (usize, u64) {
+        if is_64 {
+            (read_u64(sh, 24) as usize, read_u64(sh, 32))
+        } else {
+            (read_u32(sh, 16) as usize, read_u32(sh, 20) as u64)
+        }
+    };
+
     let shstrtab: &[u8] = sh_slice(e_shstrndx)
         .and_then(|sh| {
-            let off = read_u64(sh, 24) as usize;
-            let size = read_u64(sh, 32) as usize;
-            data.get(off..off + size)
+            let (off, size) = sh_off_size(sh);
+            data.get(off..off + size as usize)
         })
         .unwrap_or(&[]);
 
@@ -93,8 +127,7 @@ pub fn audit_elf64(
         };
         let name = section_name(sh);
         let sh_type = read_u32(sh, 4);
-        let sh_off = read_u64(sh, 24) as usize;
-        let sh_size = read_u64(sh, 32);
+        let (sh_off, sh_size) = sh_off_size(sh);
 
         if name == ".text" {
             text_bytes = sh_size;
@@ -106,17 +139,20 @@ pub fn audit_elf64(
 
         // SHT_SYMTAB == 2
         if sh_type == 2 {
-            let strtab_idx = read_u32(sh, 40) as usize;
-            let entsize = read_u64(sh, 56) as usize;
-            if entsize < 24 {
+            let (strtab_idx, entsize) = if is_64 {
+                (read_u32(sh, 40) as usize, read_u64(sh, 56) as usize)
+            } else {
+                (read_u32(sh, 24) as usize, read_u32(sh, 36) as usize)
+            };
+            let min_sym = if is_64 { 24 } else { 16 };
+            if entsize < min_sym {
                 continue;
             }
             let Some(str_sh) = sh_slice(strtab_idx) else {
                 continue;
             };
-            let str_off = read_u64(str_sh, 24) as usize;
-            let str_size = read_u64(str_sh, 32) as usize;
-            let Some(strtab) = data.get(str_off..str_off + str_size) else {
+            let (str_off, str_size) = sh_off_size(str_sh);
+            let Some(strtab) = data.get(str_off..str_off + str_size as usize) else {
                 continue;
             };
 
@@ -126,10 +162,21 @@ pub fn audit_elf64(
                 let Some(sym) = data.get(entry_off..entry_off + entsize) else {
                     break;
                 };
-                let st_name = read_u32(sym, 0) as usize;
-                let st_info = sym[4];
-                let st_shndx = read_u16(sym, 6);
-                let st_value = read_u64(sym, 8);
+                let (st_name, st_info, st_shndx, st_value) = if is_64 {
+                    (
+                        read_u32(sym, 0) as usize,
+                        sym[4],
+                        read_u16(sym, 6),
+                        read_u64(sym, 8),
+                    )
+                } else {
+                    (
+                        read_u32(sym, 0) as usize,
+                        sym[12],
+                        read_u16(sym, 14),
+                        read_u32(sym, 4) as u64,
+                    )
+                };
                 if st_name == 0 || st_name >= strtab.len() {
                     continue;
                 }
@@ -145,20 +192,28 @@ pub fn audit_elf64(
                         "post-link audit failed: hidden runtime helper '{sym_name}' found in ELF"
                     ));
                 }
-                // STT_FUNC == 2
+                // STT_FUNC == 2; clear Thumb LSB bit 0 on ARM when matching .stack_sizes
                 if (st_info & 0x0f) == 2 && st_shndx != 0 && !sym_name.is_empty() {
-                    addr_to_func.insert(st_value, sym_name);
+                    addr_to_func.insert(st_value, sym_name.clone());
+                    if !is_64 && (st_value & 1) == 1 {
+                        addr_to_func.insert(st_value & !1, sym_name);
+                    }
                 }
             }
         }
     }
 
     let mut frame_sizes: HashMap<String, u64> = HashMap::new();
+    let addr_bytes = if is_64 { 8 } else { 4 };
     if let Some(raw) = stack_sizes_raw {
         let mut cursor = 0usize;
-        while cursor + 8 <= raw.len() {
-            let fn_addr = read_u64(raw, cursor);
-            cursor += 8;
+        while cursor + addr_bytes <= raw.len() {
+            let fn_addr = if is_64 {
+                read_u64(raw, cursor)
+            } else {
+                read_u32(raw, cursor) as u64
+            };
+            cursor += addr_bytes;
             let Some((frame_sz, next)) = read_uleb128(raw, cursor) else {
                 break;
             };
@@ -188,11 +243,9 @@ fn compute_stack_usage(
     let known_fns: HashSet<&str> = mir.functions.iter().map(|f| f.name.as_str()).collect();
     let mut call_graph: HashMap<String, Vec<String>> = HashMap::new();
     let mut recursion_depth: HashMap<String, Option<u64>> = HashMap::new();
-    let mut allow_recursion: HashSet<String> = HashSet::new();
 
     for f in &mir.functions {
         if f.meta.allow_recursion {
-            allow_recursion.insert(f.name.clone());
             recursion_depth.insert(f.name.clone(), f.meta.recursion_max_depth);
         }
         let mut callees: Vec<String> = Vec::new();
@@ -210,7 +263,6 @@ fn compute_stack_usage(
                         }
                     }
                     MirStmt::Asm { template, .. } => {
-                        // Connect assembly branch/tail targets like `tail kmain` or `call kmain`.
                         for tok in template
                             .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
                             .filter(|s| !s.is_empty())
@@ -230,11 +282,18 @@ fn compute_stack_usage(
         call_graph.insert(f.name.clone(), callees);
     }
 
-    let roots: Vec<String> = if let Some(entry) = &mir.entry_fn {
-        vec![entry.clone()]
-    } else {
-        mir.functions.iter().map(|f| f.name.clone()).collect()
-    };
+    let mut roots: Vec<String> = Vec::new();
+    if let Some(entry) = &mir.entry_fn {
+        roots.push(entry.clone());
+    }
+    for f in &mir.functions {
+        if f.meta.is_irq && !roots.contains(&f.name) {
+            roots.push(f.name.clone());
+        }
+    }
+    if roots.is_empty() {
+        roots = mir.functions.iter().map(|f| f.name.clone()).collect();
+    }
 
     enum WalkOutcome {
         Bounded(u64, Vec<(String, u64)>),
@@ -268,8 +327,6 @@ fn compute_stack_usage(
                         stack_path.pop();
                         return WalkOutcome::Unbounded(cyc);
                     };
-                    // Multiply the cycle's combined frame size by (depth - 1) additional iterations
-                    // (the first entry into the cycle is already accounted for along the path).
                     let cycle_frame: u64 = cycle
                         .iter()
                         .map(|n| *frame_sizes.get(n).unwrap_or(&0))

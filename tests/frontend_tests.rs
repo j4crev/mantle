@@ -420,3 +420,150 @@ fn bad() {
         "E0032",
     );
 }
+
+#[test]
+fn wait_timeout_checks_and_rejects_non_volatile() {
+    check_ok(
+        r#"
+mmio Uart0 at 0x1000_0000 {
+    lsr: ro u8 @ 0x05 { tx_empty: bit 5 },
+}
+
+fn try_wait() -> bool {
+    wait Uart0.lsr.tx_empty or 1000 {
+        return false;
+    }
+    return true;
+}
+"#,
+    );
+
+    check_err_code(
+        r#"
+fn bad_timeout() -> bool {
+    let mut ready = false;
+    wait ready or 10 {
+        return false;
+    }
+    return true;
+}
+"#,
+        "E0201",
+    );
+}
+
+#[test]
+fn irq_handler_checks_and_emits_machine_interrupt_attr() {
+    let ir = check_ok(
+        r#"
+mmio Irq at 0x2000_0000 {
+    status: w1c u32 @ 0x00 { timer: bit 0 },
+}
+
+@irq_safe
+fn ack() {
+    Irq.status.timer = true;
+}
+
+@irq
+fn timer_isr() {
+    ack();
+}
+"#,
+    );
+    assert!(ir.contains("\"interrupt\"=\"machine\""));
+    assert!(ir.contains("define dso_local void @timer_isr() #4 align 4"));
+
+    // Calling non-@irq_safe function from @irq rejected
+    check_err_code(
+        r#"
+fn unsafe_helper() {}
+
+@irq
+fn bad_isr() {
+    unsafe_helper();
+}
+"#,
+        "E0303",
+    );
+
+    // @irq with parameter or return value rejected
+    check_err_code(
+        r#"
+@irq
+fn bad_sig(x: u32) {}
+"#,
+        "E0305",
+    );
+}
+
+#[test]
+fn svd_to_mantle_generates_valid_mmio_that_typechecks() {
+    use mantle::svd::svd_to_mantle;
+
+    let sample_svd = r#"
+<device>
+  <peripherals>
+    <peripheral>
+      <name>UART0</name>
+      <baseAddress>0x4000C000</baseAddress>
+      <registers>
+        <register>
+          <name>DR</name>
+          <addressOffset>0x00</addressOffset>
+          <size>32</size>
+          <access>read-write</access>
+        </register>
+        <register>
+          <name>FR</name>
+          <addressOffset>0x18</addressOffset>
+          <size>32</size>
+          <access>read-only</access>
+          <fields>
+            <field>
+              <name>TXFF</name>
+              <bitOffset>5</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MODE</name>
+              <bitRange>[7:6]</bitRange>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>ICR</name>
+          <addressOffset>0x44</addressOffset>
+          <size>32</size>
+          <access>read-write</access>
+          <modifiedWriteValues>oneToClear</modifiedWriteValues>
+          <fields>
+            <field>
+              <name>TXIC</name>
+              <lsb>5</lsb>
+              <msb>5</msb>
+            </field>
+          </fields>
+        </register>
+      </registers>
+    </peripheral>
+    <peripheral derivedFrom="UART0">
+      <name>UART1</name>
+      <baseAddress>0x4000D000</baseAddress>
+    </peripheral>
+  </peripherals>
+</device>
+"#;
+
+    let generated = svd_to_mantle(sample_svd).expect("svd generation failed");
+    assert!(generated.contains("mmio UART0 at 0x4000C000"));
+    assert!(generated.contains("mmio UART1 at 0x4000D000"));
+    assert!(generated.contains("icr: w1c u32 @ 0x44"));
+    assert!(generated.contains("mode: bits 6..=7,"));
+
+    // Feed generated Mantle code plus a caller directly into check_source!
+    let full = format!(
+        "{generated}\nfn test_svd() {{\n    wait !UART0.fr.txff;\n    UART0.dr = 65;\n    UART1.icr.txic = true;\n}}\n"
+    );
+    check_ok(&full);
+}

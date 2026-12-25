@@ -7,13 +7,14 @@ use crate::lexer::{
 
 pub fn parse(src: &str, tokens: &[Token], interner: &mut Interner, diags: &mut Diagnostics) -> Ast {
     let mut ast = Ast::new();
-    parse_into(src, 0, tokens, interner, &mut ast, diags);
+    parse_into(src, 0, ModuleId(0), tokens, interner, &mut ast, diags);
     ast
 }
 
 pub fn parse_into(
     src: &str,
     base_offset: u32,
+    module_id: ModuleId,
     tokens: &[Token],
     interner: &mut Interner,
     ast: &mut Ast,
@@ -22,6 +23,7 @@ pub fn parse_into(
     let mut parser = Parser {
         src,
         base_offset,
+        module_id,
         tokens,
         pos: 0,
         interner,
@@ -34,6 +36,7 @@ pub fn parse_into(
 struct Parser<'a> {
     src: &'a str,
     base_offset: u32,
+    module_id: ModuleId,
     tokens: &'a [Token],
     pos: usize,
     interner: &'a mut Interner,
@@ -162,13 +165,13 @@ impl<'a> Parser<'a> {
                     );
                 }
                 if let Some(decl) = self.parse_mmio() {
-                    self.ast.items.push(Item::Mmio(decl));
+                    self.ast.push_item(self.module_id, Item::Mmio(decl));
                 } else {
                     self.recover_item();
                 }
             } else if self.at(TokenKind::KwFn) {
                 if let Some(decl) = self.parse_fn(attrs) {
-                    self.ast.items.push(Item::Fn(decl));
+                    self.ast.push_item(self.module_id, Item::Fn(decl));
                 } else {
                     self.recover_item();
                 }
@@ -181,13 +184,13 @@ impl<'a> Parser<'a> {
                     );
                 }
                 if let Some(decl) = self.parse_const() {
-                    self.ast.items.push(Item::Const(decl));
+                    self.ast.push_item(self.module_id, Item::Const(decl));
                 } else {
                     self.recover_item();
                 }
             } else if self.at(TokenKind::KwStruct) {
                 if let Some(decl) = self.parse_struct(attrs) {
-                    self.ast.items.push(Item::Struct(decl));
+                    self.ast.push_item(self.module_id, Item::Struct(decl));
                 } else {
                     self.recover_item();
                 }
@@ -200,7 +203,7 @@ impl<'a> Parser<'a> {
                     );
                 }
                 if let Some(decl) = self.parse_enum() {
-                    self.ast.items.push(Item::Enum(decl));
+                    self.ast.push_item(self.module_id, Item::Enum(decl));
                 } else {
                     self.recover_item();
                 }
@@ -213,7 +216,7 @@ impl<'a> Parser<'a> {
                     );
                 }
                 if let Some(decl) = self.parse_import() {
-                    self.ast.items.push(Item::Import(decl));
+                    self.ast.push_item(self.module_id, Item::Import(decl));
                 } else {
                     self.recover_item();
                 }
@@ -257,6 +260,7 @@ impl<'a> Parser<'a> {
         let kind = match name {
             "entry" => AttrKind::Entry,
             "naked" => AttrKind::Naked,
+            "irq" => AttrKind::Irq,
             "no_fp" => AttrKind::NoFp,
             "irq_safe" => AttrKind::IrqSafe,
             "no_alloc" => AttrKind::NoAlloc,
@@ -621,6 +625,15 @@ impl<'a> Parser<'a> {
 
     fn parse_import(&mut self) -> Option<ImportDecl> {
         let kw = self.expect(TokenKind::KwImport, "'import'")?;
+        let alias = if self.at(TokenKind::Ident) {
+            let (sym, sym_span) = self.expect_ident("import namespace alias")?;
+            if !self.expect_contextual("from") {
+                return None;
+            }
+            Some((sym, sym_span))
+        } else {
+            None
+        };
         let p_tok = self.expect(
             TokenKind::StrLit,
             "relative file path string (e.g. \"drivers/uart.mantle\")",
@@ -640,6 +653,7 @@ impl<'a> Parser<'a> {
         }
         let semi = self.expect(TokenKind::Semi, "';'")?;
         Some(ImportDecl {
+            alias,
             path,
             path_span: p_tok.span,
             span: kw.span.merge(semi.span),
@@ -737,7 +751,20 @@ impl<'a> Parser<'a> {
             TokenKind::Ident => {
                 self.bump();
                 let sym = self.interner.intern(self.slice(tok));
-                Some(self.ast.alloc_type(TypeKind::Named(sym), tok.span))
+                if self.eat(TokenKind::Dot).is_some() {
+                    let (name, name_span) = self.expect_ident("type name")?;
+                    Some(self.ast.alloc_type(
+                        TypeKind::Qualified {
+                            ns: sym,
+                            ns_span: tok.span,
+                            name,
+                            name_span,
+                        },
+                        tok.span.merge(name_span),
+                    ))
+                } else {
+                    Some(self.ast.alloc_type(TypeKind::Named(sym), tok.span))
+                }
             }
             _ => {
                 self.diags.error(
@@ -871,11 +898,27 @@ impl<'a> Parser<'a> {
     fn parse_wait_stmt(&mut self) -> Option<StmtId> {
         let kw = self.expect(TokenKind::KwWait, "'wait'")?;
         let cond = self.parse_expr()?;
-        let semi = self.expect(TokenKind::Semi, "';'")?;
-        Some(
-            self.ast
-                .alloc_stmt(StmtKind::Wait { cond }, kw.span.merge(semi.span)),
-        )
+        if self.at(TokenKind::Ident) && self.cur_text() == "or" {
+            self.bump();
+            let limit = self.parse_expr()?;
+            let (on_timeout, end_span) = self.parse_block()?;
+            Some(self.ast.alloc_stmt(
+                StmtKind::Wait {
+                    cond,
+                    timeout: Some((limit, on_timeout)),
+                },
+                kw.span.merge(end_span),
+            ))
+        } else {
+            let semi = self.expect(TokenKind::Semi, "';' or 'or'")?;
+            Some(self.ast.alloc_stmt(
+                StmtKind::Wait {
+                    cond,
+                    timeout: None,
+                },
+                kw.span.merge(semi.span),
+            ))
+        }
     }
 
     fn parse_if_stmt(&mut self) -> Option<StmtId> {
@@ -1041,7 +1084,74 @@ impl<'a> Parser<'a> {
         loop {
             if self.eat(TokenKind::Dot).is_some() {
                 let (field, field_span) = self.expect_ident("field name")?;
-                let span = self.ast.expr(expr).span.merge(field_span);
+                let base_node = self.ast.expr(expr).clone();
+                if let ExprKind::Ident(ns_sym) = base_node.kind {
+                    if self.eat(TokenKind::LParen).is_some() {
+                        let mut args = Vec::new();
+                        while !self.at(TokenKind::RParen) && !self.at_eof() {
+                            args.push(self.parse_expr()?);
+                            if self.eat(TokenKind::Comma).is_none() {
+                                break;
+                            }
+                        }
+                        let rp = self.expect(TokenKind::RParen, "')'")?;
+                        expr = self.ast.alloc_expr(
+                            ExprKind::NsCall {
+                                ns: ns_sym,
+                                ns_span: base_node.span,
+                                callee: field,
+                                callee_span: field_span,
+                                args,
+                            },
+                            base_node.span.merge(rp.span),
+                        );
+                        continue;
+                    }
+                    if self.eat(TokenKind::ColonColon).is_some() {
+                        let (member, member_span) = self.expect_ident("variant name")?;
+                        expr = self.ast.alloc_expr(
+                            ExprKind::Path {
+                                ns: Some((ns_sym, base_node.span)),
+                                base: field,
+                                base_span: field_span,
+                                member,
+                                member_span,
+                            },
+                            base_node.span.merge(member_span),
+                        );
+                        continue;
+                    }
+                    if self.at(TokenKind::LBrace)
+                        && (self.peek(1).kind == TokenKind::RBrace
+                            || (self.peek(1).kind == TokenKind::Ident
+                                && self.peek(2).kind == TokenKind::Colon))
+                    {
+                        self.bump();
+                        let mut fields = Vec::new();
+                        while !self.at(TokenKind::RBrace) && !self.at_eof() {
+                            let (f_name, f_span) = self.expect_ident("field name")?;
+                            self.expect(TokenKind::Colon, "':'")?;
+                            let val = self.parse_expr()?;
+                            fields.push((f_name, f_span, val));
+                            if self.eat(TokenKind::Comma).is_none() && !self.at(TokenKind::RBrace) {
+                                self.expect(TokenKind::Comma, "',' or '}'");
+                                break;
+                            }
+                        }
+                        let rb = self.expect(TokenKind::RBrace, "'}'")?;
+                        expr = self.ast.alloc_expr(
+                            ExprKind::StructLit {
+                                ns: Some((ns_sym, base_node.span)),
+                                name: field,
+                                name_span: field_span,
+                                fields,
+                            },
+                            base_node.span.merge(rb.span),
+                        );
+                        continue;
+                    }
+                }
+                let span = base_node.span.merge(field_span);
                 expr = self.ast.alloc_expr(
                     ExprKind::Field {
                         base: expr,
@@ -1112,6 +1222,7 @@ impl<'a> Parser<'a> {
                     let (member, member_span) = self.expect_ident("variant name")?;
                     Some(self.ast.alloc_expr(
                         ExprKind::Path {
+                            ns: None,
                             base: sym,
                             base_span: tok.span,
                             member,
@@ -1157,6 +1268,7 @@ impl<'a> Parser<'a> {
                     let rb = self.expect(TokenKind::RBrace, "'}'")?;
                     Some(self.ast.alloc_expr(
                         ExprKind::StructLit {
+                            ns: None,
                             name: sym,
                             name_span: tok.span,
                             fields,

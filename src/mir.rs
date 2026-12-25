@@ -195,22 +195,34 @@ pub fn lower(ast: &Ast, checked: &CheckedProgram, interner: &Interner) -> MirPro
     let mut rodata = Vec::new();
     let mut functions = Vec::new();
 
-    for item in &ast.items {
+    for (item_idx, item) in ast.items.iter().enumerate() {
         if let Item::Fn(f) = item {
-            let sig = &checked.fn_sigs[&f.name];
+            let fn_id = checked.item_fn_ids[&item_idx];
+            let sig = &checked.fn_sigs[fn_id];
             let builder = FnBuilder::new(ast, checked, interner, &mut rodata, f, sig);
             let func = builder.build();
             functions.push(func);
         }
     }
 
+    let mut seen_struct_names: HashMap<String, usize> = HashMap::new();
     let structs: Vec<MirStruct> = checked
         .structs
         .iter()
-        .map(|s| MirStruct {
-            name: interner.resolve(s.name).to_owned(),
-            packed: s.packed,
-            fields: s.fields.iter().map(|(_, t)| t.clone()).collect(),
+        .map(|s| {
+            let base = interner.resolve(s.name).to_owned();
+            let count = seen_struct_names.entry(base.clone()).or_insert(0);
+            let unique_name = if *count == 0 {
+                base
+            } else {
+                format!("{base}_{count}")
+            };
+            *count += 1;
+            MirStruct {
+                name: unique_name,
+                packed: s.packed,
+                fields: s.fields.iter().map(|(_, t)| t.clone()).collect(),
+            }
         })
         .collect();
     let enums: Vec<MirEnum> = checked
@@ -222,7 +234,9 @@ pub fn lower(ast: &Ast, checked: &CheckedProgram, interner: &Interner) -> MirPro
         })
         .collect();
 
-    let entry_fn = checked.entry_fn.map(|s| interner.resolve(s).to_owned());
+    let entry_fn = checked
+        .entry_fn
+        .map(|fid| checked.fn_sigs[fid].link_name.clone());
     MirProgram {
         structs,
         enums,
@@ -270,7 +284,7 @@ impl<'a> FnBuilder<'a> {
             interner,
             rodata,
             decl,
-            name: interner.resolve(decl.name).to_owned(),
+            name: sig.link_name.clone(),
             ret_ty: sig.ret_ty.clone(),
             meta: sig.meta.clone(),
             params: Vec::new(),
@@ -552,11 +566,14 @@ impl<'a> FnBuilder<'a> {
                 }
             }
             StmtKind::Expr(e) => {
-                if let ExprKind::Call { callee, args, .. } = &self.ast.expr(*e).kind {
-                    let sig = &self.checked.fn_sigs[callee];
+                if let ExprKind::Call { args, .. } | ExprKind::NsCall { args, .. } =
+                    &self.ast.expr(*e).kind
+                {
+                    let fn_id = self.checked.call_targets[e];
+                    let sig = &self.checked.fn_sigs[fn_id];
                     let lowered_args: Vec<Operand> =
                         args.iter().map(|&a| self.lower_expr(a)).collect();
-                    let callee_name = self.interner.resolve(*callee).to_owned();
+                    let callee_name = sig.link_name.clone();
                     if sig.ret_ty == Ty::Unit || sig.ret_ty == Ty::Never {
                         self.push_stmt(MirStmt::CallVoid {
                             callee: callee_name,
@@ -574,20 +591,85 @@ impl<'a> FnBuilder<'a> {
                 let val = opt.map(|e| self.lower_expr(e));
                 self.terminate(Terminator::Return(val));
             }
-            StmtKind::Wait { cond } => {
-                let hdr_bb = self.new_block();
-                let done_bb = self.new_block();
-                self.terminate(Terminator::Goto(hdr_bb));
+            StmtKind::Wait { cond, timeout } => {
+                if let Some((limit, on_timeout)) = timeout {
+                    let lim_op = self.lower_expr(*limit);
+                    let rem_local = self.alloc_local(Ty::U64);
+                    self.push_stmt(MirStmt::Assign(rem_local, Rvalue::Use(lim_op)));
 
-                self.switch_to(hdr_bb);
-                let c = self.lower_expr(*cond);
-                self.terminate(Terminator::Branch {
-                    cond: c,
-                    then_bb: done_bb,
-                    else_bb: hdr_bb,
-                });
+                    let hdr_bb = self.new_block();
+                    let step_bb = self.new_block();
+                    let dec_bb = self.new_block();
+                    let timeout_bb = self.new_block();
+                    let done_bb = self.new_block();
+                    self.terminate(Terminator::Goto(hdr_bb));
 
-                self.switch_to(done_bb);
+                    self.switch_to(hdr_bb);
+                    let c = self.lower_expr(*cond);
+                    self.terminate(Terminator::Branch {
+                        cond: c,
+                        then_bb: done_bb,
+                        else_bb: step_bb,
+                    });
+
+                    self.switch_to(step_bb);
+                    let is_zero = self.alloc_local(Ty::Bool);
+                    self.push_stmt(MirStmt::Assign(
+                        is_zero,
+                        Rvalue::Binary {
+                            op: BinaryOp::Eq,
+                            lhs: Operand::Local(rem_local, Ty::U64),
+                            rhs: Operand::IntConst(0, Ty::U64),
+                            ty: Ty::Bool,
+                        },
+                    ));
+                    self.terminate(Terminator::Branch {
+                        cond: Operand::Local(is_zero, Ty::Bool),
+                        then_bb: timeout_bb,
+                        else_bb: dec_bb,
+                    });
+
+                    self.switch_to(dec_bb);
+                    let next_rem = self.alloc_local(Ty::U64);
+                    self.push_stmt(MirStmt::Assign(
+                        next_rem,
+                        Rvalue::Binary {
+                            op: BinaryOp::Sub,
+                            lhs: Operand::Local(rem_local, Ty::U64),
+                            rhs: Operand::IntConst(1, Ty::U64),
+                            ty: Ty::U64,
+                        },
+                    ));
+                    self.push_stmt(MirStmt::Assign(
+                        rem_local,
+                        Rvalue::Use(Operand::Local(next_rem, Ty::U64)),
+                    ));
+                    self.terminate(Terminator::Goto(hdr_bb));
+
+                    self.switch_to(timeout_bb);
+                    self.scopes.push(HashMap::new());
+                    self.lower_stmts(on_timeout);
+                    self.scopes.pop();
+                    if !self.cur_terminated {
+                        self.terminate(Terminator::Goto(done_bb));
+                    }
+
+                    self.switch_to(done_bb);
+                } else {
+                    let hdr_bb = self.new_block();
+                    let done_bb = self.new_block();
+                    self.terminate(Terminator::Goto(hdr_bb));
+
+                    self.switch_to(hdr_bb);
+                    let c = self.lower_expr(*cond);
+                    self.terminate(Terminator::Branch {
+                        cond: c,
+                        then_bb: done_bb,
+                        else_bb: hdr_bb,
+                    });
+
+                    self.switch_to(done_bb);
+                }
             }
             StmtKind::If {
                 cond,
@@ -951,9 +1033,10 @@ impl<'a> FnBuilder<'a> {
                 }
                 Operand::Local(lid, ty)
             }
-            ExprKind::Call { callee, args, .. } => {
+            ExprKind::Call { args, .. } | ExprKind::NsCall { args, .. } => {
+                let fn_id = self.checked.call_targets[&id];
+                let callee_name = self.checked.fn_sigs[fn_id].link_name.clone();
                 let lowered_args: Vec<Operand> = args.iter().map(|&a| self.lower_expr(a)).collect();
-                let callee_name = self.interner.resolve(*callee).to_owned();
                 if ty == Ty::Unit || ty == Ty::Never {
                     self.push_stmt(MirStmt::CallVoid {
                         callee: callee_name,

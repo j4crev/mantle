@@ -1,15 +1,16 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::ast::{Ast, Item};
+use crate::ast::{Ast, Item, ModuleId, ModuleImport};
 use crate::codegen_llvm::emit_llvm_ir;
 use crate::diag::{Diagnostics, FileMap};
 use crate::intern::Interner;
 use crate::layout::BoardProfile;
 use crate::lexer::{lex, lex_with_offset};
 use crate::mir::{MirProgram, lower};
+use crate::objfmt::{OutputFormat, elf_to_bin, elf_to_ihex};
 use crate::parser::{parse, parse_into};
 use crate::sema::check;
 use crate::stack_audit::{ElfAuditReport, audit_elf64};
@@ -44,6 +45,7 @@ impl OptLevel {
 pub struct CompileOptions {
     pub board: BoardProfile,
     pub opt: OptLevel,
+    pub format: OutputFormat,
     pub emit_ll: bool,
     pub emit_ld: bool,
     pub output: Option<PathBuf>,
@@ -56,6 +58,7 @@ impl Default for CompileOptions {
         Self {
             board: BoardProfile::riscv64_qemu_virt(),
             opt: OptLevel::O2,
+            format: OutputFormat::Elf,
             emit_ll: false,
             emit_ld: false,
             output: None,
@@ -74,6 +77,8 @@ pub struct CheckOutput {
 #[derive(Debug)]
 pub struct BuildOutput {
     pub elf_path: PathBuf,
+    pub artifact_path: PathBuf,
+    pub artifact_bytes: usize,
     pub ll_path: PathBuf,
     pub ld_path: PathBuf,
     pub elf_bytes: usize,
@@ -101,7 +106,7 @@ pub fn check_source(
     }
 
     let mir = lower(&ast, &checked, &interner);
-    let llvm_ir = emit_llvm_ir(&mir, board.target_triple);
+    let llvm_ir = emit_llvm_ir(&mir, board.target_triple, board.ptr_bits);
     let _ = filename;
     Ok(CheckOutput { mir, llvm_ir })
 }
@@ -111,10 +116,11 @@ pub fn check_file(path: &Path, board: &BoardProfile) -> Result<CheckOutput, Stri
     let mut diags = Diagnostics::new();
     let mut interner = Interner::new();
     let mut ast = Ast::new();
-    let mut loaded: HashSet<PathBuf> = HashSet::new();
+    let mut loaded: HashMap<PathBuf, ModuleId> = HashMap::new();
 
     load_module_recursive(
         path,
+        true,
         &mut files,
         &mut interner,
         &mut ast,
@@ -132,47 +138,67 @@ pub fn check_file(path: &Path, board: &BoardProfile) -> Result<CheckOutput, Stri
     }
 
     let mir = lower(&ast, &checked, &interner);
-    let llvm_ir = emit_llvm_ir(&mir, board.target_triple);
+    let llvm_ir = emit_llvm_ir(&mir, board.target_triple, board.ptr_bits);
     Ok(CheckOutput { mir, llvm_ir })
 }
 
 fn load_module_recursive(
     path: &Path,
+    is_root: bool,
     files: &mut FileMap,
     interner: &mut Interner,
     ast: &mut Ast,
     diags: &mut Diagnostics,
-    loaded: &mut HashSet<PathBuf>,
-) -> Result<(), String> {
+    loaded: &mut HashMap<PathBuf, ModuleId>,
+) -> Result<ModuleId, String> {
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if !loaded.insert(canonical) {
-        return Ok(());
+    if let Some(&existing) = loaded.get(&canonical) {
+        return Ok(existing);
     }
+
+    let mod_name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mod")
+        .to_owned();
+    let mod_id = if is_root {
+        ast.module_names[0] = mod_name;
+        ModuleId(0)
+    } else {
+        ast.add_module(mod_name)
+    };
+    loaded.insert(canonical, mod_id);
 
     let src = fs::read_to_string(path)
         .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
     let base_offset = files.add_file(path.display().to_string(), src.clone());
     let tokens = lex_with_offset(&src, base_offset, diags);
     let prev_items = ast.items.len();
-    parse_into(&src, base_offset, &tokens, interner, ast, diags);
+    parse_into(&src, base_offset, mod_id, &tokens, interner, ast, diags);
 
-    // Discover any explicit `import "rel/path.mantle";` items in this file.
+    // Discover any explicit `import [alias from] "rel/path.mantle";` items in this file.
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let imports: Vec<(String, crate::diag::Span)> = ast.items[prev_items..]
+    let imports: Vec<_> = ast.items[prev_items..]
         .iter()
         .filter_map(|item| match item {
-            Item::Import(imp) => Some((imp.path.clone(), imp.path_span)),
+            Item::Import(imp) => Some((imp.alias, imp.path.clone(), imp.path_span)),
             _ => None,
         })
         .collect();
 
-    for (rel_path, imp_span) in imports {
+    for (alias, rel_path, imp_span) in imports {
         let target = dir.join(&rel_path);
         if target.is_file() {
-            load_module_recursive(&target, files, interner, ast, diags, loaded)?;
+            let target_id =
+                load_module_recursive(&target, false, files, interner, ast, diags, loaded)?;
+            ast.module_imports[mod_id.0 as usize].push(ModuleImport {
+                alias: alias.map(|(s, _)| s),
+                alias_span: alias.map(|(_, sp)| sp),
+                target: target_id,
+            });
         } else {
             diags.error(
                 "E0080",
@@ -186,7 +212,7 @@ fn load_module_recursive(
         }
     }
 
-    Ok(())
+    Ok(mod_id)
 }
 
 pub fn build_file(path: &Path, opts: &CompileOptions) -> Result<BuildOutput, String> {
@@ -206,10 +232,13 @@ pub fn build_file(path: &Path, opts: &CompileOptions) -> Result<BuildOutput, Str
 
     let ll_path = opts.build_dir.join(format!("{stem}.ll"));
     let obj_path = opts.build_dir.join(format!("{stem}.o"));
-    let elf_path = opts
-        .output
-        .clone()
-        .unwrap_or_else(|| opts.build_dir.join(format!("{stem}.elf")));
+    let elf_path = if opts.format == OutputFormat::Elf {
+        opts.output
+            .clone()
+            .unwrap_or_else(|| opts.build_dir.join(format!("{stem}.elf")))
+    } else {
+        opts.build_dir.join(format!("{stem}.elf"))
+    };
 
     fs::write(&ll_path, &checked.llvm_ir)
         .map_err(|e| format!("failed to write '{}': {e}", ll_path.display()))?;
@@ -234,11 +263,21 @@ pub fn build_file(path: &Path, opts: &CompileOptions) -> Result<BuildOutput, Str
     }
 
     // Step 1: Compile LLVM IR (.ll) -> ELF object (.o) via clang
-    let clang_out = Command::new("clang")
-        .arg(format!("--target={}", opts.board.target_triple))
-        .arg(format!("-march={}", opts.board.march))
-        .arg(format!("-mabi={}", opts.board.mabi))
-        .arg(format!("-mcmodel={}", opts.board.mcmodel))
+    let mut clang_cmd = Command::new("clang");
+    clang_cmd.arg(format!("--target={}", opts.board.target_triple));
+    if let Some(march) = opts.board.march {
+        clang_cmd.arg(format!("-march={march}"));
+    }
+    if let Some(mcpu) = opts.board.mcpu {
+        clang_cmd.arg(format!("-mcpu={mcpu}"));
+    }
+    if let Some(mabi) = opts.board.mabi {
+        clang_cmd.arg(format!("-mabi={mabi}"));
+    }
+    if let Some(mcmodel) = opts.board.mcmodel {
+        clang_cmd.arg(format!("-mcmodel={mcmodel}"));
+    }
+    let clang_out = clang_cmd
         .arg(opts.opt.flag())
         .arg("-ffreestanding")
         .arg("-fno-builtin")
@@ -282,13 +321,54 @@ pub fn build_file(path: &Path, opts: &CompileOptions) -> Result<BuildOutput, Str
         return Err(format!("ld.lld linking failed:\n{stderr}"));
     }
 
-    // Step 3: Post-link ELF64 audit (zero hidden runtime calls + exact .stack_sizes budget)
+    // Step 3: Post-link ELF audit (zero hidden runtime calls + exact .stack_sizes budget)
     let elf_data = fs::read(&elf_path)
         .map_err(|e| format!("failed to read linked ELF '{}': {e}", elf_path.display()))?;
     let audit = audit_elf64(&elf_data, &checked.mir, opts.board.stack_size)?;
 
+    // Step 4: Emit requested output format (`elf`, `bin`, or `hex`)
+    let (artifact_path, artifact_bytes) = match opts.format {
+        OutputFormat::Elf => (elf_path.clone(), elf_data.len()),
+        OutputFormat::Bin => {
+            let out_path = opts
+                .output
+                .clone()
+                .unwrap_or_else(|| opts.build_dir.join(format!("{stem}.bin")));
+            if let Some(parent) = out_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create '{}': {e}", parent.display()))?;
+            }
+            let bin = elf_to_bin(&elf_data)?;
+            let len = bin.len();
+            fs::write(&out_path, bin)
+                .map_err(|e| format!("failed to write '{}': {e}", out_path.display()))?;
+            (out_path, len)
+        }
+        OutputFormat::Hex => {
+            let out_path = opts
+                .output
+                .clone()
+                .unwrap_or_else(|| opts.build_dir.join(format!("{stem}.hex")));
+            if let Some(parent) = out_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create '{}': {e}", parent.display()))?;
+            }
+            let hex = elf_to_ihex(&elf_data)?;
+            let len = hex.len();
+            fs::write(&out_path, hex)
+                .map_err(|e| format!("failed to write '{}': {e}", out_path.display()))?;
+            (out_path, len)
+        }
+    };
+
     Ok(BuildOutput {
         elf_path,
+        artifact_path,
+        artifact_bytes,
         ll_path,
         ld_path,
         elf_bytes: elf_data.len(),

@@ -43,6 +43,8 @@ pub enum Ty {
         block: usize,
         reg: usize,
     },
+    /// Sentinel type for a namespaced import alias (`import uart from "...";`).
+    Module(ModuleId),
     Error,
 }
 
@@ -122,6 +124,7 @@ impl Ty {
             Ty::IntLit => "{integer}".into(),
             Ty::MmioBlock(_) => "{mmio}".into(),
             Ty::MmioRegRef { .. } => "{mmio_reg}".into(),
+            Ty::Module(_) => "{module}".into(),
             Ty::Error => "{error}".into(),
         }
     }
@@ -138,6 +141,7 @@ pub struct Effects {
 pub struct FnEffects {
     pub is_entry: bool,
     pub is_naked: bool,
+    pub is_irq: bool,
     pub is_no_mangle: bool,
     pub allow_recursion: bool,
     pub recursion_max_depth: Option<u64>,
@@ -171,7 +175,10 @@ pub struct ResolvedMmio {
 
 #[derive(Debug, Clone)]
 pub struct FnSig {
+    pub id: usize,
+    pub module: ModuleId,
     pub name: SymbolId,
+    pub link_name: String,
     pub params: Vec<(SymbolId, Ty)>,
     pub ret_ty: Ty,
     pub meta: FnEffects,
@@ -252,12 +259,14 @@ pub struct CheckedProgram {
     pub mmio_blocks: Vec<ResolvedMmio>,
     pub structs: Vec<ResolvedStruct>,
     pub enums: Vec<ResolvedEnum>,
-    pub fn_sigs: HashMap<SymbolId, FnSig>,
-    pub entry_fn: Option<SymbolId>,
+    pub fn_sigs: Vec<FnSig>,
+    pub item_fn_ids: HashMap<usize, usize>,
+    pub call_targets: HashMap<ExprId, usize>,
+    pub entry_fn: Option<usize>,
     pub expr_types: Vec<Ty>,
     pub expr_res: Vec<ExprResolution>,
     pub assign_targets: HashMap<StmtId, AssignTarget>,
-    pub call_graph: HashMap<SymbolId, Vec<(SymbolId, Span)>>,
+    pub call_graph: HashMap<usize, Vec<(usize, Span)>>,
 }
 
 pub fn check(ast: &Ast, interner: &Interner, diags: &mut Diagnostics) -> CheckedProgram {
@@ -266,13 +275,16 @@ pub fn check(ast: &Ast, interner: &Interner, diags: &mut Diagnostics) -> Checked
         interner,
         diags,
         mmio_blocks: Vec::new(),
-        mmio_by_name: HashMap::new(),
+        mmio_by_mod: HashMap::new(),
         structs: Vec::new(),
-        struct_by_name: HashMap::new(),
+        struct_by_mod: HashMap::new(),
         enums: Vec::new(),
-        enum_by_name: HashMap::new(),
-        fn_sigs: HashMap::new(),
-        consts: HashMap::new(),
+        enum_by_mod: HashMap::new(),
+        fn_sigs: Vec::new(),
+        fn_by_mod: HashMap::new(),
+        item_fn_ids: HashMap::new(),
+        call_targets: HashMap::new(),
+        consts_by_mod: HashMap::new(),
         entry_fn: None,
         expr_types: vec![Ty::Error; ast.exprs.len()],
         expr_res: vec![ExprResolution::None; ast.exprs.len()],
@@ -282,6 +294,7 @@ pub fn check(ast: &Ast, interner: &Interner, diags: &mut Diagnostics) -> Checked
         fn_reads_volatile: HashMap::new(),
         wait_checks: Vec::new(),
         scopes: Vec::new(),
+        current_mod: ModuleId(0),
         current_fn: None,
         loop_depth: 0,
     };
@@ -296,6 +309,8 @@ pub fn check(ast: &Ast, interner: &Interner, diags: &mut Diagnostics) -> Checked
         structs: checker.structs,
         enums: checker.enums,
         fn_sigs: checker.fn_sigs,
+        item_fn_ids: checker.item_fn_ids,
+        call_targets: checker.call_targets,
         entry_fn: checker.entry_fn,
         expr_types: checker.expr_types,
         expr_res: checker.expr_res,
@@ -314,34 +329,134 @@ struct Checker<'a> {
     interner: &'a Interner,
     diags: &'a mut Diagnostics,
     mmio_blocks: Vec<ResolvedMmio>,
-    mmio_by_name: HashMap<SymbolId, usize>,
+    mmio_by_mod: HashMap<(ModuleId, SymbolId), usize>,
     structs: Vec<ResolvedStruct>,
-    struct_by_name: HashMap<SymbolId, usize>,
+    struct_by_mod: HashMap<(ModuleId, SymbolId), usize>,
     enums: Vec<ResolvedEnum>,
-    enum_by_name: HashMap<SymbolId, usize>,
-    fn_sigs: HashMap<SymbolId, FnSig>,
-    consts: HashMap<SymbolId, (Ty, u128)>,
-    entry_fn: Option<SymbolId>,
+    enum_by_mod: HashMap<(ModuleId, SymbolId), usize>,
+    fn_sigs: Vec<FnSig>,
+    fn_by_mod: HashMap<(ModuleId, SymbolId), usize>,
+    item_fn_ids: HashMap<usize, usize>,
+    call_targets: HashMap<ExprId, usize>,
+    consts_by_mod: HashMap<(ModuleId, SymbolId), (Ty, u128)>,
+    entry_fn: Option<usize>,
     expr_types: Vec<Ty>,
     expr_res: Vec<ExprResolution>,
     expr_volatile: Vec<bool>,
     assign_targets: HashMap<StmtId, AssignTarget>,
-    call_graph: HashMap<SymbolId, Vec<(SymbolId, Span)>>,
-    fn_reads_volatile: HashMap<SymbolId, bool>,
+    call_graph: HashMap<usize, Vec<(usize, Span)>>,
+    fn_reads_volatile: HashMap<usize, bool>,
     wait_checks: Vec<(ExprId, Span)>,
     scopes: Vec<HashMap<SymbolId, VarInfo>>,
-    current_fn: Option<SymbolId>,
+    current_mod: ModuleId,
+    current_fn: Option<usize>,
     loop_depth: usize,
 }
 
 impl<'a> Checker<'a> {
+    fn item_mod(&self, idx: usize) -> ModuleId {
+        self.ast
+            .item_modules
+            .get(idx)
+            .copied()
+            .unwrap_or(ModuleId(0))
+    }
+
+    fn resolve_ns_alias(&self, ns: SymbolId) -> Option<ModuleId> {
+        let imports = self.ast.module_imports.get(self.current_mod.0 as usize)?;
+        for imp in imports {
+            if imp.alias == Some(ns) {
+                return Some(imp.target);
+            }
+        }
+        None
+    }
+
+    fn visible_modules(&self) -> Vec<ModuleId> {
+        let mut out = vec![self.current_mod];
+        let mut idx = 0;
+        while idx < out.len() {
+            let m = out[idx];
+            idx += 1;
+            if let Some(imports) = self.ast.module_imports.get(m.0 as usize) {
+                for imp in imports {
+                    if imp.alias.is_none() && !out.contains(&imp.target) {
+                        out.push(imp.target);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn lookup_mmio(&self, target_mod: Option<ModuleId>, sym: SymbolId) -> Option<usize> {
+        if let Some(m) = target_mod {
+            return self.mmio_by_mod.get(&(m, sym)).copied();
+        }
+        for m in self.visible_modules() {
+            if let Some(&idx) = self.mmio_by_mod.get(&(m, sym)) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    fn lookup_const(&self, target_mod: Option<ModuleId>, sym: SymbolId) -> Option<(Ty, u128)> {
+        if let Some(m) = target_mod {
+            return self.consts_by_mod.get(&(m, sym)).cloned();
+        }
+        for m in self.visible_modules() {
+            if let Some(v) = self.consts_by_mod.get(&(m, sym)) {
+                return Some(v.clone());
+            }
+        }
+        None
+    }
+
+    fn lookup_struct(&self, target_mod: Option<ModuleId>, sym: SymbolId) -> Option<usize> {
+        if let Some(m) = target_mod {
+            return self.struct_by_mod.get(&(m, sym)).copied();
+        }
+        for m in self.visible_modules() {
+            if let Some(&idx) = self.struct_by_mod.get(&(m, sym)) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    fn lookup_enum(&self, target_mod: Option<ModuleId>, sym: SymbolId) -> Option<usize> {
+        if let Some(m) = target_mod {
+            return self.enum_by_mod.get(&(m, sym)).copied();
+        }
+        for m in self.visible_modules() {
+            if let Some(&idx) = self.enum_by_mod.get(&(m, sym)) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    fn lookup_fn(&self, target_mod: Option<ModuleId>, sym: SymbolId) -> Option<usize> {
+        if let Some(m) = target_mod {
+            return self.fn_by_mod.get(&(m, sym)).copied();
+        }
+        for m in self.visible_modules() {
+            if let Some(&idx) = self.fn_by_mod.get(&(m, sym)) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
     fn collect_items(&mut self) {
-        // Pass 1: register struct & enum names so fields and function signatures can reference them.
-        for item in &self.ast.items {
+        // Pass 1: register struct & enum names per module so fields and function signatures can reference them.
+        for (item_idx, item) in self.ast.items.iter().enumerate() {
+            let m = self.item_mod(item_idx);
             match item {
                 Item::Struct(s) => {
-                    if self.struct_by_name.contains_key(&s.name)
-                        || self.enum_by_name.contains_key(&s.name)
+                    if self.struct_by_mod.contains_key(&(m, s.name))
+                        || self.enum_by_mod.contains_key(&(m, s.name))
                     {
                         self.diags.error(
                             "E0033",
@@ -351,7 +466,7 @@ impl<'a> Checker<'a> {
                     } else {
                         let idx = self.structs.len();
                         let packed = s.attrs.iter().any(|a| matches!(a.kind, AttrKind::Packed));
-                        self.struct_by_name.insert(s.name, idx);
+                        self.struct_by_mod.insert((m, s.name), idx);
                         self.structs.push(ResolvedStruct {
                             name: s.name,
                             packed,
@@ -361,8 +476,8 @@ impl<'a> Checker<'a> {
                     }
                 }
                 Item::Enum(e) => {
-                    if self.struct_by_name.contains_key(&e.name)
-                        || self.enum_by_name.contains_key(&e.name)
+                    if self.struct_by_mod.contains_key(&(m, e.name))
+                        || self.enum_by_mod.contains_key(&(m, e.name))
                     {
                         self.diags.error(
                             "E0033",
@@ -371,7 +486,7 @@ impl<'a> Checker<'a> {
                         );
                     } else {
                         let idx = self.enums.len();
-                        self.enum_by_name.insert(e.name, idx);
+                        self.enum_by_mod.insert((m, e.name), idx);
                         self.enums.push(ResolvedEnum {
                             name: e.name,
                             backing_ty: Ty::U8,
@@ -384,20 +499,22 @@ impl<'a> Checker<'a> {
         }
 
         // Pass 2: resolve struct fields, enum variants, mmio, consts, and fn signatures.
-        for item in &self.ast.items {
+        for (item_idx, item) in self.ast.items.iter().enumerate() {
+            let m = self.item_mod(item_idx);
+            self.current_mod = m;
             match item {
-                Item::Struct(s) => self.collect_struct(s),
-                Item::Enum(e) => self.collect_enum(e),
-                Item::Mmio(m) => self.collect_mmio(m),
-                Item::Const(c) => self.collect_const(c),
-                Item::Fn(f) => self.collect_fn(f),
+                Item::Struct(s) => self.collect_struct(m, s),
+                Item::Enum(e) => self.collect_enum(m, e),
+                Item::Mmio(mm) => self.collect_mmio(m, mm),
+                Item::Const(c) => self.collect_const(m, c),
+                Item::Fn(f) => self.collect_fn(item_idx, m, f),
                 Item::Import(_) => {}
             }
         }
     }
 
-    fn collect_struct(&mut self, s: &StructDecl) {
-        let Some(&idx) = self.struct_by_name.get(&s.name) else {
+    fn collect_struct(&mut self, m: ModuleId, s: &StructDecl) {
+        let Some(&idx) = self.struct_by_mod.get(&(m, s.name)) else {
             return;
         };
         let mut fields = Vec::with_capacity(s.fields.len());
@@ -424,8 +541,8 @@ impl<'a> Checker<'a> {
         self.structs[idx].field_index = field_index;
     }
 
-    fn collect_enum(&mut self, e: &EnumDecl) {
-        let Some(&idx) = self.enum_by_name.get(&e.name) else {
+    fn collect_enum(&mut self, m: ModuleId, e: &EnumDecl) {
+        let Some(&idx) = self.enum_by_mod.get(&(m, e.name)) else {
             return;
         };
         let backing_ty = self.resolve_type(e.backing_ty);
@@ -476,8 +593,8 @@ impl<'a> Checker<'a> {
         self.enums[idx].variants = variants;
     }
 
-    fn collect_mmio(&mut self, m: &MmioDecl) {
-        if self.mmio_by_name.contains_key(&m.name) {
+    fn collect_mmio(&mut self, mod_id: ModuleId, m: &MmioDecl) {
+        if self.mmio_by_mod.contains_key(&(mod_id, m.name)) {
             self.diags.error(
                 "E0100",
                 m.name_span,
@@ -605,7 +722,7 @@ impl<'a> Checker<'a> {
         }
 
         let block_idx = self.mmio_blocks.len();
-        self.mmio_by_name.insert(m.name, block_idx);
+        self.mmio_by_mod.insert((mod_id, m.name), block_idx);
         self.mmio_blocks.push(ResolvedMmio {
             name: m.name,
             base_addr: m.base_addr,
@@ -614,7 +731,7 @@ impl<'a> Checker<'a> {
         });
     }
 
-    fn collect_const(&mut self, c: &ConstDecl) {
+    fn collect_const(&mut self, mod_id: ModuleId, c: &ConstDecl) {
         let ty = self.resolve_type(c.ty);
         if !ty.is_int() {
             self.diags.error(
@@ -635,7 +752,7 @@ impl<'a> Checker<'a> {
                     ),
                 );
             }
-            self.consts.insert(c.name, (ty, val));
+            self.consts_by_mod.insert((mod_id, c.name), (ty, val));
         } else {
             self.diags.error(
                 "E0042",
@@ -645,8 +762,8 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn collect_fn(&mut self, f: &FnDecl) {
-        if self.fn_sigs.contains_key(&f.name) {
+    fn collect_fn(&mut self, item_idx: usize, mod_id: ModuleId, f: &FnDecl) {
+        if self.fn_by_mod.contains_key(&(mod_id, f.name)) {
             self.diags.error(
                 "E0030",
                 f.name_span,
@@ -658,6 +775,7 @@ impl<'a> Checker<'a> {
         let mut meta = FnEffects {
             is_entry: false,
             is_naked: false,
+            is_irq: false,
             is_no_mangle: false,
             allow_recursion: false,
             recursion_max_depth: None,
@@ -673,6 +791,12 @@ impl<'a> Checker<'a> {
             match &attr.kind {
                 AttrKind::Entry => meta.is_entry = true,
                 AttrKind::Naked => meta.is_naked = true,
+                AttrKind::Irq => {
+                    meta.is_irq = true;
+                    meta.effects.irq_safe = true;
+                    meta.effects.no_fp = true;
+                    meta.effects.no_alloc = true;
+                }
                 AttrKind::NoFp => meta.effects.no_fp = true,
                 AttrKind::IrqSafe => {
                     meta.effects.irq_safe = true;
@@ -712,18 +836,44 @@ impl<'a> Checker<'a> {
         }
         let ret_ty = f.ret_ty.map(|id| self.resolve_type(id)).unwrap_or(Ty::Unit);
 
+        let fn_id = self.fn_sigs.len();
+        let raw_name = self.interner.resolve(f.name);
+        let link_name =
+            if mod_id == ModuleId(0) || meta.is_entry || meta.is_irq || meta.is_no_mangle {
+                raw_name.to_owned()
+            } else {
+                format!("m{}__{raw_name}", mod_id.0)
+            };
+
+        if meta.is_irq {
+            if !params.is_empty() {
+                self.diags.error(
+                    "E0305",
+                    f.name_span,
+                    "'@irq' handler cannot take parameters",
+                );
+            }
+            if ret_ty != Ty::Unit {
+                self.diags.error(
+                    "E0305",
+                    f.name_span,
+                    "'@irq' handler must return '()' (omit return type)",
+                );
+            }
+        }
+
         if meta.is_entry {
-            if let Some(prev) = self.entry_fn {
+            if let Some(prev_id) = self.entry_fn {
                 self.diags.error(
                     "E0302",
                     f.name_span,
                     format!(
                         "multiple '@entry' functions defined (previous: '{}')",
-                        self.interner.resolve(prev)
+                        self.interner.resolve(self.fn_sigs[prev_id].name)
                     ),
                 );
             } else {
-                self.entry_fn = Some(f.name);
+                self.entry_fn = Some(fn_id);
             }
             if !params.is_empty() {
                 self.diags.error(
@@ -741,16 +891,18 @@ impl<'a> Checker<'a> {
             }
         }
 
-        self.fn_sigs.insert(
-            f.name,
-            FnSig {
-                name: f.name,
-                params,
-                ret_ty,
-                meta,
-                span: f.span,
-            },
-        );
+        self.fn_by_mod.insert((mod_id, f.name), fn_id);
+        self.item_fn_ids.insert(item_idx, fn_id);
+        self.fn_sigs.push(FnSig {
+            id: fn_id,
+            module: mod_id,
+            name: f.name,
+            link_name,
+            params,
+            ret_ty,
+            meta,
+            span: f.span,
+        });
     }
 
     fn resolve_type(&mut self, id: TypeId) -> Ty {
@@ -776,6 +928,37 @@ impl<'a> Checker<'a> {
                 mutable: *mutable,
                 elem: Box::new(self.resolve_type(*elem)),
             },
+            TypeKind::Qualified {
+                ns,
+                ns_span,
+                name,
+                name_span,
+            } => {
+                let Some(target_mod) = self.resolve_ns_alias(*ns) else {
+                    self.diags.error(
+                        "E0081",
+                        *ns_span,
+                        format!("unknown import namespace '{}'", self.interner.resolve(*ns)),
+                    );
+                    return Ty::Error;
+                };
+                if let Some(idx) = self.lookup_struct(Some(target_mod), *name) {
+                    Ty::Struct(idx)
+                } else if let Some(idx) = self.lookup_enum(Some(target_mod), *name) {
+                    Ty::Enum(idx)
+                } else {
+                    self.diags.error(
+                        "E0031",
+                        *name_span,
+                        format!(
+                            "namespace '{}' has no type '{}'",
+                            self.interner.resolve(*ns),
+                            self.interner.resolve(*name)
+                        ),
+                    );
+                    Ty::Error
+                }
+            }
             TypeKind::Named(sym) => match self.interner.resolve(*sym) {
                 "u8" => Ty::U8,
                 "u16" => Ty::U16,
@@ -789,9 +972,9 @@ impl<'a> Checker<'a> {
                 "isize" => Ty::Isize,
                 "bool" => Ty::Bool,
                 other => {
-                    if let Some(&idx) = self.struct_by_name.get(sym) {
+                    if let Some(idx) = self.lookup_struct(None, *sym) {
                         Ty::Struct(idx)
-                    } else if let Some(&idx) = self.enum_by_name.get(sym) {
+                    } else if let Some(idx) = self.lookup_enum(None, *sym) {
                         Ty::Enum(idx)
                     } else {
                         self.diags
@@ -810,13 +993,15 @@ impl<'a> Checker<'a> {
                 Item::Fn(f) => f,
                 _ => continue,
             };
-            let Some(sig) = self.fn_sigs.get(&f.name).cloned() else {
+            let Some(&fn_id) = self.item_fn_ids.get(&i) else {
                 continue;
             };
+            let sig = self.fn_sigs[fn_id].clone();
 
-            self.current_fn = Some(f.name);
-            self.call_graph.entry(f.name).or_default();
-            self.fn_reads_volatile.entry(f.name).or_insert(false);
+            self.current_mod = sig.module;
+            self.current_fn = Some(fn_id);
+            self.call_graph.entry(fn_id).or_default();
+            self.fn_reads_volatile.entry(fn_id).or_insert(false);
 
             // @naked rule: body may only contain asm(...) statements
             if sig.meta.is_naked {
@@ -973,7 +1158,7 @@ impl<'a> Checker<'a> {
                 }
                 true
             }
-            StmtKind::Wait { cond } => {
+            StmtKind::Wait { cond, timeout } => {
                 let ty = self.check_expr(*cond, Some(&Ty::Bool));
                 if ty != Ty::Bool && ty != Ty::Error {
                     self.diags.error(
@@ -983,6 +1168,13 @@ impl<'a> Checker<'a> {
                     );
                 }
                 self.wait_checks.push((*cond, span));
+                if let Some((limit, on_timeout)) = timeout {
+                    let lim_ty = self.check_expr(*limit, Some(&Ty::U64));
+                    self.expect_assignable(&Ty::U64, &lim_ty, self.ast.expr(*limit).span);
+                    self.push_scope();
+                    self.check_block(on_timeout, ret_ty);
+                    self.pop_scope();
+                }
                 false
             }
             StmtKind::If {
@@ -1431,9 +1623,11 @@ impl<'a> Checker<'a> {
             ExprKind::Ident(sym) => {
                 if let Some(v) = self.lookup_var(*sym) {
                     v.ty.clone()
-                } else if let Some(&block_idx) = self.mmio_by_name.get(sym) {
+                } else if let Some(target_mod) = self.resolve_ns_alias(*sym) {
+                    Ty::Module(target_mod)
+                } else if let Some(block_idx) = self.lookup_mmio(None, *sym) {
                     Ty::MmioBlock(block_idx)
-                } else if let Some((cty, cval)) = self.consts.get(sym).cloned() {
+                } else if let Some((cty, cval)) = self.lookup_const(None, *sym) {
                     self.expr_res[id.0 as usize] = ExprResolution::ConstInt(cval);
                     cty
                 } else {
@@ -1452,6 +1646,26 @@ impl<'a> Checker<'a> {
             } => {
                 let base_ty = self.check_expr_raw(*base, None);
                 match base_ty {
+                    Ty::Module(target_mod) => {
+                        if let Some(block_idx) = self.lookup_mmio(Some(target_mod), *field) {
+                            Ty::MmioBlock(block_idx)
+                        } else if let Some((cty, cval)) =
+                            self.lookup_const(Some(target_mod), *field)
+                        {
+                            self.expr_res[id.0 as usize] = ExprResolution::ConstInt(cval);
+                            cty
+                        } else {
+                            self.diags.error(
+                                "E0060",
+                                *field_span,
+                                format!(
+                                    "imported module has no item '{}'",
+                                    self.interner.resolve(*field)
+                                ),
+                            );
+                            Ty::Error
+                        }
+                    }
                     Ty::MmioBlock(block_idx) => {
                         let b = &self.mmio_blocks[block_idx];
                         if let Some(&reg_idx) = b.reg_by_name.get(field) {
@@ -1584,7 +1798,7 @@ impl<'a> Checker<'a> {
                 callee_span,
                 args,
             } => {
-                let Some(sig) = self.fn_sigs.get(callee).cloned() else {
+                let Some(fn_id) = self.lookup_fn(None, *callee) else {
                     self.diags.error(
                         "E0065",
                         *callee_span,
@@ -1595,35 +1809,42 @@ impl<'a> Checker<'a> {
                     }
                     return Ty::Error;
                 };
-                if let Some(cur) = self.current_fn {
-                    self.call_graph
-                        .entry(cur)
-                        .or_default()
-                        .push((*callee, *callee_span));
-                }
-                if args.len() != sig.params.len() {
+                self.check_call_target(id, fn_id, *callee_span, args, span)
+            }
+            ExprKind::NsCall {
+                ns,
+                ns_span,
+                callee,
+                callee_span,
+                args,
+            } => {
+                let Some(target_mod) = self.resolve_ns_alias(*ns) else {
                     self.diags.error(
-                        "E0066",
-                        span,
+                        "E0081",
+                        *ns_span,
+                        format!("unknown import namespace '{}'", self.interner.resolve(*ns)),
+                    );
+                    for a in args {
+                        self.check_expr(*a, None);
+                    }
+                    return Ty::Error;
+                };
+                let Some(fn_id) = self.lookup_fn(Some(target_mod), *callee) else {
+                    self.diags.error(
+                        "E0065",
+                        *callee_span,
                         format!(
-                            "function '{}' expects {} argument(s), found {}",
-                            self.interner.resolve(*callee),
-                            sig.params.len(),
-                            args.len()
+                            "namespace '{}' has no function '{}'",
+                            self.interner.resolve(*ns),
+                            self.interner.resolve(*callee)
                         ),
                     );
-                }
-                let mut any_vol = false;
-                for (i, &arg) in args.iter().enumerate() {
-                    let exp = sig.params.get(i).map(|(_, t)| t);
-                    let arg_ty = self.check_expr(arg, exp);
-                    if let Some(exp_ty) = exp {
-                        self.expect_assignable(exp_ty, &arg_ty, self.ast.expr(arg).span);
+                    for a in args {
+                        self.check_expr(*a, None);
                     }
-                    any_vol |= self.expr_volatile[arg.0 as usize];
-                }
-                self.expr_volatile[id.0 as usize] = any_vol;
-                sig.ret_ty
+                    return Ty::Error;
+                };
+                self.check_call_target(id, fn_id, *callee_span, args, span)
             }
             ExprKind::Unary { op, expr } => {
                 let inner_ty = match op {
@@ -1763,12 +1984,30 @@ impl<'a> Checker<'a> {
                 target
             }
             ExprKind::Path {
+                ns,
                 base,
                 base_span,
                 member,
                 member_span,
             } => {
-                let Some(&enum_idx) = self.enum_by_name.get(base) else {
+                let target_mod = match ns {
+                    Some((ns_sym, ns_span)) => match self.resolve_ns_alias(*ns_sym) {
+                        Some(m) => Some(m),
+                        None => {
+                            self.diags.error(
+                                "E0081",
+                                *ns_span,
+                                format!(
+                                    "unknown import namespace '{}'",
+                                    self.interner.resolve(*ns_sym)
+                                ),
+                            );
+                            return Ty::Error;
+                        }
+                    },
+                    None => None,
+                };
+                let Some(enum_idx) = self.lookup_enum(target_mod, *base) else {
                     self.diags.error(
                         "E0074",
                         *base_span,
@@ -1796,11 +2035,29 @@ impl<'a> Checker<'a> {
                 Ty::Enum(enum_idx)
             }
             ExprKind::StructLit {
+                ns,
                 name,
                 name_span,
                 fields,
             } => {
-                let Some(&struct_idx) = self.struct_by_name.get(name) else {
+                let target_mod = match ns {
+                    Some((ns_sym, ns_span)) => match self.resolve_ns_alias(*ns_sym) {
+                        Some(m) => Some(m),
+                        None => {
+                            self.diags.error(
+                                "E0081",
+                                *ns_span,
+                                format!(
+                                    "unknown import namespace '{}'",
+                                    self.interner.resolve(*ns_sym)
+                                ),
+                            );
+                            return Ty::Error;
+                        }
+                    },
+                    None => None,
+                };
+                let Some(struct_idx) = self.lookup_struct(target_mod, *name) else {
                     self.diags.error(
                         "E0076",
                         *name_span,
@@ -1974,11 +2231,52 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn check_call_target(
+        &mut self,
+        id: ExprId,
+        fn_id: usize,
+        callee_span: Span,
+        args: &[ExprId],
+        span: Span,
+    ) -> Ty {
+        let sig = self.fn_sigs[fn_id].clone();
+        self.call_targets.insert(id, fn_id);
+        if let Some(cur) = self.current_fn {
+            self.call_graph
+                .entry(cur)
+                .or_default()
+                .push((fn_id, callee_span));
+        }
+        if args.len() != sig.params.len() {
+            self.diags.error(
+                "E0066",
+                span,
+                format!(
+                    "function '{}' expects {} argument(s), found {}",
+                    self.interner.resolve(sig.name),
+                    sig.params.len(),
+                    args.len()
+                ),
+            );
+        }
+        let mut any_vol = false;
+        for (i, &arg) in args.iter().enumerate() {
+            let exp = sig.params.get(i).map(|(_, t)| t);
+            let arg_ty = self.check_expr(arg, exp);
+            if let Some(exp_ty) = exp {
+                self.expect_assignable(exp_ty, &arg_ty, self.ast.expr(arg).span);
+            }
+            any_vol |= self.expr_volatile[arg.0 as usize];
+        }
+        self.expr_volatile[id.0 as usize] = any_vol;
+        sig.ret_ty
+    }
+
     fn check_wait_volatility(&mut self) {
         // Propagate fn_reads_volatile across the call graph until fixed point.
         loop {
             let mut changed = false;
-            let keys: Vec<SymbolId> = self.call_graph.keys().copied().collect();
+            let keys: Vec<usize> = self.call_graph.keys().copied().collect();
             for caller in keys {
                 if *self.fn_reads_volatile.get(&caller).unwrap_or(&false) {
                     continue;
@@ -2019,9 +2317,14 @@ impl<'a> Checker<'a> {
             return true;
         }
         match &self.ast.expr(id).kind {
-            ExprKind::Call { callee, args, .. } => {
-                *self.fn_reads_volatile.get(callee).unwrap_or(&false)
-                    || args.iter().any(|&a| self.expr_reads_volatile(a))
+            ExprKind::Call { args, .. } | ExprKind::NsCall { args, .. } => {
+                let target_vol = self
+                    .call_targets
+                    .get(&id)
+                    .and_then(|fid| self.fn_reads_volatile.get(fid))
+                    .copied()
+                    .unwrap_or(false);
+                target_vol || args.iter().any(|&a| self.expr_reads_volatile(a))
             }
             ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => {
                 self.expr_reads_volatile(*expr)
@@ -2039,7 +2342,7 @@ impl<'a> Checker<'a> {
 
     fn check_effects_and_call_graph(&mut self) {
         // 1. Effect compatibility across call edges
-        let edges: Vec<(SymbolId, SymbolId, Span)> = self
+        let edges: Vec<(usize, usize, Span)> = self
             .call_graph
             .iter()
             .flat_map(|(&caller, callees)| {
@@ -2050,7 +2353,7 @@ impl<'a> Checker<'a> {
             .collect();
 
         for (caller, callee, call_span) in edges {
-            let (Some(c_sig), Some(t_sig)) = (self.fn_sigs.get(&caller), self.fn_sigs.get(&callee))
+            let (Some(c_sig), Some(t_sig)) = (self.fn_sigs.get(caller), self.fn_sigs.get(callee))
             else {
                 continue;
             };
@@ -2060,8 +2363,8 @@ impl<'a> Checker<'a> {
                     call_span,
                     format!(
                         "'@irq_safe' function '{}' cannot call non-'@irq_safe' function '{}'",
-                        self.interner.resolve(caller),
-                        self.interner.resolve(callee)
+                        self.interner.resolve(c_sig.name),
+                        self.interner.resolve(t_sig.name)
                     ),
                 );
             } else if c_sig.meta.effects.no_fp && !t_sig.meta.effects.no_fp {
@@ -2070,19 +2373,18 @@ impl<'a> Checker<'a> {
                     call_span,
                     format!(
                         "'@no_fp' function '{}' cannot call non-'@no_fp' function '{}'",
-                        self.interner.resolve(caller),
-                        self.interner.resolve(callee)
+                        self.interner.resolve(c_sig.name),
+                        self.interner.resolve(t_sig.name)
                     ),
                 );
             }
         }
 
         // 2. Call-graph cycle detection (static stack-depth bound check)
-        let mut visited: HashSet<SymbolId> = HashSet::new();
-        let mut on_stack: Vec<SymbolId> = Vec::new();
-        let mut reported_cycles: HashSet<SymbolId> = HashSet::new();
-        let fns: Vec<SymbolId> = self.fn_sigs.keys().copied().collect();
-        for f in fns {
+        let mut visited: HashSet<usize> = HashSet::new();
+        let mut on_stack: Vec<usize> = Vec::new();
+        let mut reported_cycles: HashSet<usize> = HashSet::new();
+        for f in 0..self.fn_sigs.len() {
             if !visited.contains(&f) {
                 self.dfs_cycles(f, &mut visited, &mut on_stack, &mut reported_cycles);
             }
@@ -2091,30 +2393,31 @@ impl<'a> Checker<'a> {
 
     fn dfs_cycles(
         &mut self,
-        node: SymbolId,
-        visited: &mut HashSet<SymbolId>,
-        on_stack: &mut Vec<SymbolId>,
-        reported: &mut HashSet<SymbolId>,
+        node: usize,
+        visited: &mut HashSet<usize>,
+        on_stack: &mut Vec<usize>,
+        reported: &mut HashSet<usize>,
     ) {
         visited.insert(node);
         on_stack.push(node);
 
-        let callees: Vec<(SymbolId, Span)> =
-            self.call_graph.get(&node).cloned().unwrap_or_default();
+        let callees: Vec<(usize, Span)> = self.call_graph.get(&node).cloned().unwrap_or_default();
 
         for (callee, call_span) in callees {
             if let Some(pos) = on_stack.iter().position(|&x| x == callee) {
                 let cycle = &on_stack[pos..];
-                let allowed = cycle.iter().any(|sym| {
+                let allowed = cycle.iter().any(|&fid| {
                     self.fn_sigs
-                        .get(sym)
+                        .get(fid)
                         .map(|s| s.meta.allow_recursion)
                         .unwrap_or(false)
                 });
                 if !allowed && reported.insert(callee) {
-                    let mut chain: Vec<&str> =
-                        cycle.iter().map(|s| self.interner.resolve(*s)).collect();
-                    chain.push(self.interner.resolve(callee));
+                    let mut chain: Vec<&str> = cycle
+                        .iter()
+                        .map(|&fid| self.interner.resolve(self.fn_sigs[fid].name))
+                        .collect();
+                    chain.push(self.interner.resolve(self.fn_sigs[callee].name));
                     self.diags.push(
                         Diagnostic::error(
                             "E0401",
@@ -2154,6 +2457,10 @@ fn block_has_break(ast: &Ast, stmts: &[StmtId]) -> bool {
             {
                 return true;
             }
+            StmtKind::Wait {
+                timeout: Some((_, on_timeout)),
+                ..
+            } if block_has_break(ast, on_timeout) => return true,
             _ => {}
         }
     }
