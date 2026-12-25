@@ -218,6 +218,7 @@ pub struct FnEffects {
     pub is_entry: bool,
     pub is_naked: bool,
     pub is_irq: bool,
+    pub irq_priority: u32,
     pub is_no_mangle: bool,
     pub allow_recursion: bool,
     pub allow_irq_race: bool,
@@ -1822,6 +1823,7 @@ impl<'a> Checker<'a> {
             is_entry: false,
             is_naked: false,
             is_irq: false,
+            irq_priority: 0,
             is_no_mangle: false,
             allow_recursion: false,
             allow_irq_race: false,
@@ -1838,8 +1840,9 @@ impl<'a> Checker<'a> {
             match &attr.kind {
                 AttrKind::Entry => meta.is_entry = true,
                 AttrKind::Naked => meta.is_naked = true,
-                AttrKind::Irq => {
+                AttrKind::Irq { priority } => {
                     meta.is_irq = true;
+                    meta.irq_priority = *priority;
                     meta.effects.irq_safe = true;
                     meta.effects.no_fp = true;
                     meta.effects.no_alloc = true;

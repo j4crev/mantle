@@ -269,7 +269,15 @@ impl<'a> Parser<'a> {
         let kind = match name {
             "entry" => AttrKind::Entry,
             "naked" => AttrKind::Naked,
-            "irq" => AttrKind::Irq,
+            "irq" => {
+                if self.at(TokenKind::LParen) {
+                    let (priority, end_span) = self.parse_irq_args()?;
+                    span = span.merge(end_span);
+                    AttrKind::Irq { priority }
+                } else {
+                    AttrKind::Irq { priority: 0 }
+                }
+            }
             "no_fp" => AttrKind::NoFp,
             "irq_safe" => AttrKind::IrqSafe,
             "no_alloc" => AttrKind::NoAlloc,
@@ -319,6 +327,29 @@ impl<'a> Parser<'a> {
             }
         };
         Some(Attr { kind, span })
+    }
+
+    fn parse_irq_args(&mut self) -> Option<(u32, Span)> {
+        self.expect(TokenKind::LParen, "'('")?;
+        let key_tok = self.expect(TokenKind::Ident, "option name ('priority')")?;
+        let key = self.slice(key_tok);
+        if key != "priority" {
+            self.diags.error(
+                "E0026",
+                key_tok.span,
+                format!("unknown option '{key}' for '@irq' (supported: 'priority')"),
+            );
+            return None;
+        }
+        self.expect(TokenKind::Eq, "'='")?;
+        let (val, val_span) = self.parse_u64_lit("IRQ priority level")?;
+        if val > u32::MAX as u64 {
+            self.diags
+                .error("E0027", val_span, "IRQ priority exceeds u32 range");
+            return None;
+        }
+        let rp = self.expect(TokenKind::RParen, "')'")?;
+        Some((val as u32, rp.span))
     }
 
     fn parse_allow_args(&mut self) -> Option<(AllowRule, Span)> {

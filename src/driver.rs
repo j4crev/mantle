@@ -324,7 +324,12 @@ pub fn build_file(path: &Path, opts: &CompileOptions) -> Result<BuildOutput, Str
     // Step 3: Post-link ELF audit (zero hidden runtime calls + exact .stack_sizes budget)
     let elf_data = fs::read(&elf_path)
         .map_err(|e| format!("failed to read linked ELF '{}': {e}", elf_path.display()))?;
-    let audit = audit_elf64(&elf_data, &checked.mir, opts.board.stack_size)?;
+    let audit = audit_elf64(
+        &elf_data,
+        &checked.mir,
+        opts.board.stack_size,
+        opts.board.irq_hw_frame_bytes,
+    )?;
 
     // Step 4: Emit requested output format (`elf`, `bin`, or `hex`)
     let (artifact_path, artifact_bytes) = match opts.format {

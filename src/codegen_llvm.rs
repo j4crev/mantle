@@ -206,6 +206,8 @@ fn emit_function(
         format!(" section \"{sec}\"")
     } else if func.meta.is_entry {
         " section \".text.entry\"".to_string()
+    } else if func.meta.is_irq {
+        " section \".text.irq\"".to_string()
     } else {
         String::new()
     };

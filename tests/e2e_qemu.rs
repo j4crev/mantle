@@ -1338,3 +1338,222 @@ fn kmain() -> ! {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_preemptive_irq_stack_budget_and_priorities() {
+    use mantle::stack_audit::StackUsage;
+
+    let dir = temp_build_dir("preemptive_stack");
+
+    // 1. Single-priority main + @irq preemption:
+    //    `kmain` uses ~512 B, `timer_isr` uses ~512 B.
+    //    Each individually fits in 768 B, but preemptively they need > 1024 B!
+    let src1 = dir.join("single_prio.mantle");
+    fs::write(
+        &src1,
+        r#"
+mmio Dev @ 0x1000_0000 {
+    out: wo u8 @ 0x00,
+}
+
+@irq
+fn timer_isr() {
+    let mut isr_buf: [u8; 512] = [1; 512];
+    Dev.out = isr_buf[0];
+}
+
+@entry
+@naked
+fn _start() -> ! {
+    asm("la sp, __stack_top; tail kmain", options(noreturn));
+}
+
+fn kmain() -> ! {
+    let mut main_buf: [u8; 512] = [2; 512];
+    Dev.out = main_buf[0];
+    loop {
+        asm("wfi");
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    // Budget 768 B MUST FAIL with preemptive breakdown!
+    let mut tight_board = BoardProfile::riscv64_qemu_virt();
+    tight_board.stack_size = 768;
+    let tight_opts = CompileOptions {
+        board: tight_board,
+        opt: OptLevel::O0,
+        build_dir: dir.join("build_tight"),
+        ..CompileOptions::default()
+    };
+    let err = build_file(&src1, &tight_opts)
+        .expect_err("expected preemptive main + @irq stack budget failure");
+    assert!(
+        err.contains("worst-case preemptive stack requires"),
+        "unexpected error: {err}"
+    );
+    assert!(err.contains("main path"), "missing main path: {err}");
+    assert!(
+        err.contains("+ @irq [priority 0]"),
+        "missing @irq layer: {err}"
+    );
+
+    // Budget 2048 B passes and reports main_bytes + 1 irq_layer
+    let mut roomy_board = BoardProfile::riscv64_qemu_virt();
+    roomy_board.stack_size = 2048;
+    let roomy_opts = CompileOptions {
+        board: roomy_board,
+        opt: OptLevel::O0,
+        build_dir: dir.join("build_roomy"),
+        ..CompileOptions::default()
+    };
+    let ok1 = build_file(&src1, &roomy_opts).expect("expected roomy build to succeed");
+    match ok1.audit.stack {
+        StackUsage::Bounded {
+            max_bytes,
+            main_bytes,
+            irq_layers,
+            ..
+        } => {
+            assert!(main_bytes >= 512, "main_bytes={main_bytes}");
+            assert_eq!(irq_layers.len(), 1);
+            assert!(irq_layers[0].total_bytes >= 512);
+            assert_eq!(max_bytes, main_bytes + irq_layers[0].total_bytes);
+        }
+        other => panic!("expected bounded stack usage, got {other:?}"),
+    }
+
+    // 2. Multi-priority nested ISRs:
+    //    priority 1: hi_isr (~400 B)
+    //    priority 2: lo_big (~400 B) and lo_small (~128 B) -> same priority takes max!
+    //    main (~256 B)
+    //    Total should be main + hi_isr + max(lo_big, lo_small) (~1056+ B), NOT + lo_small!
+    let src2 = dir.join("multi_prio.mantle");
+    fs::write(
+        &src2,
+        r#"
+mmio Dev @ 0x1000_0000 { out: wo u8 @ 0x00 }
+
+@irq(priority = 1)
+fn hi_isr() {
+    let mut b: [u8; 400] = [1; 400];
+    Dev.out = b[0];
+}
+
+@irq(priority = 2)
+fn lo_big() {
+    let mut b: [u8; 400] = [2; 400];
+    Dev.out = b[0];
+}
+
+@irq(priority = 2)
+fn lo_small() {
+    let mut b: [u8; 128] = [3; 128];
+    Dev.out = b[0];
+}
+
+@entry
+@naked
+fn _start() -> ! {
+    asm("la sp, __stack_top; tail kmain", options(noreturn));
+}
+
+fn kmain() -> ! {
+    let mut b: [u8; 256] = [4; 256];
+    Dev.out = b[0];
+    loop { asm("wfi"); }
+}
+"#,
+    )
+    .unwrap();
+
+    let mut nested_tight = BoardProfile::riscv64_qemu_virt();
+    nested_tight.stack_size = 900;
+    let err2 = build_file(
+        &src2,
+        &CompileOptions {
+            board: nested_tight,
+            opt: OptLevel::O0,
+            build_dir: dir.join("build_nested_tight"),
+            ..CompileOptions::default()
+        },
+    )
+    .expect_err("expected multi-priority nested stack budget failure");
+    assert!(err2.contains("+ @irq [priority 1]"), "err2={err2}");
+    assert!(err2.contains("+ @irq [priority 2]"), "err2={err2}");
+
+    let mut nested_ok = BoardProfile::riscv64_qemu_virt();
+    nested_ok.stack_size = 4096;
+    let ok2 = build_file(
+        &src2,
+        &CompileOptions {
+            board: nested_ok,
+            opt: OptLevel::O0,
+            build_dir: dir.join("build_nested_ok"),
+            ..CompileOptions::default()
+        },
+    )
+    .expect("expected nested_ok build to pass");
+    match ok2.audit.stack {
+        StackUsage::Bounded {
+            max_bytes,
+            main_bytes,
+            irq_layers,
+            ..
+        } => {
+            assert_eq!(irq_layers.len(), 2);
+            assert_eq!(irq_layers[0].priority, 1);
+            assert_eq!(irq_layers[1].priority, 2);
+            // Priority 2 picked lo_big (not lo_small + lo_big)
+            assert_eq!(irq_layers[1].chain[0].0, "lo_big");
+            assert_eq!(
+                max_bytes,
+                main_bytes + irq_layers[0].total_bytes + irq_layers[1].total_bytes
+            );
+        }
+        other => panic!("expected bounded, got {other:?}"),
+    }
+
+    // 3. ARM Cortex-M4 includes 36 B hardware exception frame per priority layer!
+    let src3 = dir.join("cm4_hw_frame.mantle");
+    fs::write(
+        &src3,
+        r#"
+mmio Gpio @ 0x4002_0000 { odr: rw u32 @ 0x14 { led: bit 5 } }
+
+@irq(priority = 1)
+fn systick_isr() {
+    Gpio.odr.led = true;
+}
+
+@entry
+fn _start() -> ! {
+    Gpio.odr.led = true;
+    loop { asm("wfi"); }
+}
+"#,
+    )
+    .unwrap();
+    let cm4_built = build_file(
+        &src3,
+        &CompileOptions {
+            board: BoardProfile::arm_cortex_m4(),
+            opt: OptLevel::Oz,
+            build_dir: dir.join("build_cm4_hw"),
+            ..CompileOptions::default()
+        },
+    )
+    .expect("cm4 hw frame build failed");
+    match cm4_built.audit.stack {
+        StackUsage::Bounded { irq_layers, .. } => {
+            assert_eq!(irq_layers.len(), 1);
+            assert_eq!(irq_layers[0].hw_frame_bytes, 36);
+            assert_eq!(irq_layers[0].total_bytes, irq_layers[0].call_bytes + 36);
+        }
+        other => panic!("expected bounded, got {other:?}"),
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

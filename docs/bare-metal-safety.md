@@ -74,11 +74,16 @@ Using `@allow(...)` keeps every safety escape hatch visually distinct and easy t
 During `mantle build`:
 1. `clang` compiles with `-fstack-size-section`, emitting exact machine stack frame byte sizes for every function.
 2. `ld.lld --gc-sections` merges surviving entries into a non-alloc `.stack_sizes` section (0 bytes of target RAM) with resolved function addresses.
-3. Mantle's pure-Rust ELF32/ELF64 auditor (`src/stack_audit.rs`) maps `.stack_sizes` to `.symtab`, walks the call graph from `@entry` and `@irq` roots (connecting `asm` `tail`/`call` targets such as `_start -> kmain`), multiplies bounded recursive cycles by `max_depth`, and fails the build if worst-case stack usage exceeds the board/manifest `stack` size:
+3. Mantle's pure-Rust ELF32/ELF64 auditor (`src/stack_audit.rs`) maps `.stack_sizes` to `.symtab`, walks the call graph from `@entry` and `@irq` roots (connecting `asm` `tail`/`call` targets such as `_start -> kmain`), multiplies bounded recursive cycles by `max_depth`, and computes **preemptive worst-case stack depth**:
+   - `total = main_worst + sum over distinct @irq priority levels of max(hw_frame + irq_worst)`
+   - Handlers at the same priority level (including plain `@irq`, default priority `0`) take `max(...)`; handlers at distinct `@irq(priority = N)` levels sum to account for nested preemption.
+   - Includes target hardware exception frame pushes (`36 B` on `arm-cortex-m4` for the 32 B ARMv7E-M basic frame + 4 B `STKALIGN` padding; `0 B` on `riscv64`/`aarch64` where LLVM's interrupt prologue already accounts for saved registers in `.stack_sizes`).
+   - Fails the build with a layered trace if worst-case stack usage exceeds the board/manifest `stack` size:
 
 ```text
-stack budget exceeded: worst-case call path requires 2096 bytes, budget is 512 bytes
-  call path: _start (0 B) -> kmain (16 B) -> heavy (2080 B)
+stack budget exceeded: worst-case preemptive stack requires 1168 bytes, budget is 768 bytes
+  main path (576 B): _start (0 B) -> kmain (576 B)
+  + @irq [priority 0] (+592 B): timer_isr (592 B)
 ```
 
 ---

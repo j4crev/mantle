@@ -290,7 +290,7 @@ fn atomic_add(x: u64) -> u64 {
 | :--- | :--- |
 | `@entry` | Marks the linker entry point (placed in `.text.entry` at RAM/Flash origin, must take no params and return `!`). |
 | `@naked` | Suppresses compiler prologue/epilogue; body may only contain `asm(...)` statements. |
-| `@irq` | Hardware interrupt handler: must be `() -> ()`, implies `@irq_safe` (`@no_fp` + `@no_alloc`), included as a `.stack_sizes` root, and emits `"interrupt"="machine"` + `align 4` on RISC-V. |
+| `@irq` / `@irq(priority = N)` | Hardware interrupt handler: must be `() -> ()`, implies `@irq_safe` (`@no_fp` + `@no_alloc`), accounted for preemptively in `.stack_sizes` by priority group (default priority `0`), and emits `"interrupt"="machine"` + `align 4` on RISC-V. |
 | `@no_fp` | Statically forbids calls to non-`@no_fp` functions. |
 | `@irq_safe` | Implies `@no_fp` + `@no_alloc`; statically forbids calls to non-`@irq_safe` functions. |
 | `@no_alloc` | Marks no dynamic allocation (default across v1). |

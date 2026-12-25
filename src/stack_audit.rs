@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::mir::{MirProgram, MirStmt, Rvalue};
 
@@ -20,11 +20,22 @@ const BANNED_RUNTIME_SYMBOLS: &[&str] = &[
 ];
 
 #[derive(Debug, Clone)]
+pub struct IrqStackLayer {
+    pub priority: u32,
+    pub hw_frame_bytes: u64,
+    pub call_bytes: u64,
+    pub total_bytes: u64,
+    pub chain: Vec<(String, u64)>,
+}
+
+#[derive(Debug, Clone)]
 pub enum StackUsage {
     Bounded {
         max_bytes: u64,
+        main_bytes: u64,
         budget_bytes: u64,
         chain: Vec<(String, u64)>,
+        irq_layers: Vec<IrqStackLayer>,
     },
     Unbounded {
         cycle: Vec<String>,
@@ -42,11 +53,12 @@ pub struct ElfAuditReport {
 
 /// Audits a linked ELF32 or ELF64 little-endian binary for:
 /// 1. Zero undefined external symbols and zero banned hidden runtime calls.
-/// 2. Exact worst-case stack depth via `.stack_sizes` + MIR call graph against `stack_budget`.
+/// 2. Exact preemptive worst-case stack depth via `.stack_sizes` + MIR call graph against `stack_budget`.
 pub fn audit_elf64(
     data: &[u8],
     mir: &MirProgram,
     stack_budget: u64,
+    irq_hw_frame_bytes: u64,
 ) -> Result<ElfAuditReport, String> {
     if data.len() < 52 || &data[0..4] != b"\x7fELF" {
         return Err("post-link audit failed: output is not a valid ELF file".into());
@@ -224,7 +236,7 @@ pub fn audit_elf64(
         }
     }
 
-    let stack = compute_stack_usage(mir, &frame_sizes, stack_budget)?;
+    let stack = compute_stack_usage(mir, &frame_sizes, stack_budget, irq_hw_frame_bytes)?;
 
     Ok(ElfAuditReport {
         entry_addr,
@@ -239,8 +251,14 @@ fn compute_stack_usage(
     mir: &MirProgram,
     frame_sizes: &HashMap<String, u64>,
     stack_budget: u64,
+    irq_hw_frame_bytes: u64,
 ) -> Result<StackUsage, String> {
-    let known_fns: HashSet<&str> = mir.functions.iter().map(|f| f.name.as_str()).collect();
+    let known_non_irq_fns: HashSet<&str> = mir
+        .functions
+        .iter()
+        .filter(|f| !f.meta.is_irq)
+        .map(|f| f.name.as_str())
+        .collect();
     let mut call_graph: HashMap<String, Vec<String>> = HashMap::new();
     let mut recursion_depth: HashMap<String, Option<u64>> = HashMap::new();
 
@@ -263,12 +281,14 @@ fn compute_stack_usage(
                         }
                     }
                     MirStmt::Asm(asm) => {
+                        // Discover asm `tail`/`call` targets (e.g. `_start -> kmain`), skipping `@irq`
+                        // handlers which are installed into `mtvec` via `la`, never directly called.
                         for tok in asm
                             .raw_template
                             .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
                             .filter(|s| !s.is_empty())
                         {
-                            if tok != f.name && known_fns.contains(tok) {
+                            if tok != f.name && known_non_irq_fns.contains(tok) {
                                 let owned = tok.to_owned();
                                 if !callees.contains(&owned) {
                                     callees.push(owned);
@@ -283,17 +303,23 @@ fn compute_stack_usage(
         call_graph.insert(f.name.clone(), callees);
     }
 
-    let mut roots: Vec<String> = Vec::new();
+    let mut main_roots: Vec<String> = Vec::new();
     if let Some(entry) = &mir.entry_fn {
-        roots.push(entry.clone());
+        main_roots.push(entry.clone());
     }
+
+    let mut irq_by_priority: BTreeMap<u32, Vec<String>> = BTreeMap::new();
     for f in &mir.functions {
-        if f.meta.is_irq && !roots.contains(&f.name) {
-            roots.push(f.name.clone());
+        if f.meta.is_irq {
+            irq_by_priority
+                .entry(f.meta.irq_priority)
+                .or_default()
+                .push(f.name.clone());
         }
     }
-    if roots.is_empty() {
-        roots = mir.functions.iter().map(|f| f.name.clone()).collect();
+
+    if main_roots.is_empty() && irq_by_priority.is_empty() {
+        main_roots = mir.functions.iter().map(|f| f.name.clone()).collect();
     }
 
     enum WalkOutcome {
@@ -362,11 +388,11 @@ fn compute_stack_usage(
         WalkOutcome::Bounded(own_frame.saturating_add(best_child_bytes), full_chain)
     }
 
-    let mut worst_bytes = 0u64;
-    let mut worst_chain: Vec<(String, u64)> = Vec::new();
+    let mut main_bytes = 0u64;
+    let mut main_chain: Vec<(String, u64)> = Vec::new();
     let mut stack_path = Vec::new();
 
-    for root in &roots {
+    for root in &main_roots {
         match walk(
             root,
             &call_graph,
@@ -378,29 +404,99 @@ fn compute_stack_usage(
                 return Ok(StackUsage::Unbounded { cycle });
             }
             WalkOutcome::Bounded(bytes, chain) => {
-                if bytes > worst_bytes || worst_chain.is_empty() {
-                    worst_bytes = bytes;
-                    worst_chain = chain;
+                if bytes > main_bytes || main_chain.is_empty() {
+                    main_bytes = bytes;
+                    main_chain = chain;
                 }
             }
         }
     }
 
+    // Priority-group preemptive IRQ accounting:
+    // Within each priority level, take max(hw_frame + irq_worst) (same priority cannot preempt itself).
+    // Across distinct priority levels, sum the heaviest handler from each level on top of main_bytes.
+    let mut irq_layers: Vec<IrqStackLayer> = Vec::new();
+    let mut total_irq_bytes = 0u64;
+    for (priority, irqs) in &irq_by_priority {
+        let mut best_call_bytes = 0u64;
+        let mut best_chain: Vec<(String, u64)> = Vec::new();
+        for irq_root in irqs {
+            match walk(
+                irq_root,
+                &call_graph,
+                frame_sizes,
+                &recursion_depth,
+                &mut stack_path,
+            ) {
+                WalkOutcome::Unbounded(cycle) => {
+                    return Ok(StackUsage::Unbounded { cycle });
+                }
+                WalkOutcome::Bounded(bytes, chain) => {
+                    if bytes > best_call_bytes || best_chain.is_empty() {
+                        best_call_bytes = bytes;
+                        best_chain = chain;
+                    }
+                }
+            }
+        }
+        let layer_total = best_call_bytes.saturating_add(irq_hw_frame_bytes);
+        total_irq_bytes = total_irq_bytes.saturating_add(layer_total);
+        irq_layers.push(IrqStackLayer {
+            priority: *priority,
+            hw_frame_bytes: irq_hw_frame_bytes,
+            call_bytes: best_call_bytes,
+            total_bytes: layer_total,
+            chain: best_chain,
+        });
+    }
+
+    let worst_bytes = main_bytes.saturating_add(total_irq_bytes);
+
     if worst_bytes > stack_budget {
-        let trace = worst_chain
-            .iter()
-            .map(|(n, b)| format!("{n} ({b} B)"))
-            .collect::<Vec<_>>()
-            .join(" -> ");
-        return Err(format!(
-            "stack budget exceeded: worst-case call path requires {worst_bytes} bytes, budget is {stack_budget} bytes\n  call path: {trace}"
-        ));
+        let fmt_chain = |chain: &[(String, u64)]| -> String {
+            chain
+                .iter()
+                .map(|(n, b)| format!("{n} ({b} B)"))
+                .collect::<Vec<_>>()
+                .join(" -> ")
+        };
+        if irq_layers.is_empty() {
+            let trace = fmt_chain(&main_chain);
+            return Err(format!(
+                "stack budget exceeded: worst-case call path requires {worst_bytes} bytes, budget is {stack_budget} bytes\n  call path: {trace}"
+            ));
+        }
+        let mut msg = format!(
+            "stack budget exceeded: worst-case preemptive stack requires {worst_bytes} bytes, budget is {stack_budget} bytes"
+        );
+        if !main_chain.is_empty() {
+            msg.push_str(&format!(
+                "\n  main path ({main_bytes} B): {}",
+                fmt_chain(&main_chain)
+            ));
+        }
+        for layer in &irq_layers {
+            let hw_note = if layer.hw_frame_bytes > 0 {
+                format!(" [+{} B hw frame]", layer.hw_frame_bytes)
+            } else {
+                String::new()
+            };
+            msg.push_str(&format!(
+                "\n  + @irq [priority {}] (+{} B): {}{hw_note}",
+                layer.priority,
+                layer.total_bytes,
+                fmt_chain(&layer.chain)
+            ));
+        }
+        return Err(msg);
     }
 
     Ok(StackUsage::Bounded {
         max_bytes: worst_bytes,
+        main_bytes,
         budget_bytes: stack_budget,
-        chain: worst_chain,
+        chain: main_chain,
+        irq_layers,
     })
 }
 

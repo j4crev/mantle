@@ -13,6 +13,9 @@ pub struct BoardProfile {
     pub ram_origin: u64,
     pub ram_length: u64,
     pub stack_size: u64,
+    /// Worst-case bytes pushed onto `sp` automatically by CPU hardware on IRQ entry
+    /// (not included in LLVM `.stack_sizes`). E.g. 36 B on ARM Cortex-M4 (32 B basic frame + 4 B align).
+    pub irq_hw_frame_bytes: u64,
     pub qemu_bin: &'static str,
     pub qemu_machine: &'static str,
 }
@@ -46,6 +49,7 @@ impl BoardProfile {
             ram_origin: 0x8000_0000,
             ram_length: 128 * 1024 * 1024, // 128 MiB
             stack_size: 64 * 1024,         // 64 KiB
+            irq_hw_frame_bytes: 0,
             qemu_bin: "qemu-system-riscv64",
             qemu_machine: "virt",
         }
@@ -66,6 +70,7 @@ impl BoardProfile {
             ram_origin: 0x4000_0000,
             ram_length: 128 * 1024 * 1024, // 128 MiB
             stack_size: 64 * 1024,         // 64 KiB
+            irq_hw_frame_bytes: 0,
             qemu_bin: "qemu-system-aarch64",
             qemu_machine: "virt",
         }
@@ -86,6 +91,7 @@ impl BoardProfile {
             ram_origin: 0x2000_0000,
             ram_length: 128 * 1024, // 128 KiB SRAM
             stack_size: 16 * 1024,  // 16 KiB
+            irq_hw_frame_bytes: 36, // 32 B ARMv7E-M basic exception frame + 4 B STKALIGN
             qemu_bin: "qemu-system-arm",
             qemu_machine: "lm3s6965evb",
         }
@@ -108,6 +114,7 @@ SECTIONS {{
         __text_start = .;
         KEEP(*(.vectors))
         KEEP(*(.text.entry))
+        KEEP(*(.text.irq))
         *(.text .text.*)
         __text_end = .;
     }} > FLASH
@@ -172,6 +179,7 @@ SECTIONS {{
     .text : {{
         __text_start = .;
         KEEP(*(.text.entry))
+        KEEP(*(.text.irq))
         *(.text .text.*)
         __text_end = .;
     }} > RAM

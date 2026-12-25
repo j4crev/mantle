@@ -236,9 +236,20 @@ fn main() {
                 let stack_summary = match &out.audit.stack {
                     StackUsage::Bounded {
                         max_bytes,
+                        main_bytes,
                         budget_bytes,
+                        irq_layers,
                         ..
-                    } => format!("max stack {max_bytes}/{budget_bytes} B"),
+                    } => {
+                        if irq_layers.is_empty() {
+                            format!("max stack {max_bytes}/{budget_bytes} B")
+                        } else {
+                            let irq_sum: u64 = irq_layers.iter().map(|l| l.total_bytes).sum();
+                            format!(
+                                "max stack {max_bytes}/{budget_bytes} B ({main_bytes} B main + {irq_sum} B @irq)"
+                            )
+                        }
+                    }
                     StackUsage::Unbounded { .. } => "stack unbounded (@allow(recursion))".into(),
                 };
                 eprintln!(

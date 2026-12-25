@@ -472,7 +472,7 @@ fn timer_isr() {
 "#,
     );
     assert!(ir.contains("\"interrupt\"=\"machine\""));
-    assert!(ir.contains("define dso_local void @timer_isr() #4 align 4"));
+    assert!(ir.contains("define dso_local void @timer_isr() #4 section \".text.irq\" align 4"));
 
     // Calling non-@irq_safe function from @irq rejected
     check_err_code(
@@ -1333,5 +1333,33 @@ mmio Plic @ 0x0C00_0000 { priority: rw [u32; 4] @ 0x00 }
 fn bad() -> *const u32 { return &Plic.priority[0]; }
 "#,
         "E0114",
+    );
+}
+
+#[test]
+fn irq_priority_attribute_parsing_and_validation() {
+    let ir = check_ok(
+        r#"
+@irq(priority = 1)
+fn fast_isr() {}
+
+@irq(priority = 2)
+fn slow_isr() {}
+
+@irq
+fn default_isr() {}
+"#,
+    );
+    assert!(ir.contains("define dso_local void @fast_isr() #4 section \".text.irq\" align 4"));
+    assert!(ir.contains("define dso_local void @slow_isr() #4 section \".text.irq\" align 4"));
+    assert!(ir.contains("define dso_local void @default_isr() #4 section \".text.irq\" align 4"));
+
+    // Unknown option on @irq rejected
+    check_err_code(
+        r#"
+@irq(level = 1)
+fn bad_isr() {}
+"#,
+        "E0026",
     );
 }
