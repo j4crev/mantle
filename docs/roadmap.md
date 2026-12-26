@@ -72,7 +72,7 @@ Everyday systems-programming capabilities that stay zero-cost and statically aud
 - [x] **LSP upgrades (`src/lsp.rs`)**
   - `textDocument/completion` with hardware-aware dot-completion for `mmio` registers/bitfields, struct/`@bitfield` fields, `impl` methods, atomics, and `Enum::` / `Struct::` completions.
   - Transitive cross-file import loading honoring unsaved in-memory buffers (`self.docs`) and auto-detecting the active board from `mantle.toml`.
-  - `textDocument/documentSymbol`, cross-file `textDocument/references`, and `textDocument/inlayHint` (inferred `let` types, MMIO absolute addresses, and `.stack_sizes` frame bytes from built ELFs).
+  - `textDocument/documentSymbol`, cross-file `textDocument/references`, `textDocument/inlayHint` (inferred `let` types, MMIO absolute addresses, and `.stack_sizes` frame bytes from built ELFs), and `textDocument/semanticTokens/full` (plus standalone TextMate grammar in `editors/syntaxes/mantle.tmLanguage.json`).
 - [x] **CMSIS-SVD generator upgrades (`src/svd.rs`)**
   - Supports XML comment stripping (`<!-- ... -->`), nested `<cluster>` register groups (including strided cluster arrays), `<enumeratedValues>` → Mantle `enum`s, and `<interrupt>` → Cortex-M vector constants (`const IRQ_*: u32 = N;`).
 - [x] **Formatter indentation for `(...)` and `[...]` (`src/fmt.rs`)**

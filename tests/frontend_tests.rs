@@ -3285,3 +3285,170 @@ fn demo() -> u32 {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn lsp_semantic_tokens_and_textmate_grammar_validation() {
+    use mantle::lsp::{JsonVal, LspServer, SEMANTIC_TOKEN_TYPES, parse_json};
+
+    // 1. Validate initialize advertises semanticTokensProvider
+    let mut server = LspServer::default();
+    let init_req =
+        parse_json(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#).unwrap();
+    let (init_res, _) = server.handle_message(&init_req);
+    let st_cap = init_res[0]
+        .get("result")
+        .and_then(|r| r.get("capabilities"))
+        .and_then(|c| c.get("semanticTokensProvider"))
+        .expect("missing semanticTokensProvider capability");
+    assert_eq!(st_cap.get("full"), Some(&JsonVal::Bool(true)));
+
+    // 2. Semantic tokens across comments (including multi-line), @attrs, mmio, struct, enum, extern symbol, intrinsics, methods
+    let uri = "file:///tmp/semtok_demo.mantle";
+    let src = r#"/* multi-line
+   block comment */
+extern symbol __stack_top;
+
+mmio Uart0 @ 0x1000_0000 {
+    thr: wo u8 @ 0x00,
+    lsr: ro u8 @ 0x05 { tx_empty: bit 5 },
+}
+
+enum Mode: u8 { Fast = 1 }
+struct Counter { val: u32 }
+impl Counter {
+    fn bump(&mut self) { self.val +%= 1; }
+}
+
+@entry
+fn kmain() -> ! {
+    let mut c = Counter { val: bswap(1 as u32) };
+    c.bump();
+    let _m = Mode::Fast;
+    let _sp = __stack_top;
+    wait Uart0.lsr.tx_empty;
+    Uart0.thr = 'A';
+    loop { asm("wfi"); }
+}
+"#;
+    let open_msg = JsonVal::Obj(vec![
+        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+        ("method".into(), JsonVal::Str("textDocument/didOpen".into())),
+        (
+            "params".into(),
+            JsonVal::Obj(vec![(
+                "textDocument".into(),
+                JsonVal::Obj(vec![
+                    ("uri".into(), JsonVal::Str(uri.into())),
+                    ("languageId".into(), JsonVal::Str("mantle".into())),
+                    ("version".into(), JsonVal::Num(1)),
+                    ("text".into(), JsonVal::Str(src.into())),
+                ]),
+            )]),
+        ),
+    ]);
+    let _ = server.handle_message(&open_msg);
+
+    let tok_req = JsonVal::Obj(vec![
+        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+        ("id".into(), JsonVal::Num(2)),
+        (
+            "method".into(),
+            JsonVal::Str("textDocument/semanticTokens/full".into()),
+        ),
+        (
+            "params".into(),
+            JsonVal::Obj(vec![(
+                "textDocument".into(),
+                JsonVal::Obj(vec![("uri".into(), JsonVal::Str(uri.into()))]),
+            )]),
+        ),
+    ]);
+    let (tres, _) = server.handle_message(&tok_req);
+    let nums: Vec<u32> = match tres[0].get("result").and_then(|r| r.get("data")) {
+        Some(JsonVal::Arr(arr)) => arr.iter().map(|v| v.as_i64().unwrap() as u32).collect(),
+        other => panic!("unexpected semanticTokens result: {other:?}"),
+    };
+    assert!(nums.len() >= 50 && nums.len().is_multiple_of(5));
+
+    // Decode delta tokens back into (line, col, len, type_name, mods, text)
+    let lines: Vec<&str> = src.lines().collect();
+    let mut decoded: Vec<(u32, u32, &str, u32, &str)> = Vec::new();
+    let mut cur_line = 0u32;
+    let mut cur_col = 0u32;
+    for &[dl, dc, len, tt, mods] in nums.as_chunks::<5>().0 {
+        cur_line += dl;
+        cur_col = if dl == 0 { cur_col + dc } else { dc };
+        let line_str = lines[cur_line as usize];
+        let tok_txt = &line_str[cur_col as usize..(cur_col + len) as usize];
+        decoded.push((
+            cur_line,
+            cur_col,
+            SEMANTIC_TOKEN_TYPES[tt as usize],
+            mods,
+            tok_txt,
+        ));
+    }
+
+    // Multi-line comment split cleanly into 2 single-line comment tokens on lines 0 and 1
+    assert!(
+        decoded
+            .iter()
+            .any(|d| d.0 == 0 && d.2 == "comment" && d.4 == "/* multi-line")
+    );
+    assert!(
+        decoded
+            .iter()
+            .any(|d| d.0 == 1 && d.2 == "comment" && d.4 == "   block comment */")
+    );
+    // Semantic classifications
+    assert!(decoded.iter().any(|d| d.4 == "@entry" && d.2 == "macro"));
+    assert!(decoded.iter().any(|d| d.4 == "Uart0" && d.2 == "interface"));
+    assert!(decoded.iter().any(|d| d.4 == "Counter" && d.2 == "struct"));
+    assert!(decoded.iter().any(|d| d.4 == "Mode" && d.2 == "enum"));
+    assert!(decoded.iter().any(|d| d.4 == "Fast" && d.2 == "enumMember"));
+    assert!(decoded.iter().any(|d| d.4 == "bump" && d.2 == "method"));
+    assert!(decoded.iter().any(|d| d.4 == "lsr" && d.2 == "property"));
+    assert!(
+        decoded
+            .iter()
+            .any(|d| d.4 == "tx_empty" && d.2 == "property")
+    );
+    assert!(
+        decoded
+            .iter()
+            .any(|d| d.4 == "bswap" && d.2 == "function" && (d.3 & 16) != 0)
+    );
+    assert!(
+        decoded
+            .iter()
+            .any(|d| d.4 == "__stack_top" && d.2 == "variable" && (d.3 & 6) == 6)
+    );
+    assert!(
+        decoded
+            .iter()
+            .any(|d| d.4 == "0x1000_0000" && d.2 == "number")
+    );
+
+    // 3. Validate standalone TextMate grammar JSON
+    let tm_raw = std::fs::read_to_string("editors/syntaxes/mantle.tmLanguage.json")
+        .expect("missing editors/syntaxes/mantle.tmLanguage.json");
+    let tm = parse_json(&tm_raw).expect("mantle.tmLanguage.json must be valid JSON");
+    assert_eq!(
+        tm.get("scopeName"),
+        Some(&JsonVal::Str("source.mantle".into()))
+    );
+    let repo = tm.get("repository").expect("repository object");
+    for key in [
+        "comments",
+        "strings",
+        "attributes",
+        "mmio_decl",
+        "keywords",
+        "types",
+        "intrinsics",
+        "numbers",
+        "operators",
+    ] {
+        assert!(repo.get(key).is_some(), "missing TextMate repo '{key}'");
+    }
+}

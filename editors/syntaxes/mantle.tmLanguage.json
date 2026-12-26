@@ -1,0 +1,214 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Mantle",
+  "scopeName": "source.mantle",
+  "fileTypes": ["mantle"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#chars" },
+    { "include": "#attributes" },
+    { "include": "#mmio_decl" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#intrinsics" },
+    { "include": "#constants" },
+    { "include": "#numbers" },
+    { "include": "#paths" },
+    { "include": "#functions" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.mantle",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.mantle",
+          "begin": "/\\*",
+          "end": "\\*/",
+          "patterns": [
+            { "include": "#block_comment_nested" }
+          ]
+        }
+      ]
+    },
+    "block_comment_nested": {
+      "name": "comment.block.mantle",
+      "begin": "/\\*",
+      "end": "\\*/",
+      "patterns": [
+        { "include": "#block_comment_nested" }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.mantle",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "name": "constant.character.escape.mantle",
+          "match": "\\\\([nrt0\\\\\"']|x[0-9a-fA-F]{2})"
+        }
+      ]
+    },
+    "chars": {
+      "name": "string.quoted.single.mantle",
+      "match": "'(\\\\([nrt0\\\\\"']|x[0-9a-fA-F]{2})|[^'\\\\])'"
+    },
+    "attributes": {
+      "patterns": [
+        {
+          "name": "meta.attribute.mantle",
+          "match": "(@)(entry|naked|irq|irq_safe|no_fp|no_alloc|no_mangle|test|align|packed|repr|bitfield|section|allow)\\b",
+          "captures": {
+            "1": { "name": "punctuation.definition.attribute.mantle" },
+            "2": { "name": "entity.name.function.macro.mantle" }
+          }
+        }
+      ]
+    },
+    "mmio_decl": {
+      "patterns": [
+        {
+          "match": "\\b(mmio)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
+          "captures": {
+            "1": { "name": "keyword.declaration.mmio.mantle" },
+            "2": { "name": "entity.name.type.interface.mantle" }
+          }
+        },
+        {
+          "name": "storage.modifier.mmio.mantle",
+          "match": "\\b(ro|wo|rw|w1c|bit|bits|stride)\\b"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.mantle",
+          "match": "\\b(if|else|match|while|for|in|loop|wait|critical|defer|break|continue|return)\\b"
+        },
+        {
+          "name": "keyword.declaration.mantle",
+          "match": "\\b(fn|let|mut|const|static|extern|symbol|volatile|struct|enum|impl|type|mmio|import|from|asm|static_assert)\\b"
+        },
+        {
+          "name": "keyword.operator.cast.mantle",
+          "match": "\\bas\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "storage.type.primitive.mantle",
+          "match": "\\b(u8|u16|u32|u64|usize|i8|i16|i32|i64|isize|f32|f64|bool|Self)\\b"
+        },
+        {
+          "name": "support.type.atomic.mantle",
+          "match": "\\b(AtomicBool|AtomicU8|AtomicU16|AtomicU32|AtomicU64|AtomicUsize)\\b"
+        },
+        {
+          "name": "entity.name.type.mantle",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "intrinsics": {
+      "patterns": [
+        {
+          "name": "support.function.builtin.mantle",
+          "match": "\\b(size_of|align_of|offset_of|clz|ctz|popcnt|bswap|bitrev|rotl|rotr|fence|dmb|dsb|isb|assert|assert_eq)\\b(?=\\s*\\()"
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        {
+          "name": "constant.language.boolean.mantle",
+          "match": "\\b(true|false)\\b"
+        },
+        {
+          "name": "variable.other.constant.mantle",
+          "match": "\\b[A-Z][A-Z0-9_]{2,}\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.mantle",
+          "match": "\\b0[xX][0-9a-fA-F][0-9a-fA-F_]*\\b"
+        },
+        {
+          "name": "constant.numeric.binary.mantle",
+          "match": "\\b0[bB][01][01_]*\\b"
+        },
+        {
+          "name": "constant.numeric.octal.mantle",
+          "match": "\\b0[oO][0-7][0-7_]*\\b"
+        },
+        {
+          "name": "constant.numeric.float.mantle",
+          "match": "\\b[0-9][0-9_]*(\\.[0-9][0-9_]*([eE][+-]?[0-9][0-9_]*)?|[eE][+-]?[0-9][0-9_]*)\\b"
+        },
+        {
+          "name": "constant.numeric.decimal.mantle",
+          "match": "\\b[0-9][0-9_]*\\b"
+        }
+      ]
+    },
+    "paths": {
+      "patterns": [
+        {
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(::)\\s*([A-Za-z_][A-Za-z0-9_]*)\\b",
+          "captures": {
+            "1": { "name": "entity.name.type.mantle" },
+            "2": { "name": "punctuation.accessor.double-colon.mantle" },
+            "3": { "name": "variable.other.enummember.mantle" }
+          }
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "match": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
+          "captures": {
+            "1": { "name": "keyword.declaration.function.mantle" },
+            "2": { "name": "entity.name.function.mantle" }
+          }
+        },
+        {
+          "match": "\\b([a-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+          "captures": {
+            "1": { "name": "entity.name.function.call.mantle" }
+          }
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.arithmetic.mantle",
+          "match": "(\\+%=|-%=|\\*%=|\\+\\|=|-\\|=|\\*\\|=|\\+%|-%|\\*%|\\+\\||-\\||\\*\\||\\+=|-=|\\*=|&=|\\|=|\\^=|<<=|>>=|\\+|-|\\*|/|%)"
+        },
+        {
+          "name": "keyword.operator.range.mantle",
+          "match": "(\\.\\.=|\\.\\.)"
+        },
+        {
+          "name": "keyword.operator.logical.mantle",
+          "match": "(&&|\\|\\||==|!=|<=|>=|<|>|!|&|\\||\\^|~|<<|>>)"
+        },
+        {
+          "name": "keyword.operator.arrow.mantle",
+          "match": "(->|=>|@|=)"
+        }
+      ]
+    }
+  }
+}

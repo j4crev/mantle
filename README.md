@@ -109,9 +109,11 @@ mantle size  [target] [--json]         # Display Flash/RAM section sizes & .stac
 mantle disasm [target] [options]       # Build and disassemble linked ELF via llvm-objdump/objdump
 mantle clean [target]                  # Remove .mantle/ build artifacts
 mantle fmt   [--check] [paths...]      # Format .mantle files in-place (or verify with --check)
-mantle lsp   [--board <name>]          # Run the Mantle Language Server over stdio (JSON-RPC 2.0)
+mantle lsp   [--board <name>]          # Run the Mantle Language Server over stdio (JSON-RPC 2.0; includes semantic tokens)
 mantle svd   <chip.svd> [-o out.mantle] # Generate mmio blocks, enums, & IRQ constants from SVD
 ```
+
+For editor-agnostic syntax highlighting (Neovim, Helix, Zed, VS Code/Cursor, `bat`, Shiki), see [editors/README.md](editors/README.md) and the standalone TextMate grammar at [editors/syntaxes/mantle.tmLanguage.json](editors/syntaxes/mantle.tmLanguage.json).
 
 `[target]` can be a single `.mantle` file, a project directory, a `mantle.toml` path, or omitted (auto-loads `./mantle.toml`).
 

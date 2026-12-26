@@ -345,6 +345,35 @@ impl LspServer {
                             ("documentSymbolProvider".into(), JsonVal::Bool(true)),
                             ("referencesProvider".into(), JsonVal::Bool(true)),
                             ("inlayHintProvider".into(), JsonVal::Bool(true)),
+                            (
+                                "semanticTokensProvider".into(),
+                                JsonVal::Obj(vec![
+                                    (
+                                        "legend".into(),
+                                        JsonVal::Obj(vec![
+                                            (
+                                                "tokenTypes".into(),
+                                                JsonVal::Arr(
+                                                    SEMANTIC_TOKEN_TYPES
+                                                        .iter()
+                                                        .map(|&s| JsonVal::Str(s.into()))
+                                                        .collect(),
+                                                ),
+                                            ),
+                                            (
+                                                "tokenModifiers".into(),
+                                                JsonVal::Arr(
+                                                    SEMANTIC_TOKEN_MODIFIERS
+                                                        .iter()
+                                                        .map(|&s| JsonVal::Str(s.into()))
+                                                        .collect(),
+                                                ),
+                                            ),
+                                        ]),
+                                    ),
+                                    ("full".into(), JsonVal::Bool(true)),
+                                ]),
+                            ),
                         ]),
                     ),
                     (
@@ -448,6 +477,12 @@ impl LspServer {
                 let res = self
                     .handle_inlay_hint(params)
                     .unwrap_or_else(|| JsonVal::Arr(Vec::new()));
+                (vec![rpc_response(id, res)], false)
+            }
+            "textDocument/semanticTokens/full" => {
+                let res = self.handle_semantic_tokens(params).unwrap_or_else(|| {
+                    JsonVal::Obj(vec![("data".into(), JsonVal::Arr(Vec::new()))])
+                });
                 (vec![rpc_response(id, res)], false)
             }
             _ => {
@@ -762,6 +797,476 @@ impl LspServer {
         let doc = self.get_or_analyze(uri)?;
         let hints = compute_inlay_hints(doc, uri);
         Some(JsonVal::Arr(hints))
+    }
+
+    fn handle_semantic_tokens(&mut self, params: Option<&JsonVal>) -> Option<JsonVal> {
+        let uri = params?.get("textDocument")?.get("uri")?.as_str()?;
+        let src = self.docs.get(uri)?.clone();
+        let doc = self.get_or_analyze(uri)?;
+        let data = compute_semantic_tokens(doc, &src);
+        Some(JsonVal::Obj(vec![(
+            "data".into(),
+            JsonVal::Arr(data.into_iter().map(|n| JsonVal::Num(n as i64)).collect()),
+        )]))
+    }
+}
+
+pub const SEMANTIC_TOKEN_TYPES: &[&str] = &[
+    "keyword",    // 0
+    "type",       // 1
+    "struct",     // 2
+    "enum",       // 3
+    "enumMember", // 4
+    "interface",  // 5 (mmio blocks / reusable MMIO types)
+    "function",   // 6
+    "method",     // 7
+    "property",   // 8 (mmio registers, bitfields, struct fields)
+    "variable",   // 9
+    "macro",      // 10 (@attributes)
+    "namespace",  // 11 (import aliases)
+    "number",     // 12
+    "string",     // 13
+    "comment",    // 14
+    "operator",   // 15
+];
+
+pub const SEMANTIC_TOKEN_MODIFIERS: &[&str] = &[
+    "declaration",    // bit 0 (1)
+    "readonly",       // bit 1 (2)
+    "static",         // bit 2 (4)
+    "modification",   // bit 3 (8)
+    "defaultLibrary", // bit 4 (16)
+];
+
+const ST_KEYWORD: u32 = 0;
+const ST_TYPE: u32 = 1;
+const ST_STRUCT: u32 = 2;
+const ST_ENUM: u32 = 3;
+const ST_ENUM_MEMBER: u32 = 4;
+const ST_INTERFACE: u32 = 5;
+const ST_FUNCTION: u32 = 6;
+const ST_METHOD: u32 = 7;
+const ST_PROPERTY: u32 = 8;
+const ST_VARIABLE: u32 = 9;
+const ST_MACRO: u32 = 10;
+const ST_NAMESPACE: u32 = 11;
+const ST_NUMBER: u32 = 12;
+const ST_STRING: u32 = 13;
+const ST_COMMENT: u32 = 14;
+const ST_OPERATOR: u32 = 15;
+
+const MOD_READONLY: u32 = 1 << 1;
+const MOD_STATIC: u32 = 1 << 2;
+const MOD_DEFAULT_LIBRARY: u32 = 1 << 4;
+
+fn compute_semantic_tokens(doc: &AnalyzedDoc, src: &str) -> Vec<u32> {
+    use std::collections::HashSet;
+
+    // Collect symbol sets from the analyzed program for accurate semantic classification
+    let mmio_names: HashSet<&str> = doc
+        .checked
+        .mmio_blocks
+        .iter()
+        .map(|b| doc.interner.resolve(b.name))
+        .collect();
+    let struct_names: HashSet<&str> = doc
+        .checked
+        .structs
+        .iter()
+        .map(|s| doc.interner.resolve(s.name))
+        .collect();
+    let enum_names: HashSet<&str> = doc
+        .checked
+        .enums
+        .iter()
+        .map(|e| doc.interner.resolve(e.name))
+        .collect();
+    let fn_names: HashSet<&str> = doc
+        .checked
+        .fn_sigs
+        .iter()
+        .map(|f| doc.interner.resolve(f.name))
+        .collect();
+    let extern_sym_names: HashSet<&str> = doc
+        .checked
+        .extern_symbols
+        .iter()
+        .map(|es| doc.interner.resolve(es.name))
+        .collect();
+    let mut static_names: HashMap<&str, bool> = HashMap::new();
+    for st in &doc.checked.statics {
+        static_names.insert(doc.interner.resolve(st.name), st.mutable);
+    }
+    let mut const_names: HashSet<&str> = HashSet::new();
+    let mut alias_names: HashSet<&str> = HashSet::new();
+    let mut ns_names: HashSet<&str> = HashSet::new();
+    for item in &doc.ast.items {
+        match item {
+            Item::Const(c) => {
+                const_names.insert(doc.interner.resolve(c.name));
+            }
+            Item::TypeAlias(ta) => {
+                alias_names.insert(doc.interner.resolve(ta.name));
+            }
+            Item::Import(imp) => {
+                if let Some((sym, _)) = imp.alias {
+                    ns_names.insert(doc.interner.resolve(sym));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Build raw (start_byte, end_byte, token_type, modifiers) entries
+    let mut raw: Vec<(usize, usize, u32, u32)> = Vec::new();
+
+    // 1. Scan comments (`//...` and nested `/* ... */`) directly from source
+    collect_comment_spans(src, &mut raw);
+
+    // 2. Lex tokens and classify semantically
+    let mut dummy = Diagnostics::new();
+    let toks = lex_with_offset(src, 0, &mut dummy);
+    let mut i = 0usize;
+    while i < toks.len() {
+        let tok = toks[i];
+        if tok.kind == TokenKind::Eof {
+            break;
+        }
+        let s = tok.span.start as usize;
+        let e = tok.span.end as usize;
+        let text = src.get(s..e).unwrap_or("");
+        let prev = if i > 0 { Some(toks[i - 1]) } else { None };
+        let next = toks.get(i + 1).copied();
+
+        match tok.kind {
+            // Attributes `@entry`, `@irq`, `@align`, `@bitfield`, etc. vs MMIO address `@ 0x1000`
+            TokenKind::At => {
+                if let Some(nt) = next
+                    && nt.kind == TokenKind::Ident
+                    && nt.span.start == tok.span.end
+                {
+                    raw.push((s, nt.span.end as usize, ST_MACRO, 0));
+                    i += 2;
+                    continue;
+                }
+                raw.push((s, e, ST_OPERATOR, 0));
+            }
+            TokenKind::KwMmio
+            | TokenKind::KwFn
+            | TokenKind::KwLet
+            | TokenKind::KwMut
+            | TokenKind::KwConst
+            | TokenKind::KwStatic
+            | TokenKind::KwExtern
+            | TokenKind::KwVolatile
+            | TokenKind::KwIf
+            | TokenKind::KwElse
+            | TokenKind::KwMatch
+            | TokenKind::KwWhile
+            | TokenKind::KwFor
+            | TokenKind::KwIn
+            | TokenKind::KwLoop
+            | TokenKind::KwWait
+            | TokenKind::KwCritical
+            | TokenKind::KwBreak
+            | TokenKind::KwContinue
+            | TokenKind::KwReturn
+            | TokenKind::KwAs
+            | TokenKind::KwTrue
+            | TokenKind::KwFalse
+            | TokenKind::KwAsm
+            | TokenKind::KwStruct
+            | TokenKind::KwEnum
+            | TokenKind::KwType
+            | TokenKind::KwStaticAssert
+            | TokenKind::KwDefer
+            | TokenKind::KwImpl
+            | TokenKind::KwImport => {
+                raw.push((s, e, ST_KEYWORD, 0));
+            }
+            TokenKind::IntLit | TokenKind::FloatLit => {
+                raw.push((s, e, ST_NUMBER, 0));
+            }
+            TokenKind::StrLit | TokenKind::CharLit => {
+                raw.push((s, e, ST_STRING, 0));
+            }
+            TokenKind::Ident => {
+                let prev_kind = prev.map(|p| p.kind);
+                let next_kind = next.map(|n| n.kind);
+                let (tt, mods) = if (prev_kind == Some(TokenKind::KwExtern) && text == "symbol")
+                    || (matches!(text, "ro" | "wo" | "rw" | "w1c" | "bit" | "bits" | "stride")
+                        && matches!(
+                            prev_kind,
+                            Some(
+                                TokenKind::Colon
+                                    | TokenKind::IntLit
+                                    | TokenKind::RBracket
+                                    | TokenKind::Ident
+                            )
+                        ))
+                    || (text == "from" && i >= 2 && toks[i - 2].kind == TokenKind::KwImport)
+                {
+                    (ST_KEYWORD, 0)
+                } else if matches!(
+                    text,
+                    "u8" | "u16"
+                        | "u32"
+                        | "u64"
+                        | "usize"
+                        | "i8"
+                        | "i16"
+                        | "i32"
+                        | "i64"
+                        | "isize"
+                        | "f32"
+                        | "f64"
+                        | "bool"
+                        | "Self"
+                        | "AtomicBool"
+                        | "AtomicU8"
+                        | "AtomicU16"
+                        | "AtomicU32"
+                        | "AtomicU64"
+                        | "AtomicUsize"
+                ) {
+                    (ST_TYPE, MOD_DEFAULT_LIBRARY)
+                } else if matches!(
+                    text,
+                    "size_of"
+                        | "align_of"
+                        | "offset_of"
+                        | "clz"
+                        | "ctz"
+                        | "popcnt"
+                        | "bswap"
+                        | "bitrev"
+                        | "rotl"
+                        | "rotr"
+                        | "fence"
+                        | "dmb"
+                        | "dsb"
+                        | "isb"
+                        | "assert"
+                        | "assert_eq"
+                ) {
+                    (ST_FUNCTION, MOD_DEFAULT_LIBRARY)
+                } else if prev_kind == Some(TokenKind::ColonColon) {
+                    if next_kind == Some(TokenKind::LParen)
+                        && !is_enum_before_colon(src, &toks, i, &enum_names)
+                    {
+                        (ST_FUNCTION, 0)
+                    } else {
+                        (ST_ENUM_MEMBER, 0)
+                    }
+                } else if prev_kind == Some(TokenKind::Dot) {
+                    if next_kind == Some(TokenKind::LParen) {
+                        (ST_METHOD, 0)
+                    } else {
+                        (ST_PROPERTY, 0)
+                    }
+                } else if mmio_names.contains(text) {
+                    (ST_INTERFACE, 0)
+                } else if struct_names.contains(text) {
+                    (ST_STRUCT, 0)
+                } else if enum_names.contains(text) {
+                    (ST_ENUM, 0)
+                } else if alias_names.contains(text) {
+                    (ST_TYPE, 0)
+                } else if ns_names.contains(text) {
+                    (ST_NAMESPACE, 0)
+                } else if extern_sym_names.contains(text) {
+                    (ST_VARIABLE, MOD_READONLY | MOD_STATIC)
+                } else if const_names.contains(text) {
+                    (ST_VARIABLE, MOD_READONLY)
+                } else if let Some(&is_mut) = static_names.get(text) {
+                    let m = if is_mut {
+                        MOD_STATIC
+                    } else {
+                        MOD_STATIC | MOD_READONLY
+                    };
+                    (ST_VARIABLE, m)
+                } else if fn_names.contains(text) || next_kind == Some(TokenKind::LParen) {
+                    (ST_FUNCTION, 0)
+                } else {
+                    (ST_VARIABLE, 0)
+                };
+                raw.push((s, e, tt, mods));
+            }
+            TokenKind::Arrow
+            | TokenKind::FatArrow
+            | TokenKind::DotDot
+            | TokenKind::DotDotEq
+            | TokenKind::Eq
+            | TokenKind::EqEq
+            | TokenKind::Bang
+            | TokenKind::BangEq
+            | TokenKind::Lt
+            | TokenKind::LtEq
+            | TokenKind::Gt
+            | TokenKind::GtEq
+            | TokenKind::Plus
+            | TokenKind::PlusEq
+            | TokenKind::PlusPercent
+            | TokenKind::PlusPercentEq
+            | TokenKind::PlusPipe
+            | TokenKind::PlusPipeEq
+            | TokenKind::Minus
+            | TokenKind::MinusEq
+            | TokenKind::MinusPercent
+            | TokenKind::MinusPercentEq
+            | TokenKind::MinusPipe
+            | TokenKind::MinusPipeEq
+            | TokenKind::Star
+            | TokenKind::StarEq
+            | TokenKind::StarPercent
+            | TokenKind::StarPercentEq
+            | TokenKind::StarPipe
+            | TokenKind::StarPipeEq
+            | TokenKind::Slash
+            | TokenKind::Percent
+            | TokenKind::Amp
+            | TokenKind::AmpEq
+            | TokenKind::AmpAmp
+            | TokenKind::Pipe
+            | TokenKind::PipeEq
+            | TokenKind::PipePipe
+            | TokenKind::Caret
+            | TokenKind::CaretEq
+            | TokenKind::Tilde
+            | TokenKind::Shl
+            | TokenKind::Shr => {
+                raw.push((s, e, ST_OPERATOR, 0));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    // Sort by start offset and split any multi-line tokens per line (required by LSP spec)
+    raw.sort_by_key(|t| (t.0, t.1));
+    let mut line_starts: Vec<usize> = vec![0];
+    for (idx, b) in src.bytes().enumerate() {
+        if b == b'\n' {
+            line_starts.push(idx + 1);
+        }
+    }
+
+    let mut data: Vec<u32> = Vec::with_capacity(raw.len() * 5);
+    let mut prev_line = 0u32;
+    let mut prev_col = 0u32;
+
+    for (start, end, tt, mods) in raw {
+        if start >= end || end > src.len() {
+            continue;
+        }
+        let mut seg_start = start;
+        while seg_start < end {
+            let line_idx = match line_starts.binary_search(&seg_start) {
+                Ok(i) => i,
+                Err(i) => i.saturating_sub(1),
+            };
+            let line_begin = line_starts[line_idx];
+            let next_line_nl = src[seg_start..end]
+                .find('\n')
+                .map(|rel| seg_start + rel)
+                .unwrap_or(end);
+            let seg_end = if next_line_nl > seg_start
+                && src.as_bytes().get(next_line_nl - 1) == Some(&b'\r')
+            {
+                next_line_nl - 1
+            } else {
+                next_line_nl
+            };
+
+            if seg_end > seg_start {
+                let line = line_idx as u32;
+                let col = src[line_begin..seg_start].encode_utf16().count() as u32;
+                let len = src[seg_start..seg_end].encode_utf16().count() as u32;
+                let delta_line = line.saturating_sub(prev_line);
+                let delta_col = if delta_line == 0 {
+                    col.saturating_sub(prev_col)
+                } else {
+                    col
+                };
+                data.push(delta_line);
+                data.push(delta_col);
+                data.push(len);
+                data.push(tt);
+                data.push(mods);
+                prev_line = line;
+                prev_col = col;
+            }
+            seg_start = next_line_nl.saturating_add(1);
+        }
+    }
+
+    data
+}
+
+fn is_enum_before_colon(
+    src: &str,
+    toks: &[crate::lexer::Token],
+    idx: usize,
+    enum_names: &std::collections::HashSet<&str>,
+) -> bool {
+    if idx >= 2 && toks[idx - 2].kind == TokenKind::Ident {
+        let s = toks[idx - 2].span.start as usize;
+        let e = toks[idx - 2].span.end as usize;
+        if let Some(name) = src.get(s..e) {
+            return enum_names.contains(name);
+        }
+    }
+    false
+}
+
+fn collect_comment_spans(src: &str, out: &mut Vec<(usize, usize, u32, u32)>) {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                let q = bytes[i];
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' && i + 1 < len {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == q {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'/' => {
+                let start = i;
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                out.push((start, i, ST_COMMENT, 0));
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                let start = i;
+                i += 2;
+                let mut depth = 1usize;
+                while i < len && depth > 0 {
+                    if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                out.push((start, i, ST_COMMENT, 0));
+            }
+            _ => i += 1,
+        }
     }
 }
 
