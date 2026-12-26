@@ -354,7 +354,7 @@ fn atomic_add(x: u64) -> u64 {
 | :--- | :--- |
 | `@entry` | Marks the program entry point (`() -> !`). Non-naked `@entry` automatically emits a target-native `__mantle_reset` startup trampoline (SP setup, `.data` copy from Flash, `.bss` zeroing, jump to entry); combine with `@naked` for a 100% manual assembly entry. |
 | `@naked` | Suppresses compiler prologue/epilogue; body may only contain `asm(...)` statements. |
-| `@irq` / `@irq(priority = N, vector = ...)` | Hardware interrupt handler: must be `() -> ()`, implies `@irq_safe` (`@no_fp` + `@no_alloc`), accounted for preemptively in `.stack_sizes` by priority group (default priority `0`), emits `"interrupt"="machine"` + `align 4` on RISC-V, and on Cortex-M installs into `.vectors` via `vector = "systick" \| "nmi" \| "hard_fault" \| "svcall" \| "pendsv" \| "irqN" \| N` (`N >= 2`). |
+| `@irq` / `@irq(priority = N, vector = ...)` | Hardware interrupt handler: must be `() -> ()`, implies `@irq_safe` (`@no_fp` + `@no_alloc`), accounted for preemptively in `.stack_sizes` by priority group (default priority `0`), emits `"interrupt"="machine"` + `align 4` on RISC-V, installs into `.vectors` on Cortex-M (`vector = "systick" \| "nmi" \| "hard_fault" \| "svcall" \| "pendsv" \| "irqN" \| N`, `N >= 2`), and on AArch64 emits a 2048-byte aligned `VBAR_EL1` vector table + caller-saved context-save (`208 B`) + `eret` trampolines (`vector = "sync" \| "irq" \| "fiq" \| "serror"`). |
 | `@test` / `@test(should_trap)` | Bare-metal unit test (`() -> ()`, cannot combine with `@entry`/`@irq`/`@naked`). Dead-stripped from normal builds; executed headlessly in QEMU via `mantle test [--filter <substr>]` alongside built-in `assert(cond)` and `assert_eq(a, b)`. `@test(should_trap)` expects a hardware trap and fails if the test completes normally. |
 | `@no_fp` | Statically forbids floating-point types/operations (`E0304`) and calls to non-`@no_fp` functions (`E0303`). |
 | `@irq_safe` | Implies `@no_fp` + `@no_alloc`; statically forbids calls to non-`@irq_safe` functions. |
@@ -389,9 +389,23 @@ name = "my_firmware"
 entry = "src/main.mantle"
 
 [target]
-board = "riscv64-qemu-virt" # or "riscv64-qemu-virt-fp", "aarch64-qemu-virt", "arm-cortex-m4", "arm-cortex-m4f", "arm-cortex-m4-qemu"
+board = "riscv64-qemu-virt" # Built-in: riscv64-qemu-virt, riscv64-qemu-virt-fp, riscv32-esp32c3,
+                            # aarch64-qemu-virt, arm-cortex-m0+, arm-cortex-m4, arm-cortex-m4f,
+                            # arm-cortex-m4-qemu, arm-cortex-m33, x86_64-freestanding
 opt = "2"                   # "0" | "2" | "z"
 format = "elf"              # "elf" | "bin" | "hex"
+# Optional custom target overrides (works with or without `board`):
+# triple = "riscv32-unknown-none-elf"
+# ptr_bits = 32
+# has_fpu = false
+# march = "rv32imac"
+# mcpu = "cortex-m33"
+# mabi = "ilp32"
+# mcmodel = "medany"
+# output_arch = "riscv"
+# clang_flags = ["-mno-red-zone"]
+# irq_hw_frame_bytes = 36
+# runner = ["probe-rs", "run", "--chip", "ESP32-C3", "{elf}"]
 
 [build]
 # extra_objects = ["vendor/startup.o"]

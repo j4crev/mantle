@@ -33,13 +33,13 @@ pub fn format_source(src: &str) -> Result<String, String> {
         }
         prev_blank = false;
 
-        // Compute leading dedent if the line starts with one or more closing braces `}`
+        // Compute leading dedent if the line starts with closing delimiters `}`, `)`, `]`
         let mut leading_closes = 0usize;
         for p in &raw_line {
             if matches!(
                 p,
                 Piece::Tok {
-                    kind: TokenKind::RBrace,
+                    kind: TokenKind::RBrace | TokenKind::RParen | TokenKind::RBracket,
                     ..
                 }
             ) {
@@ -56,14 +56,14 @@ pub fn format_source(src: &str) -> Result<String, String> {
         out.push_str(&format_line(&raw_line));
         out.push('\n');
 
-        // Update brace nesting depth for subsequent lines
+        // Update delimiter nesting depth (`{...}`, `(...)`, `[...]`) for subsequent lines
         let mut opens = 0usize;
         let mut closes = 0usize;
         for p in &raw_line {
             if let Piece::Tok { kind, .. } = p {
                 match kind {
-                    TokenKind::LBrace => opens += 1,
-                    TokenKind::RBrace => closes += 1,
+                    TokenKind::LBrace | TokenKind::LParen | TokenKind::LBracket => opens += 1,
+                    TokenKind::RBrace | TokenKind::RParen | TokenKind::RBracket => closes += 1,
                     _ => {}
                 }
             }

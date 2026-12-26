@@ -235,6 +235,8 @@ fn emit_llvm_ir_inner(
             "target datalayout = \"e-m:e-p:64:64-i64:64-i128:128-n32:64-S128\""
         )
         .unwrap();
+    } else if is_riscv && ptr_bits == 32 {
+        writeln!(out, "target datalayout = \"e-m:e-p:32:32-i64:64-n32-S128\"").unwrap();
     } else if target_triple.starts_with("aarch64") {
         writeln!(
             out,
@@ -245,6 +247,12 @@ fn emit_llvm_ir_inner(
         writeln!(
             out,
             "target datalayout = \"e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64\""
+        )
+        .unwrap();
+    } else if target_triple.starts_with("x86_64") {
+        writeln!(
+            out,
+            "target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\""
         )
         .unwrap();
     }
@@ -554,6 +562,10 @@ fn emit_llvm_ir_inner(
         writeln!(out).unwrap();
     }
 
+    let has_aarch64_irq = !test_mode
+        && target_triple.starts_with("aarch64")
+        && program.functions.iter().any(|f| f.meta.is_irq);
+
     if test_mode {
         emit_test_harness(&mut out, program, target_triple, ptr_bits, test_filter);
         writeln!(out).unwrap();
@@ -561,8 +573,10 @@ fn emit_llvm_ir_inner(
             &mut out,
             "__mantle_test_runner",
             target_triple,
+            ptr_bits,
             has_flash,
             program.has_fpu,
+            false,
         );
         writeln!(out).unwrap();
     } else if auto_reset && let Some(entry_name) = &program.entry_fn {
@@ -570,9 +584,16 @@ fn emit_llvm_ir_inner(
             &mut out,
             entry_name,
             target_triple,
+            ptr_bits,
             has_flash,
             program.has_fpu,
+            has_aarch64_irq,
         );
+        writeln!(out).unwrap();
+    }
+
+    if has_aarch64_irq {
+        emit_aarch64_vectors(&mut out, program);
         writeln!(out).unwrap();
     }
 
@@ -1155,8 +1176,14 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                         "  {res} = call {p_int} asm sideeffect \"mrs $0, daif; msr daifset, #2\", \"=&r,~{{memory}}\"() #3"
                     )
                     .unwrap();
+                } else if self.target_triple.starts_with("x86_64") {
+                    writeln!(
+                        self.out,
+                        "  {res} = call {p_int} asm sideeffect \"pushfq; pop $0; cli\", \"=&r,~{{memory}}\"() #3"
+                    )
+                    .unwrap();
                 } else {
-                    // ARM Cortex-M (thumbv7em / arm)
+                    // ARM Cortex-M (thumbv6m / thumbv7em / thumbv8m / arm)
                     writeln!(
                         self.out,
                         "  {res} = call {p_int} asm sideeffect \"mrs $0, primask; cpsid i\", \"=&r,~{{memory}}\"() #3"
@@ -1183,6 +1210,12 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                         "  call void asm sideeffect \"msr daif, $0\", \"r,~{{memory}}\"({p_int} {s}) #3"
                     )
                     .unwrap();
+                } else if self.target_triple.starts_with("x86_64") {
+                    writeln!(
+                        self.out,
+                        "  call void asm sideeffect \"push $0; popfq\", \"r,~{{memory}},~{{cc}}\"({p_int} {s}) #3"
+                    )
+                    .unwrap();
                 } else {
                     writeln!(
                         self.out,
@@ -1198,6 +1231,8 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                 BarrierIntrinsicOp::Dmb => {
                     let inst = if self.target_triple.starts_with("riscv") {
                         "fence rw, rw"
+                    } else if self.target_triple.starts_with("x86_64") {
+                        "mfence"
                     } else {
                         "dmb sy"
                     };
@@ -1210,6 +1245,8 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                 BarrierIntrinsicOp::Dsb => {
                     let inst = if self.target_triple.starts_with("riscv") {
                         "fence iorw, iorw"
+                    } else if self.target_triple.starts_with("x86_64") {
+                        "mfence"
                     } else {
                         "dsb sy"
                     };
@@ -1222,6 +1259,8 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                 BarrierIntrinsicOp::Isb => {
                     let inst = if self.target_triple.starts_with("riscv") {
                         "fence.i"
+                    } else if self.target_triple.starts_with("x86_64") {
+                        "lfence"
                     } else {
                         "isb"
                     };
@@ -2808,8 +2847,10 @@ fn emit_auto_reset(
     out: &mut String,
     entry_name: &str,
     target_triple: &str,
+    ptr_bits: u8,
     has_flash: bool,
     has_fpu: bool,
+    has_aarch64_irq: bool,
 ) {
     let asm_body = if target_triple.starts_with("riscv") {
         let mut s = String::from("la sp, __stack_top\n");
@@ -2817,33 +2858,40 @@ fn emit_auto_reset(
             // Enable RISC-V F/D extension in mstatus.FS (bits 14:13 = 01 Initial -> 0x2000)
             s.push_str("li t0, 0x2000\ncsrs mstatus, t0\n");
         }
+        let (ld_op, st_op, step) = if ptr_bits == 32 {
+            ("lw", "sw", 4)
+        } else {
+            ("ld", "sd", 8)
+        };
         if has_flash {
-            // Linker script aligns __data_load, __data_start, and __data_end to 8 bytes (RV64).
-            s.push_str(
+            writeln!(
+                s,
                 "la t0, __data_load\n\
                  la t1, __data_start\n\
                  la t2, __data_end\n\
                  1:\n\
                  bgeu t1, t2, 2f\n\
-                 ld t3, 0(t0)\n\
-                 sd t3, 0(t1)\n\
-                 addi t0, t0, 8\n\
-                 addi t1, t1, 8\n\
+                 {ld_op} t3, 0(t0)\n\
+                 {st_op} t3, 0(t1)\n\
+                 addi t0, t0, {step}\n\
+                 addi t1, t1, {step}\n\
                  j 1b\n\
-                 2:\n",
-            );
+                 2:"
+            )
+            .unwrap();
         }
-        // Linker script aligns __bss_start and __bss_end to 8 bytes (RV64).
-        s.push_str(
+        writeln!(
+            s,
             "la t0, __bss_start\n\
              la t1, __bss_end\n\
              3:\n\
              bgeu t0, t1, 4f\n\
-             sd zero, 0(t0)\n\
-             addi t0, t0, 8\n\
+             {st_op} zero, 0(t0)\n\
+             addi t0, t0, {step}\n\
              j 3b\n\
-             4:\n",
-        );
+             4:"
+        )
+        .unwrap();
         writeln!(s, "tail {entry_name}").unwrap();
         s
     } else if target_triple.starts_with("aarch64") {
@@ -2855,6 +2903,15 @@ fn emit_auto_reset(
         if has_fpu {
             // Enable FP/SIMD at EL1 via CPACR_EL1.FPEN = 0b11 (bits 21:20)
             s.push_str("mov x0, #0x00300000\nmsr cpacr_el1, x0\nisb\n");
+        }
+        if has_aarch64_irq {
+            // Install 2048-byte aligned VBAR_EL1 exception vector table
+            s.push_str(
+                "adrp x0, __mantle_aarch64_vectors\n\
+                 add x0, x0, :lo12:__mantle_aarch64_vectors\n\
+                 msr vbar_el1, x0\n\
+                 isb\n",
+            );
         }
         if has_flash {
             s.push_str(
@@ -2887,9 +2944,41 @@ fn emit_auto_reset(
         );
         writeln!(s, "b {entry_name}").unwrap();
         s
+    } else if target_triple.starts_with("thumbv6m") {
+        // Thumb-1 (ARM Cortex-M0/M0+): no movw/movt or post-indexed ldr/str.
+        let mut s = String::new();
+        if has_flash {
+            s.push_str(
+                "ldr r0, =__data_load\n\
+                 ldr r1, =__data_start\n\
+                 ldr r2, =__data_end\n\
+                 1:\n\
+                 cmp r1, r2\n\
+                 bhs 2f\n\
+                 ldr r3, [r0]\n\
+                 str r3, [r1]\n\
+                 adds r0, #4\n\
+                 adds r1, #4\n\
+                 b 1b\n\
+                 2:\n",
+            );
+        }
+        s.push_str(
+            "ldr r0, =__bss_start\n\
+             ldr r1, =__bss_end\n\
+             movs r2, #0\n\
+             3:\n\
+             cmp r0, r1\n\
+             bhs 4f\n\
+             str r2, [r0]\n\
+             adds r0, #4\n\
+             b 3b\n\
+             4:\n",
+        );
+        writeln!(s, "bl {entry_name}").unwrap();
+        s
     } else if target_triple.starts_with("thumb") || target_triple.starts_with("arm") {
-        // On ARM Cortex-M, initial SP is loaded by hardware from `.vectors[0]`.
-        // Linker script aligns .data and .bss boundaries to 4 bytes.
+        // On ARM Cortex-M4/M33, initial SP is loaded by hardware from `.vectors[0]`.
         let mut s = String::new();
         if has_fpu {
             // Enable Cortex-M4F CP10/CP11 full access in SCB->CPACR (0xE000_ED88)
@@ -2935,6 +3024,23 @@ fn emit_auto_reset(
         );
         writeln!(s, "bl {entry_name}").unwrap();
         s
+    } else if target_triple.starts_with("x86_64") {
+        format!(
+            "leaq __stack_top(%rip), %rsp\n\
+             leaq __bss_start(%rip), %rdi\n\
+             leaq __bss_end(%rip), %rcx\n\
+             subq %rdi, %rcx\n\
+             xorl %eax, %eax\n\
+             1:\n\
+             testq %rcx, %rcx\n\
+             jbe 2f\n\
+             movb %al, (%rdi)\n\
+             incq %rdi\n\
+             decq %rcx\n\
+             jmp 1b\n\
+             2:\n\
+             jmp {entry_name}\n"
+        )
     } else {
         format!("b {entry_name}\n")
     };
@@ -2948,6 +3054,118 @@ fn emit_auto_reset(
     writeln!(out, "entry:").unwrap();
     writeln!(out, "  call void asm sideeffect \"{escaped}\", \"\"() #2").unwrap();
     writeln!(out, "  unreachable").unwrap();
+    writeln!(out, "}}").unwrap();
+}
+
+/// Emits an aligned 16-entry AArch64 EL1 `VBAR_EL1` vector table (`.text.vectors`, align 2048)
+/// and full caller-saved context-save (`x0`..`x18`, `x29`, `x30`) + `eret` trampolines for `@irq`.
+fn emit_aarch64_vectors(out: &mut String, program: &MirProgram) {
+    // Map AArch64 exception classes (0 = Sync, 1 = IRQ, 2 = FIQ, 3 = SError)
+    let mut slots: [Option<&str>; 4] = [None; 4];
+    for func in &program.functions {
+        if !func.meta.is_irq {
+            continue;
+        }
+        match func.meta.irq_vector {
+            Some(1000) => slots[0] = Some(func.name.as_str()),
+            Some(1001) => slots[1] = Some(func.name.as_str()),
+            Some(1002) => slots[2] = Some(func.name.as_str()),
+            Some(1003) => slots[3] = Some(func.name.as_str()),
+            None if slots[1].is_none() => {
+                slots[1] = Some(func.name.as_str());
+            }
+            _ => {}
+        }
+    }
+
+    // Default handler for unwired exception slots
+    writeln!(
+        out,
+        "define dso_local void @__mantle_aarch64_default_irq() #1 section \".text.irq\" {{"
+    )
+    .unwrap();
+    writeln!(out, "entry:").unwrap();
+    writeln!(
+        out,
+        "  call void asm sideeffect \"eret\", \"\"() #2\n  unreachable"
+    )
+    .unwrap();
+    writeln!(out, "}}").unwrap();
+
+    // Context-save + bl <handler> + restore + eret trampolines (208 B 16-byte aligned frame)
+    for (idx, handler_opt) in slots.iter().enumerate() {
+        let Some(handler) = handler_opt else {
+            continue;
+        };
+        let tramp = format!(
+            "sub sp, sp, #208\n\
+             stp x0, x1, [sp, #0]\n\
+             stp x2, x3, [sp, #16]\n\
+             stp x4, x5, [sp, #32]\n\
+             stp x6, x7, [sp, #48]\n\
+             stp x8, x9, [sp, #64]\n\
+             stp x10, x11, [sp, #80]\n\
+             stp x12, x13, [sp, #96]\n\
+             stp x14, x15, [sp, #112]\n\
+             stp x16, x17, [sp, #128]\n\
+             stp x18, x29, [sp, #144]\n\
+             str x30, [sp, #160]\n\
+             bl {handler}\n\
+             ldr x30, [sp, #160]\n\
+             ldp x18, x29, [sp, #144]\n\
+             ldp x16, x17, [sp, #128]\n\
+             ldp x14, x15, [sp, #112]\n\
+             ldp x12, x13, [sp, #96]\n\
+             ldp x10, x11, [sp, #80]\n\
+             ldp x8, x9, [sp, #64]\n\
+             ldp x6, x7, [sp, #48]\n\
+             ldp x4, x5, [sp, #32]\n\
+             ldp x2, x3, [sp, #16]\n\
+             ldp x0, x1, [sp, #0]\n\
+             add sp, sp, #208\n\
+             eret"
+        );
+        let esc = escape_llvm_asm(&tramp);
+        writeln!(
+            out,
+            "define dso_local void @__mantle_aarch64_irq_tramp_{idx}() #1 section \".text.irq\" {{"
+        )
+        .unwrap();
+        writeln!(out, "entry:").unwrap();
+        writeln!(
+            out,
+            "  call void asm sideeffect \"{esc}\", \"\"() #2\n  unreachable"
+        )
+        .unwrap();
+        writeln!(out, "}}").unwrap();
+    }
+
+    // 16-entry VBAR_EL1 table (4 groups x 4 vectors, each 128 bytes apart)
+    let mut vec_asm = String::new();
+    for group in 0..4 {
+        for (kind, slot) in slots.iter().enumerate() {
+            if group > 0 || kind > 0 {
+                vec_asm.push_str(".balign 128\n");
+            }
+            if (group == 0 || group == 1) && slot.is_some() {
+                writeln!(vec_asm, "b __mantle_aarch64_irq_tramp_{kind}").unwrap();
+            } else {
+                vec_asm.push_str("b __mantle_aarch64_default_irq\n");
+            }
+        }
+    }
+    let esc_vec = escape_llvm_asm(vec_asm.trim_end());
+    writeln!(
+        out,
+        "define dso_local void @__mantle_aarch64_vectors() #1 section \".text.vectors\" align 2048 {{"
+    )
+    .unwrap();
+    writeln!(out, "entry:").unwrap();
+    writeln!(
+        out,
+        "  call void asm sideeffect \"{esc_vec}\", \"\"() #2\n  unreachable"
+    )
+    .unwrap();
     writeln!(out, "}}").unwrap();
 }
 

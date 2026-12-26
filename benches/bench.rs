@@ -482,16 +482,16 @@ fn build_c_equivalent(
 
     let mut cmd = Command::new("clang");
     cmd.arg(format!("--target={}", board.target_triple));
-    if let Some(march) = board.march {
+    if let Some(ref march) = board.march {
         cmd.arg(format!("-march={march}"));
     }
-    if let Some(mcpu) = board.mcpu {
+    if let Some(ref mcpu) = board.mcpu {
         cmd.arg(format!("-mcpu={mcpu}"));
     }
-    if let Some(mabi) = board.mabi {
+    if let Some(ref mabi) = board.mabi {
         cmd.arg(format!("-mabi={mabi}"));
     }
-    if let Some(mcmodel) = board.mcmodel {
+    if let Some(ref mcmodel) = board.mcmodel {
         cmd.arg(format!("-mcmodel={mcmodel}"));
     }
     let out = cmd
@@ -1034,10 +1034,10 @@ fn parse_metric_lines(stdout: &str) -> Vec<(String, u64, u64)> {
 }
 
 fn run_qemu_icount(board: &BoardProfile, elf: &Path) -> String {
-    let out = Command::new(board.qemu_bin)
+    let out = Command::new(&board.qemu_bin)
         .args([
             "-machine",
-            board.qemu_machine,
+            &board.qemu_machine,
             "-bios",
             "none",
             "-icount",

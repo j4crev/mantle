@@ -99,22 +99,27 @@ cargo test
 ## CLI Usage
 
 ```sh
+mantle new   <name> [--board <name>]   # Create a new Mantle project directory with starter code
+mantle init  [--board <name>]          # Initialize mantle.toml + src/main.mantle in `.`
 mantle check [target]                  # Lex, parse, typecheck, and run static safety checks
 mantle build [target] [options]        # Compile, link, and run ELF + .stack_sizes audit
-mantle run   [target] [options]        # Build and boot in QEMU with UART streamed to stdout
+mantle run   [target] [options]        # Build and boot in QEMU (or custom target.runner)
 mantle test  [target] [options]        # Build and run @test functions headlessly in QEMU
-mantle size  [target] [options]        # Display Flash/RAM section sizes & .stack_sizes call tree
+mantle size  [target] [--json]         # Display Flash/RAM section sizes & .stack_sizes call tree
+mantle disasm [target] [options]       # Build and disassemble linked ELF via llvm-objdump/objdump
+mantle clean [target]                  # Remove .mantle/ build artifacts
 mantle fmt   [--check] [paths...]      # Format .mantle files in-place (or verify with --check)
 mantle lsp   [--board <name>]          # Run the Mantle Language Server over stdio (JSON-RPC 2.0)
-mantle svd   <chip.svd> [-o out.mantle] # Generate `mmio` blocks from CMSIS-SVD XML
+mantle svd   <chip.svd> [-o out.mantle] # Generate mmio blocks, enums, & IRQ constants from SVD
 ```
 
 `[target]` can be a single `.mantle` file, a project directory, a `mantle.toml` path, or omitted (auto-loads `./mantle.toml`).
 
 Common options:
-- `--board <name>` — target board profile (`riscv64-qemu-virt`, `riscv64-qemu-virt-fp`, `aarch64-qemu-virt`, `arm-cortex-m4`, `arm-cortex-m4f`, `arm-cortex-m4-qemu`; default: `riscv64-qemu-virt`)
+- `--board <name>` — target board profile (`riscv64-qemu-virt`, `riscv64-qemu-virt-fp`, `riscv32-esp32c3`, `aarch64-qemu-virt`, `arm-cortex-m0+`, `arm-cortex-m4`, `arm-cortex-m4f`, `arm-cortex-m4-qemu`, `arm-cortex-m33`, `x86_64-freestanding`; default: `riscv64-qemu-virt`)
 - `--opt <0|2|z>` — optimization level (default: `2`)
 - `--format <elf|bin|hex>` — output image format for `build` (`elf`, flat binary `bin`, or Intel HEX `hex`; default: `elf`)
+- `--json` — for `size`, emit machine-readable JSON for CI footprint/stack tracking
 - `--link-obj <path>` — link an additional external `.o`/`.a` object or archive (repeatable; also configurable via `extra_objects` / `libs` in `mantle.toml`)
 - `--filter <substr>` — for `test`, run only `@test` / `@test(should_trap)` functions matching substring
 - `-g`, `--debug` — emit DWARF debug info (`.debug_info` / `.debug_line`)

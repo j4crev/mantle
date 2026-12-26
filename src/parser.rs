@@ -486,6 +486,10 @@ impl<'a> Parser<'a> {
                             "debug_mon" | "debugmon" => 12,
                             "pendsv" => 14,
                             "systick" => 15,
+                            "sync" | "el1_sync" => 1000,
+                            "irq" | "el1_irq" => 1001,
+                            "fiq" | "el1_fiq" => 1002,
+                            "serror" | "el1_serror" => 1003,
                             other => {
                                 if let Some(rest) = other.strip_prefix("irq")
                                     && let Ok(n) = rest.parse::<u32>()
@@ -496,7 +500,7 @@ impl<'a> Parser<'a> {
                                         "E0027",
                                         s_tok.span,
                                         format!(
-                                            "unknown Cortex-M vector name '{other}' (supported: nmi, hard_fault, mem_manage, bus_fault, usage_fault, svcall, debug_mon, pendsv, systick, irqN, or a numeric slot >= 2)"
+                                            "unknown interrupt vector name '{other}' (supported: Cortex-M nmi/hard_fault/mem_manage/bus_fault/usage_fault/svcall/debug_mon/pendsv/systick/irqN, AArch64 sync/irq/fiq/serror, or a numeric slot >= 2)"
                                         ),
                                     );
                                     return None;

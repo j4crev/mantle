@@ -219,6 +219,12 @@ impl FileMap {
     pub fn primary_filename(&self) -> Option<&str> {
         self.files.first().map(|f| f.name.as_str())
     }
+
+    pub fn iter_files(&self) -> impl Iterator<Item = (&str, &str, u32)> {
+        self.files
+            .iter()
+            .map(|f| (f.name.as_str(), f.src.as_str(), f.base))
+    }
 }
 
 impl fmt::Display for Span {

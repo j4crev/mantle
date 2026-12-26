@@ -2046,7 +2046,7 @@ fn tier1_linker_stack_section_and_multiarch_test_harness_ir() {
         let mir = lower(&ast, &checked, &interner);
         let ir = emit_test_llvm_ir(
             &mir,
-            board.target_triple,
+            &board.target_triple,
             board.ptr_bits,
             board.flash_origin.is_some(),
             None,
@@ -2741,4 +2741,547 @@ fn layout_info() -> usize {
         .and_then(|rg| rg.get("start"))
         .and_then(|st| st.get("line"));
     assert_eq!(def_line, Some(&JsonVal::Num(0)));
+}
+
+#[test]
+fn tier3_custom_target_toml_runner_and_new_board_profiles() {
+    use mantle::project::load_manifest;
+    use mantle::qemu::runner_command;
+    use std::path::Path;
+
+    // 1. New built-in board profiles
+    let rv32 = BoardProfile::from_name("riscv32-esp32c3").expect("riscv32 profile");
+    assert_eq!(rv32.ptr_bits, 32);
+    assert_eq!(rv32.march.as_deref(), Some("rv32imac"));
+    let m0p = BoardProfile::from_name("arm-cortex-m0+").expect("cortex-m0+ profile");
+    assert_eq!(m0p.target_triple, "thumbv6m-none-eabi");
+    let m33 = BoardProfile::from_name("arm-cortex-m33").expect("cortex-m33 profile");
+    assert_eq!(m33.target_triple, "thumbv8m.main-none-eabi");
+    let x64 = BoardProfile::from_name("x86_64-freestanding").expect("x86_64 profile");
+    assert_eq!(x64.ptr_bits, 64);
+    assert!(x64.extra_clang_flags.iter().any(|f| f == "-mno-red-zone"));
+
+    // 2. Custom [target] definitions + runner in mantle.toml
+    let dir = std::env::temp_dir().join("mantle_test_tier3_custom_target");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mp = dir.join("mantle.toml");
+    std::fs::write(
+        &mp,
+        r#"
+[package]
+name = "esp_sensor"
+entry = "src/main.mantle"
+
+[target]
+triple = "riscv32-unknown-none-elf"
+march = "rv32imac"
+mabi = "ilp32"
+mcmodel = "medany"
+irq_hw_frame_bytes = 64
+clang_flags = ["-mrelax"]
+runner = ["probe-rs", "run", "--chip", "ESP32-C3", "{elf}"]
+
+[memory]
+flash = { origin = 0x4200_0000, length = "4M" }
+ram = { origin = 0x3FC8_0000, length = "384K" }
+stack = "16K"
+"#,
+    )
+    .unwrap();
+    let m = load_manifest(&mp).expect("custom target manifest parse failed");
+    assert_eq!(m.board.target_triple, "riscv32-unknown-none-elf");
+    assert_eq!(m.board.ptr_bits, 32);
+    assert_eq!(m.board.irq_hw_frame_bytes, 64);
+    assert_eq!(m.board.extra_clang_flags, vec!["-mrelax".to_owned()]);
+    let (prog, args) = runner_command(&m.board, Path::new("/tmp/app.elf")).expect("runner");
+    assert_eq!(prog, "probe-rs");
+    assert_eq!(args, vec!["run", "--chip", "ESP32-C3", "/tmp/app.elf"]);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 3. AArch64 @irq vector table (VBAR_EL1 + context-save + eret) IR generation
+    let aa64 = BoardProfile::aarch64_qemu_virt();
+    let aa64_src = r#"
+static TICKS: AtomicU64 = 0;
+
+@irq(vector = "irq")
+fn on_irq() {
+    let _ = TICKS.add(1);
+}
+
+@irq(vector = "sync")
+fn on_sync() {
+    let _ = TICKS.add(10);
+}
+
+@entry
+fn kmain() -> ! {
+    loop {
+        asm("wfi");
+    }
+}
+"#;
+    let out = check_source("aa64_irq.mantle", aa64_src, &aa64).expect("aarch64 irq check");
+    assert!(out.llvm_ir.contains("@__mantle_aarch64_vectors"));
+    assert!(out.llvm_ir.contains("align 2048"));
+    assert!(out.llvm_ir.contains("msr vbar_el1"));
+    assert!(out.llvm_ir.contains("bl on_irq"));
+    assert!(out.llvm_ir.contains("bl on_sync"));
+    assert!(out.llvm_ir.contains("eret"));
+}
+
+#[test]
+fn tier3_svd_clusters_enums_interrupts_and_xml_comments() {
+    use mantle::svd::svd_to_mantle;
+
+    let xml = r#"
+<!-- Device SVD with comments, interrupts, clusters, and enumeratedValues -->
+<device>
+  <peripherals>
+    <peripheral>
+      <name>DMA0</name>
+      <baseAddress>0x40020000</baseAddress>
+      <!-- Interrupt definition -->
+      <interrupt>
+        <name>DMA0_CH0</name>
+        <value>11</value>
+      </interrupt>
+      <interrupt>
+        <name>DMA0_ERR</name>
+        <value>12</value>
+      </interrupt>
+      <registers>
+        <register>
+          <name>GCR</name>
+          <addressOffset>0x00</addressOffset>
+          <size>32</size>
+          <access>read-write</access>
+          <fields>
+            <field>
+              <name>MODE</name>
+              <bitOffset>0</bitOffset>
+              <bitWidth>2</bitWidth>
+              <enumeratedValues>
+                <enumeratedValue><name>Disabled</name><value>0</value></enumeratedValue>
+                <enumeratedValue><name>Normal</name><value>1</value></enumeratedValue>
+                <enumeratedValue><name>Circular</name><value>2</value></enumeratedValue>
+              </enumeratedValues>
+            </field>
+          </fields>
+        </register>
+        <!-- Channel cluster array -->
+        <cluster>
+          <name>CH[%s]</name>
+          <dim>4</dim>
+          <dimIncrement>0x10</dimIncrement>
+          <addressOffset>0x100</addressOffset>
+          <register>
+            <name>CTRL</name>
+            <addressOffset>0x00</addressOffset>
+            <size>32</size>
+            <access>read-write</access>
+            <fields>
+              <field><name>EN</name><bitOffset>0</bitOffset><bitWidth>1</bitWidth></field>
+            </fields>
+          </register>
+          <register>
+            <name>CNT</name>
+            <addressOffset>0x04</addressOffset>
+            <size>32</size>
+            <access>read-write</access>
+          </register>
+        </cluster>
+      </registers>
+    </peripheral>
+  </peripherals>
+</device>
+"#;
+
+    let generated = svd_to_mantle(xml).expect("svd_to_mantle failed");
+    assert!(
+        generated.contains("const IRQ_DMA0_CH0: u32 = 11;"),
+        "{generated}"
+    );
+    assert!(
+        generated.contains("const IRQ_DMA0_ERR: u32 = 12;"),
+        "{generated}"
+    );
+    assert!(
+        generated.contains("enum DMA0_GCR_MODE: u8 {"),
+        "{generated}"
+    );
+    assert!(generated.contains("Circular = 0x2,"), "{generated}");
+    assert!(
+        generated.contains("ch_ctrl: rw [u32; 4] @ 0x100 stride 0x10 {"),
+        "{generated}"
+    );
+    assert!(
+        generated.contains("ch_cnt: rw [u32; 4] @ 0x104 stride 0x10,"),
+        "{generated}"
+    );
+
+    // Generated code must pass full Mantle typechecking cleanly!
+    let cm4 = BoardProfile::arm_cortex_m4();
+    let _ = check_source("svd_gen.mantle", &generated, &cm4)
+        .expect("generated SVD Mantle code must typecheck cleanly");
+}
+
+#[test]
+fn tier3_formatter_paren_and_bracket_multiline_indentation() {
+    use mantle::fmt::format_source;
+
+    let messy = r#"fn demo(
+a: u32,
+b: u32,
+) -> u32 {
+let table: [u8; 4] = [
+1,
+2,
+3,
+4,
+];
+asm(
+"nop",
+clobber("memory"),
+);
+return a + b + (table[0] as u32);
+}
+"#;
+    let once = format_source(messy).expect("format failed");
+    let twice = format_source(&once).expect("second format failed");
+    assert_eq!(once, twice, "formatter must be idempotent:\n{once}");
+    assert!(
+        once.contains("fn demo(\n    a: u32,\n    b: u32,\n) -> u32 {"),
+        "{once}"
+    );
+    assert!(
+        once.contains(
+            "    let table: [u8; 4] = [\n        1,\n        2,\n        3,\n        4,\n    ];"
+        ),
+        "{once}"
+    );
+    assert!(
+        once.contains("    asm(\n        \"nop\",\n        clobber(\"memory\"),\n    );"),
+        "{once}"
+    );
+}
+
+#[test]
+fn tier3_lsp_completion_symbols_references_inlay_hints_and_unsaved_imports() {
+    use mantle::lsp::{JsonVal, LspServer};
+
+    let dir = std::env::temp_dir().join("mantle_test_tier3_lsp_ws");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Auto-detect arm-cortex-m4 (32-bit) from mantle.toml
+    std::fs::write(
+        dir.join("mantle.toml"),
+        "[package]\nname = \"ws\"\nentry = \"main.mantle\"\n[target]\nboard = \"arm-cortex-m4\"\n",
+    )
+    .unwrap();
+
+    let b_path = dir.join("b.mantle");
+    let a_path = dir.join("a.mantle");
+    let main_path = dir.join("main.mantle");
+    std::fs::write(&b_path, "const MAGIC: u32 = 1;\n").unwrap();
+    std::fs::write(
+        &a_path,
+        "import \"b.mantle\";\nfn get_magic() -> u32 { return MAGIC; }\n",
+    )
+    .unwrap();
+
+    let main_src = r#"import "a.mantle";
+
+mmio Uart0 @ 0x1000_0000 {
+    thr: wo u8 @ 0x00,
+    lsr: ro u8 @ 0x05 {
+        tx_empty: bit 5,
+    },
+}
+
+enum Mode: u8 {
+    Off = 0,
+    Fast = 1,
+}
+
+struct Counter {
+    val: u32,
+}
+
+impl Counter {
+    fn new() -> Self {
+        return Counter { val: 0 };
+    }
+    fn bump(&mut self) {
+        self.val +%= 1;
+    }
+}
+
+fn demo() -> u32 {
+    let mut c = Counter::new();
+    let m = Mode::Fast;
+    let x = get_magic();
+    let _ = m;
+    c.bump();
+    Uart0.thr = 65;
+    let _r = Uart0.lsr.tx_empty;
+    return c.val + x;
+}
+"#;
+    std::fs::write(&main_path, main_src).unwrap();
+
+    let mut server = LspServer::default();
+    let main_uri = format!("file://{}", main_path.display());
+    let b_uri = format!("file://{}", b_path.display());
+
+    // Open main.mantle -> transitive import a.mantle -> b.mantle works with zero errors
+    let open_main = JsonVal::Obj(vec![
+        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+        ("method".into(), JsonVal::Str("textDocument/didOpen".into())),
+        (
+            "params".into(),
+            JsonVal::Obj(vec![(
+                "textDocument".into(),
+                JsonVal::Obj(vec![
+                    ("uri".into(), JsonVal::Str(main_uri.clone())),
+                    ("languageId".into(), JsonVal::Str("mantle".into())),
+                    ("version".into(), JsonVal::Num(1)),
+                    ("text".into(), JsonVal::Str(main_src.into())),
+                ]),
+            )]),
+        ),
+    ]);
+    let (resps, _) = server.handle_message(&open_main);
+    let diags = resps[0]
+        .get("params")
+        .and_then(|p| p.get("diagnostics"))
+        .and_then(|d| match d {
+            JsonVal::Arr(a) => Some(a),
+            _ => None,
+        })
+        .expect("diagnostics");
+    assert!(
+        diags.is_empty(),
+        "expected clean transitive check, got {diags:?}"
+    );
+
+    // 2. Unsaved in-memory edit to `b.mantle` (renaming MAGIC -> MAGIC2) causes error in `main.mantle`!
+    let open_b = JsonVal::Obj(vec![
+        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+        ("method".into(), JsonVal::Str("textDocument/didOpen".into())),
+        (
+            "params".into(),
+            JsonVal::Obj(vec![(
+                "textDocument".into(),
+                JsonVal::Obj(vec![
+                    ("uri".into(), JsonVal::Str(b_uri.clone())),
+                    ("languageId".into(), JsonVal::Str("mantle".into())),
+                    ("version".into(), JsonVal::Num(1)),
+                    (
+                        "text".into(),
+                        JsonVal::Str("const MAGIC2: u32 = 2;\n".into()),
+                    ),
+                ]),
+            )]),
+        ),
+    ]);
+    let _ = server.handle_message(&open_b);
+    // Verify `b.mantle` edit is picked up live when re-analyzing `a.mantle` (in-memory)
+    let a_uri = format!("file://{}", a_path.display());
+    let open_a = JsonVal::Obj(vec![
+        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+        ("method".into(), JsonVal::Str("textDocument/didOpen".into())),
+        (
+            "params".into(),
+            JsonVal::Obj(vec![(
+                "textDocument".into(),
+                JsonVal::Obj(vec![
+                    ("uri".into(), JsonVal::Str(a_uri.clone())),
+                    ("languageId".into(), JsonVal::Str("mantle".into())),
+                    ("version".into(), JsonVal::Num(1)),
+                    (
+                        "text".into(),
+                        JsonVal::Str(
+                            "import \"b.mantle\";\nfn get_magic() -> u32 { return MAGIC; }\n"
+                                .into(),
+                        ),
+                    ),
+                ]),
+            )]),
+        ),
+    ]);
+    let (a_resps, _) = server.handle_message(&open_a);
+    let a_diags = a_resps[0]
+        .get("params")
+        .and_then(|p| p.get("diagnostics"))
+        .and_then(|d| match d {
+            JsonVal::Arr(a) => Some(a),
+            _ => None,
+        })
+        .expect("a diags");
+    assert!(
+        a_diags
+            .iter()
+            .any(|d| d.get("code") == Some(&JsonVal::Str("E0060".into()))),
+        "expected unsaved b.mantle buffer to trigger E0060 in a.mantle: {a_diags:?}"
+    );
+    // Restore b.mantle in memory
+    let restore_b = JsonVal::Obj(vec![
+        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+        (
+            "method".into(),
+            JsonVal::Str("textDocument/didChange".into()),
+        ),
+        (
+            "params".into(),
+            JsonVal::Obj(vec![
+                (
+                    "textDocument".into(),
+                    JsonVal::Obj(vec![
+                        ("uri".into(), JsonVal::Str(b_uri)),
+                        ("version".into(), JsonVal::Num(2)),
+                    ]),
+                ),
+                (
+                    "contentChanges".into(),
+                    JsonVal::Arr(vec![JsonVal::Obj(vec![(
+                        "text".into(),
+                        JsonVal::Str("const MAGIC: u32 = 1;\n".into()),
+                    )])]),
+                ),
+            ]),
+        ),
+    ]);
+    let _ = server.handle_message(&restore_b);
+
+    // 3. Hardware-aware completions: `Uart0.` (line 33, col 10 -> after `Uart0.`), `Uart0.lsr.` (line 34, col 23), `Mode::` (line 29, col 18), `c.` (line 32, col 6)
+    let req_comp = |srv: &mut LspServer, id: i64, line: i64, ch: i64| -> Vec<String> {
+        let req = JsonVal::Obj(vec![
+            ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+            ("id".into(), JsonVal::Num(id)),
+            (
+                "method".into(),
+                JsonVal::Str("textDocument/completion".into()),
+            ),
+            (
+                "params".into(),
+                JsonVal::Obj(vec![
+                    (
+                        "textDocument".into(),
+                        JsonVal::Obj(vec![("uri".into(), JsonVal::Str(main_uri.clone()))]),
+                    ),
+                    (
+                        "position".into(),
+                        JsonVal::Obj(vec![
+                            ("line".into(), JsonVal::Num(line)),
+                            ("character".into(), JsonVal::Num(ch)),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]);
+        let (r, _) = srv.handle_message(&req);
+        match r[0].get("result") {
+            Some(JsonVal::Arr(items)) => items
+                .iter()
+                .filter_map(|it| {
+                    it.get("label")
+                        .and_then(|l| l.as_str())
+                        .map(|s| s.to_owned())
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    let uart_regs = req_comp(&mut server, 10, 33, 10); // `    Uart0.`
+    assert!(uart_regs.contains(&"thr".to_owned()), "{uart_regs:?}");
+    assert!(uart_regs.contains(&"lsr".to_owned()), "{uart_regs:?}");
+    let lsr_bfs = req_comp(&mut server, 11, 34, 23); // `    let _r = Uart0.lsr.`
+    assert!(lsr_bfs.contains(&"tx_empty".to_owned()), "{lsr_bfs:?}");
+    let enum_vars = req_comp(&mut server, 12, 29, 18); // `    let m = Mode::`
+    assert!(enum_vars.contains(&"Off".to_owned()), "{enum_vars:?}");
+    assert!(enum_vars.contains(&"Fast".to_owned()), "{enum_vars:?}");
+    let struct_mem = req_comp(&mut server, 13, 32, 6); // `    c.`
+    assert!(struct_mem.contains(&"val".to_owned()), "{struct_mem:?}");
+    assert!(struct_mem.contains(&"bump".to_owned()), "{struct_mem:?}");
+
+    // 4. Document symbols
+    let sym_req = JsonVal::Obj(vec![
+        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+        ("id".into(), JsonVal::Num(14)),
+        (
+            "method".into(),
+            JsonVal::Str("textDocument/documentSymbol".into()),
+        ),
+        (
+            "params".into(),
+            JsonVal::Obj(vec![(
+                "textDocument".into(),
+                JsonVal::Obj(vec![("uri".into(), JsonVal::Str(main_uri.clone()))]),
+            )]),
+        ),
+    ]);
+    let (sres, _) = server.handle_message(&sym_req);
+    let syms_json = sres[0].serialize();
+    assert!(syms_json.contains("\"Uart0\""), "{syms_json}");
+    assert!(syms_json.contains("\"Counter\""), "{syms_json}");
+    assert!(syms_json.contains("\"impl Counter\""), "{syms_json}");
+
+    // 5. References for `get_magic` (line 30, col 15) -> found in both `main.mantle` and `a.mantle`!
+    let ref_req = JsonVal::Obj(vec![
+        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+        ("id".into(), JsonVal::Num(15)),
+        (
+            "method".into(),
+            JsonVal::Str("textDocument/references".into()),
+        ),
+        (
+            "params".into(),
+            JsonVal::Obj(vec![
+                (
+                    "textDocument".into(),
+                    JsonVal::Obj(vec![("uri".into(), JsonVal::Str(main_uri.clone()))]),
+                ),
+                (
+                    "position".into(),
+                    JsonVal::Obj(vec![
+                        ("line".into(), JsonVal::Num(30)),
+                        ("character".into(), JsonVal::Num(15)),
+                    ]),
+                ),
+            ]),
+        ),
+    ]);
+    let (rres, _) = server.handle_message(&ref_req);
+    let refs = match rres[0].get("result") {
+        Some(JsonVal::Arr(a)) => a.len(),
+        _ => 0,
+    };
+    assert_eq!(refs, 2, "expected 2 cross-file references to get_magic");
+
+    // 6. Inlay hints (MMIO absolute address `0x10000005` + inferred local types `: Counter`, `: Mode`, `: u32`)
+    let hint_req = JsonVal::Obj(vec![
+        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+        ("id".into(), JsonVal::Num(16)),
+        (
+            "method".into(),
+            JsonVal::Str("textDocument/inlayHint".into()),
+        ),
+        (
+            "params".into(),
+            JsonVal::Obj(vec![(
+                "textDocument".into(),
+                JsonVal::Obj(vec![("uri".into(), JsonVal::Str(main_uri))]),
+            )]),
+        ),
+    ]);
+    let (hres, _) = server.handle_message(&hint_req);
+    let hints_json = hres[0].serialize();
+    assert!(hints_json.contains("0x10000005"), "{hints_json}");
+    assert!(hints_json.contains(": Counter"), "{hints_json}");
+    assert!(hints_json.contains(": Mode"), "{hints_json}");
+    assert!(hints_json.contains(": u32"), "{hints_json}");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

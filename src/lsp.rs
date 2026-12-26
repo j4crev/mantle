@@ -2,14 +2,16 @@ use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::ast::{Ast, Item, MmioAccess, ModuleId, ModuleImport};
+use crate::ast::{Ast, Item, MmioAccess, ModuleId, ModuleImport, StmtId, StmtKind};
 use crate::diag::{Diagnostics, FileMap, Severity, Span};
 use crate::fmt::format_source;
 use crate::intern::Interner;
 use crate::layout::BoardProfile;
-use crate::lexer::lex_with_offset;
+use crate::lexer::{TokenKind, lex_with_offset};
 use crate::parser::parse_into;
-use crate::sema::{CheckedProgram, check_with_options};
+use crate::project::load_manifest;
+use crate::sema::{CheckedProgram, Ty, check_with_options};
+use crate::stack_audit::read_elf_frame_sizes;
 
 /// Minimal zero-dependency JSON value for JSON-RPC 2.0 / LSP messages.
 #[derive(Debug, Clone, PartialEq)]
@@ -287,6 +289,7 @@ struct AnalyzedDoc {
     checked: CheckedProgram,
     diags: Diagnostics,
     root_base: u32,
+    project_root: Option<PathBuf>,
 }
 
 /// Zero-dependency Language Server for Mantle (diagnostics, hardware-aware hover, go-to-def, formatting).
@@ -329,6 +332,19 @@ impl LspServer {
                             ("hoverProvider".into(), JsonVal::Bool(true)),
                             ("definitionProvider".into(), JsonVal::Bool(true)),
                             ("documentFormattingProvider".into(), JsonVal::Bool(true)),
+                            (
+                                "completionProvider".into(),
+                                JsonVal::Obj(vec![(
+                                    "triggerCharacters".into(),
+                                    JsonVal::Arr(vec![
+                                        JsonVal::Str(".".into()),
+                                        JsonVal::Str(":".into()),
+                                    ]),
+                                )]),
+                            ),
+                            ("documentSymbolProvider".into(), JsonVal::Bool(true)),
+                            ("referencesProvider".into(), JsonVal::Bool(true)),
+                            ("inlayHintProvider".into(), JsonVal::Bool(true)),
                         ]),
                     ),
                     (
@@ -355,7 +371,7 @@ impl LspServer {
                     )
                 {
                     self.docs.insert(uri.to_owned(), text.to_owned());
-                    self.cache.remove(uri);
+                    self.cache.clear();
                     return (vec![self.publish_diagnostics(uri)], false);
                 }
                 (Vec::new(), false)
@@ -371,7 +387,7 @@ impl LspServer {
                     && let Some(text) = last.get("text").and_then(|v| v.as_str())
                 {
                     self.docs.insert(uri.to_owned(), text.to_owned());
-                    self.cache.remove(uri);
+                    self.cache.clear();
                     return (vec![self.publish_diagnostics(uri)], false);
                 }
                 (Vec::new(), false)
@@ -382,7 +398,7 @@ impl LspServer {
                     .and_then(|t| t.get("uri"))
                     .and_then(|v| v.as_str())
                 {
-                    self.cache.remove(uri);
+                    self.cache.clear();
                     return (vec![self.publish_diagnostics(uri)], false);
                 }
                 (Vec::new(), false)
@@ -394,7 +410,7 @@ impl LspServer {
                     .and_then(|v| v.as_str())
                 {
                     self.docs.remove(uri);
-                    self.cache.remove(uri);
+                    self.cache.clear();
                 }
                 (Vec::new(), false)
             }
@@ -410,6 +426,30 @@ impl LspServer {
                 let res = self.handle_formatting(params).unwrap_or(JsonVal::Null);
                 (vec![rpc_response(id, res)], false)
             }
+            "textDocument/completion" => {
+                let res = self
+                    .handle_completion(params)
+                    .unwrap_or_else(|| JsonVal::Arr(Vec::new()));
+                (vec![rpc_response(id, res)], false)
+            }
+            "textDocument/documentSymbol" => {
+                let res = self
+                    .handle_document_symbol(params)
+                    .unwrap_or_else(|| JsonVal::Arr(Vec::new()));
+                (vec![rpc_response(id, res)], false)
+            }
+            "textDocument/references" => {
+                let res = self
+                    .handle_references(params)
+                    .unwrap_or_else(|| JsonVal::Arr(Vec::new()));
+                (vec![rpc_response(id, res)], false)
+            }
+            "textDocument/inlayHint" => {
+                let res = self
+                    .handle_inlay_hint(params)
+                    .unwrap_or_else(|| JsonVal::Arr(Vec::new()));
+                (vec![rpc_response(id, res)], false)
+            }
             _ => {
                 if id.is_some() {
                     (vec![rpc_response(id, JsonVal::Null)], false)
@@ -417,6 +457,109 @@ impl LspServer {
                     (Vec::new(), false)
                 }
             }
+        }
+    }
+
+    /// Looks up a file's contents in open unsaved LSP buffers first, then falls back to disk.
+    fn read_doc_or_disk(&self, path: &Path) -> Option<(String, String)> {
+        let direct_uri = path_to_uri(path);
+        if let Some(txt) = self.docs.get(&direct_uri) {
+            return Some((direct_uri, txt.clone()));
+        }
+        if let Ok(canon) = std::fs::canonicalize(path) {
+            let canon_uri = path_to_uri(&canon);
+            if let Some(txt) = self.docs.get(&canon_uri) {
+                return Some((canon_uri, txt.clone()));
+            }
+        }
+        // Check any open buffer whose canonical path matches
+        let canon_target = std::fs::canonicalize(path).ok();
+        if let Some(ref ct) = canon_target {
+            for (u, txt) in &self.docs {
+                if let Some(up) = uri_to_path(u)
+                    && std::fs::canonicalize(&up).ok().as_ref() == Some(ct)
+                {
+                    return Some((u.clone(), txt.clone()));
+                }
+            }
+        }
+        if path.is_file()
+            && let Ok(txt) = std::fs::read_to_string(path)
+        {
+            return Some((direct_uri, txt));
+        }
+        None
+    }
+
+    /// Walks up ancestor directories from `path` looking for `mantle.toml` to auto-detect board & project root.
+    fn detect_project_board(&self, path: &Path) -> (BoardProfile, Option<PathBuf>, bool) {
+        let mut cur = path.parent();
+        while let Some(dir) = cur {
+            let candidate = dir.join("mantle.toml");
+            if candidate.is_file()
+                && let Ok(m) = load_manifest(&candidate)
+            {
+                let custom_ld = m.linker_script.is_some() || !m.extra_objects.is_empty();
+                return (m.board, Some(m.root_dir), custom_ld);
+            }
+            cur = dir.parent();
+        }
+        (self.board.clone(), None, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_imports_recursive(
+        &self,
+        cur_path: &Path,
+        cur_mod: ModuleId,
+        prev_items: usize,
+        files: &mut FileMap,
+        interner: &mut Interner,
+        ast: &mut Ast,
+        diags: &mut Diagnostics,
+        loaded: &mut HashMap<PathBuf, ModuleId>,
+    ) {
+        let dir = cur_path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let imports: Vec<_> = ast.items[prev_items..]
+            .iter()
+            .filter_map(|item| match item {
+                Item::Import(imp) => Some((imp.alias, imp.path.clone())),
+                _ => None,
+            })
+            .collect();
+        for (alias, rel_path) in imports {
+            let target = dir.join(&rel_path);
+            let Some((target_uri, mod_src)) = self.read_doc_or_disk(&target) else {
+                continue;
+            };
+            let canon = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+            let mod_id = if let Some(&existing) = loaded.get(&canon) {
+                existing
+            } else {
+                let mname = target
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("mod")
+                    .to_owned();
+                let mid = ast.add_module(mname);
+                loaded.insert(canon, mid);
+                let base = files.add_file(target_uri, mod_src.clone());
+                let mtoks = lex_with_offset(&mod_src, base, diags);
+                let child_prev = ast.items.len();
+                parse_into(&mod_src, base, mid, &mtoks, interner, ast, diags);
+                self.load_imports_recursive(
+                    &target, mid, child_prev, files, interner, ast, diags, loaded,
+                );
+                mid
+            };
+            ast.module_imports[cur_mod.0 as usize].push(ModuleImport {
+                alias: alias.map(|(s, _)| s),
+                alias_span: alias.map(|(_, sp)| sp),
+                target: mod_id,
+            });
         }
     }
 
@@ -429,6 +572,11 @@ impl LspServer {
         let mut loaded: HashMap<PathBuf, ModuleId> = HashMap::new();
 
         let path = uri_to_path(uri);
+        let (active_board, project_root, uses_custom_ld) = match &path {
+            Some(p) => self.detect_project_board(p),
+            None => (self.board.clone(), None, false),
+        };
+
         let root_base = files.add_file(uri.to_owned(), src.clone());
         let tokens = lex_with_offset(&src, root_base, &mut diags);
         parse_into(
@@ -441,68 +589,29 @@ impl LspServer {
             &mut diags,
         );
 
-        // Best-effort resolve relative imports from disk if URI is a local file
+        // Transitive cross-file import loading honoring unsaved in-memory buffers (`self.docs`)
         if let Some(p) = &path {
-            if let Ok(canon) = std::fs::canonicalize(p) {
-                loaded.insert(canon, ModuleId(0));
-            }
-            let dir = p
-                .parent()
-                .filter(|d| !d.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            let imports: Vec<_> = ast
-                .items
-                .iter()
-                .filter_map(|item| match item {
-                    Item::Import(imp) => Some((imp.alias, imp.path.clone())),
-                    _ => None,
-                })
-                .collect();
-            for (alias, rel_path) in imports {
-                let target = dir.join(&rel_path);
-                if target.is_file()
-                    && let Ok(mod_src) = std::fs::read_to_string(&target)
-                {
-                    let target_uri = path_to_uri(&target);
-                    let canon = std::fs::canonicalize(&target).unwrap_or(target.clone());
-                    let mod_id = if let Some(&existing) = loaded.get(&canon) {
-                        existing
-                    } else {
-                        let mname = target
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("mod")
-                            .to_owned();
-                        let mid = ast.add_module(mname);
-                        loaded.insert(canon, mid);
-                        let base = files.add_file(target_uri, mod_src.clone());
-                        let mtoks = lex_with_offset(&mod_src, base, &mut diags);
-                        parse_into(
-                            &mod_src,
-                            base,
-                            mid,
-                            &mtoks,
-                            &mut interner,
-                            &mut ast,
-                            &mut diags,
-                        );
-                        mid
-                    };
-                    ast.module_imports[0].push(ModuleImport {
-                        alias: alias.map(|(s, _)| s),
-                        alias_span: alias.map(|(_, sp)| sp),
-                        target: mod_id,
-                    });
-                }
-            }
+            let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+            loaded.insert(canon, ModuleId(0));
+            self.load_imports_recursive(
+                p,
+                ModuleId(0),
+                0,
+                &mut files,
+                &mut interner,
+                &mut ast,
+                &mut diags,
+                &mut loaded,
+            );
         }
 
+        let builtin_syms = (!uses_custom_ld).then(|| active_board.builtin_linker_symbols());
         let checked = check_with_options(
             &ast,
             &interner,
-            self.board.ptr_bits,
-            self.board.has_fpu,
-            Some(self.board.builtin_linker_symbols()),
+            active_board.ptr_bits,
+            active_board.has_fpu,
+            builtin_syms,
             &mut diags,
         );
         Some(AnalyzedDoc {
@@ -512,6 +621,7 @@ impl LspServer {
             checked,
             diags,
             root_base,
+            project_root,
         })
     }
 
@@ -615,6 +725,858 @@ impl LspServer {
             ("newText".into(), JsonVal::Str(formatted)),
         ])]))
     }
+
+    fn handle_completion(&mut self, params: Option<&JsonVal>) -> Option<JsonVal> {
+        let (uri, line, character) = extract_doc_pos(params?)?;
+        let (src, byte_off) = {
+            let src = self.docs.get(uri)?.clone();
+            let off = lsp_pos_to_offset(&src, line, character)?;
+            (src, off)
+        };
+        let doc = self.get_or_analyze(uri)?;
+        let items = compute_completions(doc, &src, byte_off);
+        Some(JsonVal::Arr(items))
+    }
+
+    fn handle_document_symbol(&mut self, params: Option<&JsonVal>) -> Option<JsonVal> {
+        let uri = params?.get("textDocument")?.get("uri")?.as_str()?;
+        let doc = self.get_or_analyze(uri)?;
+        let syms = compute_document_symbols(doc, uri);
+        Some(JsonVal::Arr(syms))
+    }
+
+    fn handle_references(&mut self, params: Option<&JsonVal>) -> Option<JsonVal> {
+        let (uri, line, character) = extract_doc_pos(params?)?;
+        let (ident, _) = {
+            let src = self.docs.get(uri)?;
+            let byte_off = lsp_pos_to_offset(src, line, character)?;
+            ident_and_qualifier_at(src, byte_off)?
+        };
+        let doc = self.get_or_analyze(uri)?;
+        let locs = compute_references(doc, &ident);
+        Some(JsonVal::Arr(locs))
+    }
+
+    fn handle_inlay_hint(&mut self, params: Option<&JsonVal>) -> Option<JsonVal> {
+        let uri = params?.get("textDocument")?.get("uri")?.as_str()?;
+        let doc = self.get_or_analyze(uri)?;
+        let hints = compute_inlay_hints(doc, uri);
+        Some(JsonVal::Arr(hints))
+    }
+}
+
+fn completion_item(label: &str, kind: i64, detail: Option<String>) -> JsonVal {
+    let mut fields = vec![
+        ("label".into(), JsonVal::Str(label.to_owned())),
+        ("kind".into(), JsonVal::Num(kind)),
+    ];
+    if let Some(d) = detail {
+        fields.push(("detail".into(), JsonVal::Str(d)));
+    }
+    JsonVal::Obj(fields)
+}
+
+fn compute_completions(doc: &AnalyzedDoc, src: &str, byte_off: usize) -> Vec<JsonVal> {
+    let before = &src[..byte_off.min(src.len())];
+    // Extract partial identifier prefix right before cursor
+    let mut prefix_start = before.len();
+    let bytes = before.as_bytes();
+    while prefix_start > 0 && is_ident_byte(bytes[prefix_start - 1]) {
+        prefix_start -= 1;
+    }
+    let prefix = &before[prefix_start..];
+    let pre_ws = before[..prefix_start].trim_end();
+
+    let mut out = Vec::new();
+
+    // 1. `::` completion -> Enum variants or Struct associated functions
+    if let Some(lhs_raw) = pre_ws.strip_suffix("::") {
+        let lhs = lhs_raw.trim_end();
+        let mut s = lhs.len();
+        let lb = lhs.as_bytes();
+        while s > 0 && is_ident_byte(lb[s - 1]) {
+            s -= 1;
+        }
+        let type_name = &lhs[s..];
+        if !type_name.is_empty() {
+            for en in &doc.checked.enums {
+                if doc.interner.resolve(en.name) == type_name {
+                    let mut vars: Vec<_> = en.variants.iter().collect();
+                    vars.sort_by_key(|(_, v)| **v);
+                    for (&vsym, &val) in vars {
+                        let vname = doc.interner.resolve(vsym);
+                        if vname.starts_with(prefix) {
+                            let detail = if let Some(pty) = en.variant_payloads.get(&vsym) {
+                                format!("({}): tag {val}", pty.display())
+                            } else {
+                                format!("= {val}")
+                            };
+                            out.push(completion_item(vname, 20, Some(detail)));
+                        }
+                    }
+                    return out;
+                }
+            }
+            for (sidx, st) in doc.checked.structs.iter().enumerate() {
+                if doc.interner.resolve(st.name) == type_name {
+                    for (&(si, msym), &fid) in &doc.checked.impl_methods {
+                        if si == sidx {
+                            let mname = doc.interner.resolve(msym);
+                            if mname.starts_with(prefix) {
+                                let sig = &doc.checked.fn_sigs[fid];
+                                out.push(completion_item(
+                                    mname,
+                                    3,
+                                    Some(format!("-> {}", sig.ret_ty.display())),
+                                ));
+                            }
+                        }
+                    }
+                    return out;
+                }
+            }
+        }
+        return out;
+    }
+
+    // 2. `.` completion -> MMIO registers/bitfields, Struct fields/methods, Atomics, Namespaces
+    if let Some(lhs_raw) = pre_ws.strip_suffix('.') {
+        let lhs = lhs_raw.trim_end();
+        // Parse dotted identifier chain (e.g. `Uart0` or `Uart0.lsr`)
+        let chain = extract_dot_chain(lhs);
+        if chain.len() == 2 {
+            // `Block.reg.` -> bitfields
+            let (blk_name, reg_name) = (chain[0], chain[1]);
+            let blk_opt = resolve_mmio_block_for_ident(doc, blk_name);
+            if let Some(blk) = blk_opt {
+                for reg in &blk.regs {
+                    if doc.interner.resolve(reg.name) == reg_name {
+                        let mut bfs: Vec<_> = reg.bitfields.iter().collect();
+                        bfs.sort_by_key(|(_, bf)| bf.lo);
+                        for (&bsym, bf) in bfs {
+                            let bname = doc.interner.resolve(bsym);
+                            if bname.starts_with(prefix) {
+                                let detail = if bf.is_single_bit {
+                                    format!("bit {} ({})", bf.lo, access_str(reg.access))
+                                } else {
+                                    format!(
+                                        "bits {}..={} ({})",
+                                        bf.lo,
+                                        bf.hi,
+                                        access_str(reg.access)
+                                    )
+                                };
+                                out.push(completion_item(bname, 5, Some(detail)));
+                            }
+                        }
+                        return out;
+                    }
+                }
+            }
+        }
+        if let Some(&last_ident) = chain.last() {
+            // 2a. MMIO block or handle (`Uart0.` or `u.`) -> registers
+            if let Some(blk) = resolve_mmio_block_for_ident(doc, last_ident) {
+                for reg in &blk.regs {
+                    let rname = doc.interner.resolve(reg.name);
+                    if rname.starts_with(prefix) {
+                        let detail = format!(
+                            "{} {} @ 0x{:02x}",
+                            access_str(reg.access),
+                            width_str(reg.width),
+                            reg.offset
+                        );
+                        out.push(completion_item(rname, 5, Some(detail)));
+                    }
+                }
+                return out;
+            }
+            // 2b. Variable / param / static of Struct, @bitfield, or Atomic type
+            if let Some(vty) = infer_ident_ty(doc, last_ident) {
+                match &vty {
+                    Ty::Struct(sidx) => {
+                        push_struct_completions(doc, *sidx, prefix, &mut out);
+                        return out;
+                    }
+                    Ty::Ptr { elem, .. } => {
+                        if let Ty::Struct(sidx) = elem.as_ref() {
+                            push_struct_completions(doc, *sidx, prefix, &mut out);
+                            return out;
+                        }
+                    }
+                    Ty::Atomic(ak) => {
+                        let mut methods = vec!["load", "store", "swap", "cas"];
+                        if ak.is_int() {
+                            methods.extend(["add", "sub", "or", "and"]);
+                        }
+                        for m in methods {
+                            if m.starts_with(prefix) {
+                                out.push(completion_item(m, 2, Some(ak.display().to_owned())));
+                            }
+                        }
+                        return out;
+                    }
+                    Ty::Slice { .. } | Ty::Array { .. } => {
+                        if "len".starts_with(prefix) {
+                            out.push(completion_item("len", 5, Some("usize".into())));
+                        }
+                        return out;
+                    }
+                    _ => {}
+                }
+            }
+            // 2c. Direct `reg.` fallback across MMIO blocks
+            for blk in &doc.checked.mmio_blocks {
+                for reg in &blk.regs {
+                    if doc.interner.resolve(reg.name) == last_ident {
+                        let mut bfs: Vec<_> = reg.bitfields.iter().collect();
+                        bfs.sort_by_key(|(_, bf)| bf.lo);
+                        for (&bsym, bf) in bfs {
+                            let bname = doc.interner.resolve(bsym);
+                            if bname.starts_with(prefix) {
+                                let detail = if bf.is_single_bit {
+                                    format!("bit {}", bf.lo)
+                                } else {
+                                    format!("bits {}..={}", bf.lo, bf.hi)
+                                };
+                                out.push(completion_item(bname, 5, Some(detail)));
+                            }
+                        }
+                        if !out.is_empty() {
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    // 3. Unqualified completion: top-level items + intrinsics + keywords
+    for blk in &doc.checked.mmio_blocks {
+        let name = doc.interner.resolve(blk.name);
+        if name.starts_with(prefix) {
+            out.push(completion_item(name, 9, Some("mmio".into())));
+        }
+    }
+    for sig in &doc.checked.fn_sigs {
+        let name = doc.interner.resolve(sig.name);
+        if name.starts_with(prefix) {
+            out.push(completion_item(
+                name,
+                3,
+                Some(format!("fn -> {}", sig.ret_ty.display())),
+            ));
+        }
+    }
+    for st in &doc.checked.structs {
+        let name = doc.interner.resolve(st.name);
+        if name.starts_with(prefix) {
+            out.push(completion_item(name, 22, Some("struct".into())));
+        }
+    }
+    for en in &doc.checked.enums {
+        let name = doc.interner.resolve(en.name);
+        if name.starts_with(prefix) {
+            out.push(completion_item(name, 13, Some("enum".into())));
+        }
+    }
+    for st in &doc.checked.statics {
+        let name = doc.interner.resolve(st.name);
+        if name.starts_with(prefix) {
+            out.push(completion_item(name, 6, Some(st.ty.display())));
+        }
+    }
+    for es in &doc.checked.extern_symbols {
+        let name = doc.interner.resolve(es.name);
+        if name.starts_with(prefix) {
+            out.push(completion_item(
+                name,
+                21,
+                Some("extern symbol: usize".into()),
+            ));
+        }
+    }
+    for intrinsic in [
+        "size_of",
+        "align_of",
+        "offset_of",
+        "static_assert",
+        "clz",
+        "ctz",
+        "popcnt",
+        "bswap",
+        "bitrev",
+        "rotl",
+        "rotr",
+        "fence",
+        "dmb",
+        "dsb",
+        "isb",
+        "assert",
+        "assert_eq",
+    ] {
+        if intrinsic.starts_with(prefix) {
+            out.push(completion_item(intrinsic, 3, Some("intrinsic".into())));
+        }
+    }
+    out
+}
+
+fn push_struct_completions(doc: &AnalyzedDoc, sidx: usize, prefix: &str, out: &mut Vec<JsonVal>) {
+    let st = &doc.checked.structs[sidx];
+    if let Some(bw) = st.bitfield_width {
+        if "raw".starts_with(prefix) {
+            out.push(completion_item("raw", 5, Some(width_str(bw).to_owned())));
+        }
+        let mut bfs: Vec<_> = st.bitfields.iter().collect();
+        bfs.sort_by_key(|(_, bf)| bf.lo);
+        for (&bsym, bf) in bfs {
+            let bname = doc.interner.resolve(bsym);
+            if bname.starts_with(prefix) {
+                let detail = if bf.is_single_bit {
+                    format!("bit {} (bool)", bf.lo)
+                } else {
+                    format!("bits {}..={} ({})", bf.lo, bf.hi, width_str(bw))
+                };
+                out.push(completion_item(bname, 5, Some(detail)));
+            }
+        }
+    } else {
+        for (fsym, fty) in &st.fields {
+            let fname = doc.interner.resolve(*fsym);
+            if fname.starts_with(prefix) {
+                out.push(completion_item(fname, 5, Some(fty.display())));
+            }
+        }
+    }
+    for (&(si, msym), &fid) in &doc.checked.impl_methods {
+        if si == sidx {
+            let mname = doc.interner.resolve(msym);
+            if mname.starts_with(prefix) {
+                let sig = &doc.checked.fn_sigs[fid];
+                out.push(completion_item(
+                    mname,
+                    2,
+                    Some(format!("fn -> {}", sig.ret_ty.display())),
+                ));
+            }
+        }
+    }
+}
+
+fn extract_dot_chain(lhs: &str) -> Vec<&str> {
+    let bytes = lhs.as_bytes();
+    let mut end = bytes.len();
+    let mut parts = Vec::new();
+    while end > 0 {
+        let mut start = end;
+        while start > 0 && is_ident_byte(bytes[start - 1]) {
+            start -= 1;
+        }
+        if start == end {
+            break;
+        }
+        parts.push(&lhs[start..end]);
+        let rest = lhs[..start].trim_end();
+        if let Some(before_dot) = rest.strip_suffix('.') {
+            end = before_dot.trim_end().len();
+        } else {
+            break;
+        }
+    }
+    parts.reverse();
+    parts
+}
+
+fn resolve_mmio_block_for_ident<'a>(
+    doc: &'a AnalyzedDoc,
+    ident: &str,
+) -> Option<&'a crate::sema::ResolvedMmio> {
+    for blk in &doc.checked.mmio_blocks {
+        if doc.interner.resolve(blk.name) == ident {
+            return Some(blk);
+        }
+    }
+    if let Some(Ty::MmioHandle(idx)) = infer_ident_ty(doc, ident) {
+        return doc.checked.mmio_blocks.get(idx);
+    }
+    // Check `const Uart0: Uart = Uart @ ...;`
+    for item in &doc.ast.items {
+        if let Item::Const(c) = item
+            && doc.interner.resolve(c.name) == ident
+            && let crate::ast::TypeKind::Named(tsym) = doc.ast.ty(c.ty).kind
+        {
+            let tname = doc.interner.resolve(tsym);
+            for blk in &doc.checked.mmio_blocks {
+                if doc.interner.resolve(blk.name) == tname {
+                    return Some(blk);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn infer_ident_ty(doc: &AnalyzedDoc, ident: &str) -> Option<Ty> {
+    for st in &doc.checked.statics {
+        if doc.interner.resolve(st.name) == ident {
+            return Some(st.ty.clone());
+        }
+    }
+    for sig in &doc.checked.fn_sigs {
+        for (psym, pty) in &sig.params {
+            if doc.interner.resolve(*psym) == ident {
+                return Some(pty.clone());
+            }
+        }
+    }
+    // Scan local `let` statements
+    for stmt in &doc.ast.stmts {
+        if let StmtKind::Let { name, init, .. } = &stmt.kind
+            && doc.interner.resolve(*name) == ident
+        {
+            let t = &doc.checked.expr_types[init.0 as usize];
+            if *t != Ty::Error {
+                return Some(t.clone());
+            }
+        }
+    }
+    None
+}
+
+fn span_to_lsp_range(doc: &AnalyzedDoc, span: Span) -> Option<JsonVal> {
+    let (_, fsrc, local) = doc.files.resolve(span)?;
+    let (sl, sc) = offset_to_lsp_pos(fsrc, local.start as usize);
+    let (el, ec) = offset_to_lsp_pos(fsrc, local.end as usize);
+    Some(lsp_range(sl, sc, el, ec))
+}
+
+fn doc_symbol(
+    name: &str,
+    kind: i64,
+    detail: Option<String>,
+    range: JsonVal,
+    selection_range: JsonVal,
+    children: Vec<JsonVal>,
+) -> JsonVal {
+    let mut fields = vec![
+        ("name".into(), JsonVal::Str(name.to_owned())),
+        ("kind".into(), JsonVal::Num(kind)),
+        ("range".into(), range),
+        ("selectionRange".into(), selection_range),
+    ];
+    if let Some(d) = detail {
+        fields.push(("detail".into(), JsonVal::Str(d)));
+    }
+    if !children.is_empty() {
+        fields.push(("children".into(), JsonVal::Arr(children)));
+    }
+    JsonVal::Obj(fields)
+}
+
+fn compute_document_symbols(doc: &AnalyzedDoc, uri: &str) -> Vec<JsonVal> {
+    let mut out = Vec::new();
+    for (idx, item) in doc.ast.items.iter().enumerate() {
+        if doc.ast.item_modules[idx] != ModuleId(0) {
+            continue;
+        }
+        match item {
+            Item::Mmio(m) => {
+                let Some(range) = span_to_lsp_range(doc, m.span) else {
+                    continue;
+                };
+                let sel = span_to_lsp_range(doc, m.name_span).unwrap_or_else(|| range.clone());
+                let mut children = Vec::new();
+                for r in &m.regs {
+                    if let Some(rr) = span_to_lsp_range(doc, r.span) {
+                        let rsel =
+                            span_to_lsp_range(doc, r.name_span).unwrap_or_else(|| rr.clone());
+                        children.push(doc_symbol(
+                            doc.interner.resolve(r.name),
+                            8,
+                            Some(format!("{} {}", access_str(r.access), width_str(r.width))),
+                            rr,
+                            rsel,
+                            Vec::new(),
+                        ));
+                    }
+                }
+                out.push(doc_symbol(
+                    doc.interner.resolve(m.name),
+                    11,
+                    Some("mmio".into()),
+                    range,
+                    sel,
+                    children,
+                ));
+            }
+            Item::Fn(f) => {
+                if let Some(range) = span_to_lsp_range(doc, f.span) {
+                    let sel = span_to_lsp_range(doc, f.name_span).unwrap_or_else(|| range.clone());
+                    let detail = if f.is_extern {
+                        Some("extern fn".into())
+                    } else {
+                        Some("fn".into())
+                    };
+                    out.push(doc_symbol(
+                        doc.interner.resolve(f.name),
+                        12,
+                        detail,
+                        range,
+                        sel,
+                        Vec::new(),
+                    ));
+                }
+            }
+            Item::Struct(s) => {
+                if let Some(range) = span_to_lsp_range(doc, s.span) {
+                    let sel = span_to_lsp_range(doc, s.name_span).unwrap_or_else(|| range.clone());
+                    let mut children = Vec::new();
+                    for fld in &s.fields {
+                        if let Some(fr) = span_to_lsp_range(doc, fld.span) {
+                            let fsel =
+                                span_to_lsp_range(doc, fld.name_span).unwrap_or_else(|| fr.clone());
+                            children.push(doc_symbol(
+                                doc.interner.resolve(fld.name),
+                                8,
+                                None,
+                                fr,
+                                fsel,
+                                Vec::new(),
+                            ));
+                        }
+                    }
+                    for bf in &s.bitfields {
+                        if let Some(br) = span_to_lsp_range(doc, bf.span) {
+                            let bsel =
+                                span_to_lsp_range(doc, bf.name_span).unwrap_or_else(|| br.clone());
+                            children.push(doc_symbol(
+                                doc.interner.resolve(bf.name),
+                                8,
+                                Some(format!("bits {}..={}", bf.lo, bf.hi)),
+                                br,
+                                bsel,
+                                Vec::new(),
+                            ));
+                        }
+                    }
+                    out.push(doc_symbol(
+                        doc.interner.resolve(s.name),
+                        23,
+                        Some("struct".into()),
+                        range,
+                        sel,
+                        children,
+                    ));
+                }
+            }
+            Item::Enum(e) => {
+                if let Some(range) = span_to_lsp_range(doc, e.span) {
+                    let sel = span_to_lsp_range(doc, e.name_span).unwrap_or_else(|| range.clone());
+                    let mut children = Vec::new();
+                    for v in &e.variants {
+                        if let Some(vr) = span_to_lsp_range(doc, v.span) {
+                            let vsel =
+                                span_to_lsp_range(doc, v.name_span).unwrap_or_else(|| vr.clone());
+                            children.push(doc_symbol(
+                                doc.interner.resolve(v.name),
+                                22,
+                                None,
+                                vr,
+                                vsel,
+                                Vec::new(),
+                            ));
+                        }
+                    }
+                    out.push(doc_symbol(
+                        doc.interner.resolve(e.name),
+                        10,
+                        Some("enum".into()),
+                        range,
+                        sel,
+                        children,
+                    ));
+                }
+            }
+            Item::Impl(imp) => {
+                if let Some(range) = span_to_lsp_range(doc, imp.span) {
+                    let sel =
+                        span_to_lsp_range(doc, imp.target_span).unwrap_or_else(|| range.clone());
+                    let mut children = Vec::new();
+                    for m in &imp.methods {
+                        if let Some(mr) = span_to_lsp_range(doc, m.span) {
+                            let msel =
+                                span_to_lsp_range(doc, m.name_span).unwrap_or_else(|| mr.clone());
+                            children.push(doc_symbol(
+                                doc.interner.resolve(m.name),
+                                6,
+                                None,
+                                mr,
+                                msel,
+                                Vec::new(),
+                            ));
+                        }
+                    }
+                    out.push(doc_symbol(
+                        &format!("impl {}", doc.interner.resolve(imp.target)),
+                        3,
+                        None,
+                        range,
+                        sel,
+                        children,
+                    ));
+                }
+            }
+            Item::Static(st) => {
+                if let Some(range) = span_to_lsp_range(doc, st.span) {
+                    let sel = span_to_lsp_range(doc, st.name_span).unwrap_or_else(|| range.clone());
+                    out.push(doc_symbol(
+                        doc.interner.resolve(st.name),
+                        13,
+                        Some(if st.mutable { "static mut" } else { "static" }.into()),
+                        range,
+                        sel,
+                        Vec::new(),
+                    ));
+                }
+            }
+            Item::ExternSymbol(es) => {
+                if let Some(range) = span_to_lsp_range(doc, es.span) {
+                    let sel = span_to_lsp_range(doc, es.name_span).unwrap_or_else(|| range.clone());
+                    out.push(doc_symbol(
+                        doc.interner.resolve(es.name),
+                        14,
+                        Some("extern symbol: usize".into()),
+                        range,
+                        sel,
+                        Vec::new(),
+                    ));
+                }
+            }
+            Item::Const(c) => {
+                if let Some(range) = span_to_lsp_range(doc, c.span) {
+                    let sel = span_to_lsp_range(doc, c.name_span).unwrap_or_else(|| range.clone());
+                    out.push(doc_symbol(
+                        doc.interner.resolve(c.name),
+                        14,
+                        Some("const".into()),
+                        range,
+                        sel,
+                        Vec::new(),
+                    ));
+                }
+            }
+            Item::TypeAlias(ta) => {
+                if let Some(range) = span_to_lsp_range(doc, ta.span) {
+                    let sel = span_to_lsp_range(doc, ta.name_span).unwrap_or_else(|| range.clone());
+                    out.push(doc_symbol(
+                        doc.interner.resolve(ta.name),
+                        26,
+                        Some("type".into()),
+                        range,
+                        sel,
+                        Vec::new(),
+                    ));
+                }
+            }
+            Item::StaticAssert(_) | Item::Import(_) => {}
+        }
+    }
+    let _ = uri;
+    out
+}
+
+fn compute_references(doc: &AnalyzedDoc, ident: &str) -> Vec<JsonVal> {
+    let mut locs = Vec::new();
+    for (file_uri, fsrc, _) in doc.files.iter_files() {
+        let mut dummy_diags = Diagnostics::new();
+        let toks = lex_with_offset(fsrc, 0, &mut dummy_diags);
+        for tok in toks {
+            if tok.kind == TokenKind::Ident
+                && let Some(slice) = fsrc.get(tok.span.start as usize..tok.span.end as usize)
+                && slice == ident
+            {
+                let (sl, sc) = offset_to_lsp_pos(fsrc, tok.span.start as usize);
+                let (el, ec) = offset_to_lsp_pos(fsrc, tok.span.end as usize);
+                locs.push(JsonVal::Obj(vec![
+                    ("uri".into(), JsonVal::Str(file_uri.to_owned())),
+                    ("range".into(), lsp_range(sl, sc, el, ec)),
+                ]));
+            }
+        }
+    }
+    locs
+}
+
+fn compute_inlay_hints(doc: &AnalyzedDoc, uri: &str) -> Vec<JsonVal> {
+    let mut hints = Vec::new();
+
+    // Load `.stack_sizes` frame bytes from a built ELF if available in `.mantle/build/`
+    let frame_sizes: HashMap<String, u64> = load_project_frame_sizes(doc, uri).unwrap_or_default();
+
+    // 1. MMIO register absolute address hints + function .stack_sizes + untyped `let` hints
+    for (idx, item) in doc.ast.items.iter().enumerate() {
+        if doc.ast.item_modules[idx] != ModuleId(0) {
+            continue;
+        }
+        match item {
+            Item::Mmio(m) => {
+                if let Some(blk) = doc.checked.mmio_blocks.iter().find(|b| b.name == m.name)
+                    && let Some(base) = blk.base_addr
+                {
+                    for (r_ast, r_res) in m.regs.iter().zip(blk.regs.iter()) {
+                        if let Some((fname, fsrc, local)) = doc.files.resolve(r_ast.name_span)
+                            && fname == uri
+                        {
+                            let (el, ec) = offset_to_lsp_pos(fsrc, local.end as usize);
+                            hints.push(inlay_hint(
+                                el,
+                                ec,
+                                &format!(" /* 0x{:08x} */", base.wrapping_add(r_res.offset)),
+                                1,
+                            ));
+                        }
+                    }
+                }
+            }
+            Item::Fn(f) => {
+                if let Some(&fid) = doc.checked.item_fn_ids.get(&idx) {
+                    let link_name = &doc.checked.fn_sigs[fid].link_name;
+                    if let Some(&sz) = frame_sizes.get(link_name)
+                        && let Some((fname, fsrc, local)) = doc.files.resolve(f.name_span)
+                        && fname == uri
+                    {
+                        let (el, ec) = offset_to_lsp_pos(fsrc, local.end as usize);
+                        hints.push(inlay_hint(el, ec, &format!(" /* stack: {sz} B */"), 2));
+                    }
+                }
+                collect_let_inlay_hints(doc, uri, &f.body, &mut hints);
+            }
+            Item::Impl(imp) => {
+                for (m_idx, m) in imp.methods.iter().enumerate() {
+                    if let Some(&fid) = doc.checked.item_impl_fn_ids.get(&(idx, m_idx)) {
+                        let link_name = &doc.checked.fn_sigs[fid].link_name;
+                        if let Some(&sz) = frame_sizes.get(link_name)
+                            && let Some((fname, fsrc, local)) = doc.files.resolve(m.name_span)
+                            && fname == uri
+                        {
+                            let (el, ec) = offset_to_lsp_pos(fsrc, local.end as usize);
+                            hints.push(inlay_hint(el, ec, &format!(" /* stack: {sz} B */"), 2));
+                        }
+                    }
+                    collect_let_inlay_hints(doc, uri, &m.body, &mut hints);
+                }
+            }
+            _ => {}
+        }
+    }
+    hints
+}
+
+fn collect_let_inlay_hints(
+    doc: &AnalyzedDoc,
+    uri: &str,
+    stmts: &[StmtId],
+    hints: &mut Vec<JsonVal>,
+) {
+    for &sid in stmts {
+        match &doc.ast.stmt(sid).kind {
+            StmtKind::Let {
+                name_span,
+                ty: None,
+                init,
+                ..
+            } => {
+                let inferred = &doc.checked.expr_types[init.0 as usize];
+                if *inferred != Ty::Error
+                    && let Some((fname, fsrc, local)) = doc.files.resolve(*name_span)
+                    && fname == uri
+                {
+                    let (el, ec) = offset_to_lsp_pos(fsrc, local.end as usize);
+                    let ty_label = format_ty_for_hint(doc, inferred);
+                    hints.push(inlay_hint(el, ec, &format!(": {ty_label}"), 1));
+                }
+            }
+            StmtKind::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_let_inlay_hints(doc, uri, then_body, hints);
+                if let Some(eb) = else_body {
+                    collect_let_inlay_hints(doc, uri, eb, hints);
+                }
+            }
+            StmtKind::While { body, .. }
+            | StmtKind::For { body, .. }
+            | StmtKind::ForRange { body, .. }
+            | StmtKind::Loop { body }
+            | StmtKind::Critical { body }
+            | StmtKind::Defer { body } => {
+                collect_let_inlay_hints(doc, uri, body, hints);
+            }
+            StmtKind::Match { arms, .. } => {
+                for arm in arms {
+                    if let crate::ast::MatchBody::Block { stmts, .. } = &arm.body {
+                        collect_let_inlay_hints(doc, uri, stmts, hints);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn format_ty_for_hint(doc: &AnalyzedDoc, ty: &Ty) -> String {
+    match ty {
+        Ty::Struct(id) => doc
+            .interner
+            .resolve(doc.checked.structs[*id].name)
+            .to_owned(),
+        Ty::Enum(id) => doc.interner.resolve(doc.checked.enums[*id].name).to_owned(),
+        Ty::MmioHandle(id) => doc
+            .interner
+            .resolve(doc.checked.mmio_blocks[*id].name)
+            .to_owned(),
+        Ty::IntLit => "u64".into(),
+        Ty::FloatLit => "f64".into(),
+        other => other.display(),
+    }
+}
+
+fn load_project_frame_sizes(doc: &AnalyzedDoc, uri: &str) -> Option<HashMap<String, u64>> {
+    let build_dir = if let Some(ref root) = doc.project_root {
+        root.join(".mantle/build")
+    } else {
+        let p = uri_to_path(uri)?;
+        p.parent()?.join(".mantle/build")
+    };
+    let entries = std::fs::read_dir(build_dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) == Some("elf")
+            && let Ok(bytes) = std::fs::read(&p)
+            && let Some(frames) = read_elf_frame_sizes(&bytes)
+        {
+            return Some(frames);
+        }
+    }
+    None
+}
+
+fn inlay_hint(line: usize, character: usize, label: &str, kind: i64) -> JsonVal {
+    JsonVal::Obj(vec![
+        (
+            "position".into(),
+            JsonVal::Obj(vec![
+                ("line".into(), JsonVal::Num(line as i64)),
+                ("character".into(), JsonVal::Num(character as i64)),
+            ]),
+        ),
+        ("label".into(), JsonVal::Str(label.to_owned())),
+        ("kind".into(), JsonVal::Num(kind)),
+    ])
 }
 
 fn lookup_hover_markdown(

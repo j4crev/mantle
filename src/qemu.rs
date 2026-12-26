@@ -19,10 +19,10 @@ pub fn qemu_args(board: &BoardProfile, elf: &Path) -> Vec<String> {
 
 /// Builds QEMU arguments, optionally enabling the GDB server stub (`-s -S`, listening on `tcp::1234`).
 pub fn qemu_args_with_gdb(board: &BoardProfile, elf: &Path, gdb: bool) -> Vec<String> {
-    let mut args = vec!["-machine".to_owned(), board.qemu_machine.to_owned()];
-    if let Some(cpu) = board.qemu_cpu {
+    let mut args = vec!["-machine".to_owned(), board.qemu_machine.clone()];
+    if let Some(ref cpu) = board.qemu_cpu {
         args.push("-cpu".to_owned());
-        args.push(cpu.to_owned());
+        args.push(cpu.clone());
     }
     if board.qemu_bios_none {
         args.push("-bios".to_owned());
@@ -43,14 +43,44 @@ pub fn qemu_args_with_gdb(board: &BoardProfile, elf: &Path, gdb: bool) -> Vec<St
     args
 }
 
-/// Runs the compiled ELF interactively in QEMU, streaming UART directly to stdout.
+/// Resolves a custom `target.runner` command from `mantle.toml`, substituting `{elf}` or appending the ELF path.
+pub fn runner_command(board: &BoardProfile, elf: &Path) -> Option<(String, Vec<String>)> {
+    let parts = board.runner.as_ref()?;
+    let (prog, rest) = parts.split_first()?;
+    let elf_str = elf.display().to_string();
+    let mut had_placeholder = false;
+    let mut args: Vec<String> = rest
+        .iter()
+        .map(|a| {
+            if a.contains("{elf}") {
+                had_placeholder = true;
+                a.replace("{elf}", &elf_str)
+            } else {
+                a.clone()
+            }
+        })
+        .collect();
+    if !had_placeholder {
+        args.push(elf_str);
+    }
+    Some((prog.clone(), args))
+}
+
+/// Runs the compiled ELF interactively in QEMU (or custom `target.runner`), streaming output to stdout.
 pub fn run_interactive(board: &BoardProfile, elf: &Path) -> Result<i32, String> {
     run_interactive_gdb(board, elf, false)
 }
 
-/// Runs the compiled ELF interactively in QEMU, optionally paused for GDB on `tcp::1234`.
+/// Runs the compiled ELF interactively in QEMU (or custom `target.runner`), optionally paused for GDB on `tcp::1234`.
 pub fn run_interactive_gdb(board: &BoardProfile, elf: &Path, gdb: bool) -> Result<i32, String> {
-    let status = Command::new(board.qemu_bin)
+    if !gdb && let Some((prog, args)) = runner_command(board, elf) {
+        let status = Command::new(&prog)
+            .args(&args)
+            .status()
+            .map_err(|e| format!("failed to launch custom runner '{prog}': {e}"))?;
+        return Ok(status.code().unwrap_or(1));
+    }
+    let status = Command::new(&board.qemu_bin)
         .args(qemu_args_with_gdb(board, elf, gdb))
         .status()
         .map_err(|e| {
@@ -98,7 +128,7 @@ fn run_captured_with_args(
     elf: &Path,
     timeout: Duration,
 ) -> Result<QemuResult, String> {
-    let mut child = Command::new(board.qemu_bin)
+    let mut child = Command::new(&board.qemu_bin)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

@@ -1694,8 +1694,8 @@ impl<'a> Checker<'a> {
         let mut reg_by_name = HashMap::new();
         let mut max_align = 1u64;
         let mut max_end_offset = 0u64;
-        // Track (start, end, access, is_exact_single) for overlap checks
-        let mut ranges: Vec<(u64, u64, MmioAccess, bool)> = Vec::new();
+        // Track (start, end, width_bytes, len, stride, access) for element-accurate overlap checks
+        let mut ranges: Vec<(u64, u64, u64, u64, u64, MmioAccess)> = Vec::new();
 
         for reg in &m.regs {
             if reg_by_name.contains_key(&reg.name) {
@@ -1858,11 +1858,14 @@ impl<'a> Checker<'a> {
             }
 
             let is_single = resolved_array.is_none();
-            let conflict = ranges.iter().any(|&(ps, pe, pacc, psingle)| {
-                let overlaps = reg_offset < pe && ps < end_offset;
-                if !overlaps {
+            let cur_len = resolved_array.map(|a| a.len).unwrap_or(1);
+            let cur_stride = resolved_array.map(|a| a.stride).unwrap_or(align);
+            let conflict = ranges.iter().any(|&(ps, pe, pw, plen, pstride, pacc)| {
+                let bbox_overlaps = reg_offset < pe && ps < end_offset;
+                if !bbox_overlaps {
                     return false;
                 }
+                let psingle = plen == 1;
                 let exact_same_ro_wo = is_single
                     && psingle
                     && ps == reg_offset
@@ -1871,7 +1874,49 @@ impl<'a> Checker<'a> {
                         (pacc, reg.access),
                         (MmioAccess::Ro, MmioAccess::Wo) | (MmioAccess::Wo, MmioAccess::Ro)
                     );
-                !exact_same_ro_wo
+                if exact_same_ro_wo {
+                    return false;
+                }
+                // Check true element-level overlap for sparse strided register arrays
+                let sparse_a = cur_len > 1 && cur_stride > align;
+                let sparse_b = plen > 1 && pstride > pw;
+                if sparse_a || sparse_b {
+                    if cur_stride == pstride && cur_stride > 0 {
+                        let d =
+                            (reg_offset as i128 - ps as i128).rem_euclid(cur_stride as i128) as u64;
+                        let hit = d < pw || (cur_stride - d) < align;
+                        return hit;
+                    }
+                    // General fallback: check concrete elements against the other array
+                    let (a_s, a_w, a_n, a_st, b_s, b_w, b_n, b_st) = if cur_len <= plen {
+                        (
+                            reg_offset, align, cur_len, cur_stride, ps, pw, plen, pstride,
+                        )
+                    } else {
+                        (
+                            ps, pw, plen, pstride, reg_offset, align, cur_len, cur_stride,
+                        )
+                    };
+                    if a_n <= 4096 {
+                        for k in 0..a_n {
+                            let es = a_s + k * a_st;
+                            let ee = es + a_w;
+                            if ee <= b_s {
+                                continue;
+                            }
+                            let idx = (es.saturating_sub(b_s)) / b_st.max(1);
+                            for j in idx..=(idx + 1).min(b_n.saturating_sub(1)) {
+                                let bs = b_s + j * b_st;
+                                let be = bs + b_w;
+                                if es < be && bs < ee {
+                                    return true;
+                                }
+                            }
+                        }
+                        return false;
+                    }
+                }
+                true
             });
             if conflict {
                 self.diags.error(
@@ -1885,7 +1930,9 @@ impl<'a> Checker<'a> {
                     ),
                 );
             }
-            ranges.push((reg_offset, end_offset, reg.access, is_single));
+            ranges.push((
+                reg_offset, end_offset, align, cur_len, cur_stride, reg.access,
+            ));
 
             let width_bits = reg.width.bits();
             let mut bitfields = HashMap::new();

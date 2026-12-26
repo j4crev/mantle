@@ -315,6 +315,134 @@ pub fn audit_elf64(
     })
 }
 
+/// Reads per-function `.stack_sizes` frame bytes from a linked ELF32/ELF64 binary (for LSP inlay hints).
+pub fn read_elf_frame_sizes(data: &[u8]) -> Option<HashMap<String, u64>> {
+    if data.len() < 52 || &data[0..4] != b"\x7fELF" || data[5] != 1 {
+        return None;
+    }
+    let is_64 = match data[4] {
+        2 if data.len() >= 64 => true,
+        1 => false,
+        _ => return None,
+    };
+    let (shoff, shentsize, shnum, shstrndx) = if is_64 {
+        (
+            read_u64(data, 40) as usize,
+            read_u16(data, 58) as usize,
+            read_u16(data, 60) as usize,
+            read_u16(data, 62) as usize,
+        )
+    } else {
+        (
+            read_u32(data, 32) as usize,
+            read_u16(data, 46) as usize,
+            read_u16(data, 48) as usize,
+            read_u16(data, 50) as usize,
+        )
+    };
+    if shnum == 0 || shentsize < 40 || shstrndx >= shnum {
+        return None;
+    }
+    let sh_entry = |i: usize| -> Option<&[u8]> {
+        let off = shoff.checked_add(i.checked_mul(shentsize)?)?;
+        data.get(off..off + shentsize)
+    };
+    let shstr_hdr = sh_entry(shstrndx)?;
+    let (shstr_off, shstr_size) = if is_64 {
+        (
+            read_u64(shstr_hdr, 24) as usize,
+            read_u64(shstr_hdr, 32) as usize,
+        )
+    } else {
+        (
+            read_u32(shstr_hdr, 16) as usize,
+            read_u32(shstr_hdr, 20) as usize,
+        )
+    };
+    let shstrtab = data.get(shstr_off..shstr_off.checked_add(shstr_size)?)?;
+
+    let mut addr_to_func: HashMap<u64, String> = HashMap::new();
+    let mut stack_sizes_raw: Option<&[u8]> = None;
+
+    for i in 0..shnum {
+        let sh = sh_entry(i)?;
+        let name = cstr_at(shstrtab, read_u32(sh, 0) as usize);
+        let sh_type = read_u32(sh, 4);
+        let (sh_off, sh_size) = if is_64 {
+            (read_u64(sh, 24) as usize, read_u64(sh, 32) as usize)
+        } else {
+            (read_u32(sh, 16) as usize, read_u32(sh, 20) as usize)
+        };
+        if name == ".stack_sizes" {
+            stack_sizes_raw = data.get(sh_off..sh_off.checked_add(sh_size)?);
+        }
+        if sh_type == 2 {
+            let (strtab_idx, entsize) = if is_64 {
+                (
+                    read_u32(sh, 40) as usize,
+                    (read_u64(sh, 56) as usize).max(24),
+                )
+            } else {
+                (
+                    read_u32(sh, 24) as usize,
+                    (read_u32(sh, 36) as usize).max(16),
+                )
+            };
+            let str_sh = sh_entry(strtab_idx)?;
+            let (str_off, str_size) = if is_64 {
+                (read_u64(str_sh, 24) as usize, read_u64(str_sh, 32) as usize)
+            } else {
+                (read_u32(str_sh, 16) as usize, read_u32(str_sh, 20) as usize)
+            };
+            let strtab = data.get(str_off..str_off.checked_add(str_size)?)?;
+            let symtab = data.get(sh_off..sh_off.checked_add(sh_size)?)?;
+            for sym in symtab.chunks_exact(entsize) {
+                let (st_name, st_info, st_shndx, st_value) = if is_64 {
+                    (
+                        read_u32(sym, 0) as usize,
+                        sym[4],
+                        read_u16(sym, 6),
+                        read_u64(sym, 8),
+                    )
+                } else {
+                    (
+                        read_u32(sym, 0) as usize,
+                        sym[12],
+                        read_u16(sym, 14),
+                        read_u32(sym, 4) as u64,
+                    )
+                };
+                let sym_name = cstr_at(strtab, st_name);
+                if (st_info & 0x0f) == 2 && st_shndx != 0 && !sym_name.is_empty() {
+                    addr_to_func.insert(st_value, sym_name.clone());
+                    if !is_64 && (st_value & 1) == 1 {
+                        addr_to_func.insert(st_value & !1, sym_name);
+                    }
+                }
+            }
+        }
+    }
+
+    let raw = stack_sizes_raw?;
+    let mut frame_sizes = HashMap::new();
+    let addr_bytes = if is_64 { 8 } else { 4 };
+    let mut cursor = 0usize;
+    while cursor + addr_bytes <= raw.len() {
+        let fn_addr = if is_64 {
+            read_u64(raw, cursor)
+        } else {
+            read_u32(raw, cursor) as u64
+        };
+        cursor += addr_bytes;
+        let (frame_sz, next) = read_uleb128(raw, cursor)?;
+        cursor = next;
+        if let Some(fn_name) = addr_to_func.get(&fn_addr) {
+            frame_sizes.insert(fn_name.clone(), frame_sz);
+        }
+    }
+    Some(frame_sizes)
+}
+
 fn compute_stack_usage(
     mir: &MirProgram,
     frame_sizes: &HashMap<String, u64>,
@@ -748,6 +876,165 @@ pub fn format_size_report(board: &BoardProfile, audit: &ElfAuditReport) -> Strin
             .unwrap();
         }
     }
+    out
+}
+
+/// Formats `mantle size --json` output for CI footprint and stack-budget tracking.
+pub fn format_size_json(board: &BoardProfile, audit: &ElfAuditReport) -> String {
+    fn esc(s: &str) -> String {
+        let mut o = String::with_capacity(s.len());
+        for c in s.chars() {
+            match c {
+                '"' => o.push_str("\\\""),
+                '\\' => o.push_str("\\\\"),
+                '\n' => o.push_str("\\n"),
+                '\r' => o.push_str("\\r"),
+                '\t' => o.push_str("\\t"),
+                other => o.push(other),
+            }
+        }
+        o
+    }
+
+    let is_std_section =
+        |name: &str| matches!(name, ".text" | ".rodata" | ".data" | ".bss" | ".stack");
+    let (flash_json, ram_used) = if let (Some(flash_orig), Some(flash_len)) =
+        (board.flash_origin, board.flash_length)
+    {
+        let flash_end = flash_orig.saturating_add(flash_len);
+        let mut other_flash = 0u64;
+        let mut other_ram = 0u64;
+        for sec in &audit.sections {
+            if is_std_section(&sec.name) {
+                continue;
+            }
+            if sec.vaddr >= flash_orig && sec.vaddr < flash_end {
+                other_flash = other_flash.saturating_add(sec.size);
+            } else {
+                other_ram = other_ram.saturating_add(sec.size);
+            }
+        }
+        let flash_used = audit.text_bytes + audit.rodata_bytes + audit.data_bytes + other_flash;
+        let ram_u = audit.data_bytes + audit.bss_bytes + other_ram + board.stack_size;
+        (
+            format!(
+                "{{\"origin\": {flash_orig}, \"used_bytes\": {flash_used}, \"total_bytes\": {flash_len}}}"
+            ),
+            ram_u,
+        )
+    } else {
+        let other_ram: u64 = audit
+            .sections
+            .iter()
+            .filter(|sec| !is_std_section(&sec.name))
+            .map(|sec| sec.size)
+            .sum();
+        let ram_u = audit.text_bytes
+            + audit.rodata_bytes
+            + audit.data_bytes
+            + audit.bss_bytes
+            + other_ram
+            + board.stack_size;
+        ("null".to_owned(), ram_u)
+    };
+
+    let mut out = String::new();
+    writeln!(out, "{{").unwrap();
+    writeln!(out, "  \"board\": \"{}\",", esc(&board.name)).unwrap();
+    writeln!(
+        out,
+        "  \"target_triple\": \"{}\",",
+        esc(&board.target_triple)
+    )
+    .unwrap();
+    writeln!(out, "  \"entry_addr\": {},", audit.entry_addr).unwrap();
+    writeln!(out, "  \"text_bytes\": {},", audit.text_bytes).unwrap();
+    writeln!(out, "  \"rodata_bytes\": {},", audit.rodata_bytes).unwrap();
+    writeln!(out, "  \"data_bytes\": {},", audit.data_bytes).unwrap();
+    writeln!(out, "  \"bss_bytes\": {},", audit.bss_bytes).unwrap();
+    writeln!(out, "  \"flash\": {flash_json},").unwrap();
+    writeln!(
+        out,
+        "  \"ram\": {{\"origin\": {}, \"used_bytes\": {ram_used}, \"total_bytes\": {}, \"stack_reserved_bytes\": {}}},",
+        board.ram_origin, board.ram_length, board.stack_size
+    )
+    .unwrap();
+
+    // Sections
+    writeln!(out, "  \"sections\": [").unwrap();
+    for (idx, sec) in audit.sections.iter().enumerate() {
+        let comma = if idx + 1 < audit.sections.len() {
+            ","
+        } else {
+            ""
+        };
+        writeln!(
+            out,
+            "    {{\"name\": \"{}\", \"vaddr\": {}, \"size\": {}}}{comma}",
+            esc(&sec.name),
+            sec.vaddr,
+            sec.size
+        )
+        .unwrap();
+    }
+    writeln!(out, "  ],").unwrap();
+
+    // Per-function .stack_sizes (sorted deterministically)
+    let sorted_frames: BTreeMap<&String, u64> =
+        audit.frame_sizes.iter().map(|(k, &v)| (k, v)).collect();
+    writeln!(out, "  \"frame_sizes\": {{").unwrap();
+    for (idx, (fname, sz)) in sorted_frames.iter().enumerate() {
+        let comma = if idx + 1 < sorted_frames.len() {
+            ","
+        } else {
+            ""
+        };
+        writeln!(out, "    \"{}\": {sz}{comma}", esc(fname)).unwrap();
+    }
+    writeln!(out, "  }},").unwrap();
+
+    // Worst-case stack summary
+    match &audit.stack {
+        StackUsage::Bounded {
+            max_bytes,
+            main_bytes,
+            budget_bytes,
+            chain,
+            irq_layers,
+        } => {
+            writeln!(out, "  \"stack\": {{").unwrap();
+            writeln!(out, "    \"bounded\": true,").unwrap();
+            writeln!(out, "    \"max_bytes\": {max_bytes},").unwrap();
+            writeln!(out, "    \"main_bytes\": {main_bytes},").unwrap();
+            writeln!(out, "    \"budget_bytes\": {budget_bytes},").unwrap();
+            let chain_items: Vec<String> = chain
+                .iter()
+                .map(|(n, b)| format!("{{\"fn\": \"{}\", \"bytes\": {b}}}", esc(n)))
+                .collect();
+            writeln!(out, "    \"chain\": [{}],", chain_items.join(", ")).unwrap();
+            let layer_items: Vec<String> = irq_layers
+                .iter()
+                .map(|l| {
+                    format!(
+                        "{{\"priority\": {}, \"hw_frame_bytes\": {}, \"call_bytes\": {}, \"total_bytes\": {}}}",
+                        l.priority, l.hw_frame_bytes, l.call_bytes, l.total_bytes
+                    )
+                })
+                .collect();
+            writeln!(out, "    \"irq_layers\": [{}]", layer_items.join(", ")).unwrap();
+            writeln!(out, "  }}").unwrap();
+        }
+        StackUsage::Unbounded { cycle } => {
+            let cyc: Vec<String> = cycle.iter().map(|c| format!("\"{}\"", esc(c))).collect();
+            writeln!(
+                out,
+                "  \"stack\": {{\"bounded\": false, \"cycle\": [{}]}}",
+                cyc.join(", ")
+            )
+            .unwrap();
+        }
+    }
+    writeln!(out, "}}").unwrap();
     out
 }
 

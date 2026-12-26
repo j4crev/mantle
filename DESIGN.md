@@ -223,14 +223,14 @@ Bare-metal stack overflows silently corrupt memory. Mantle combats this in two s
 
 Writing GNU `ld` scripts by hand is one of the biggest sources of bare-metal boilerplate and subtle bugs (misplaced entry points, unaligned stacks, missing `.bss` bounds).
 
-### Built-in Board Profiles
-Mantle ships with built-in target/board profiles so single-file programs work out of the box:
+### Built-in Board Profiles & Custom `[target]` Support
+Mantle ships with built-in target/board profiles so single-file programs work out of the box—and supports custom `[target]` overrides (`triple`, `march`, `mcpu`, `mabi`, `mcmodel`, `clang_flags`, `irq_hw_frame_bytes`, `runner`) in `mantle.toml`:
 
-- **`riscv64-qemu-virt`** (v1 default):
-  - Target triple: `riscv64-unknown-none-elf`, `-march=rv64imac -mabi=lp64`
-  - RAM: `origin = 0x8000_0000`, `length = 128M`
-  - Stack: `64K` (16-byte aligned per RISC-V psABI)
-  - QEMU command: `qemu-system-riscv64 -machine virt -bios none -nographic -serial stdio -monitor none -kernel <elf>`
+- **`riscv64-qemu-virt`** (default) / **`riscv64-qemu-virt-fp`** (`rv64imac`/`rv64imafdc`, RAM `0x8000_0000`, 64 KiB stack)
+- **`riscv32-esp32c3`** (`rv32imac` Flash + RAM)
+- **`aarch64-qemu-virt`** (`cortex-a53`, hardware FP, full `VBAR_EL1` + `eret` `@irq` vector table)
+- **`arm-cortex-m0+`**, **`arm-cortex-m4`**, **`arm-cortex-m4f`**, **`arm-cortex-m4-qemu`**, **`arm-cortex-m33`** (declarative `.vectors`, Flash `.data` copy)
+- **`x86_64-freestanding`** (`-mno-red-zone -mno-sse -mno-sse2 -mno-mmx`, freestanding ELF64)
 
 ### Project Configuration (`mantle.toml`, optional)
 For projects needing custom memory regions:

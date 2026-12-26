@@ -122,7 +122,7 @@ pub fn check_source(
     let mir = lower(&ast, &checked, &interner);
     let llvm_ir = emit_llvm_ir(
         &mir,
-        board.target_triple,
+        &board.target_triple,
         board.ptr_bits,
         board.flash_origin.is_some(),
         None,
@@ -197,7 +197,7 @@ fn check_file_inner(
     let mir = lower(&ast, &checked, &interner);
     let llvm_ir = emit_llvm_ir(
         &mir,
-        board.target_triple,
+        &board.target_triple,
         board.ptr_bits,
         board.flash_origin.is_some(),
         debug_info.then_some(&files),
@@ -354,19 +354,19 @@ pub fn build_file(path: &Path, opts: &CompileOptions) -> Result<BuildOutput, Str
         // Step 1: Compile LLVM IR (.ll) -> ELF object (.o) via clang
         let mut clang_cmd = Command::new("clang");
         clang_cmd.arg(format!("--target={}", opts.board.target_triple));
-        if let Some(march) = opts.board.march {
+        if let Some(ref march) = opts.board.march {
             clang_cmd.arg(format!("-march={march}"));
         }
-        if let Some(mcpu) = opts.board.mcpu {
+        if let Some(ref mcpu) = opts.board.mcpu {
             clang_cmd.arg(format!("-mcpu={mcpu}"));
         }
-        if let Some(mabi) = opts.board.mabi {
+        if let Some(ref mabi) = opts.board.mabi {
             clang_cmd.arg(format!("-mabi={mabi}"));
         }
-        if let Some(mcmodel) = opts.board.mcmodel {
+        if let Some(ref mcmodel) = opts.board.mcmodel {
             clang_cmd.arg(format!("-mcmodel={mcmodel}"));
         }
-        for flag in opts.board.extra_clang_flags {
+        for flag in &opts.board.extra_clang_flags {
             clang_cmd.arg(flag);
         }
         let clang_out = clang_cmd
@@ -568,7 +568,7 @@ pub fn test_file_filtered(
 
     let llvm_ir = emit_test_llvm_ir_filtered(
         &mir,
-        opts.board.target_triple,
+        &opts.board.target_triple,
         opts.board.ptr_bits,
         opts.board.flash_origin.is_some(),
         opts.debug_info.then_some(&files),
@@ -613,17 +613,20 @@ pub fn test_file_filtered(
 
     let mut clang_cmd = Command::new("clang");
     clang_cmd.arg(format!("--target={}", opts.board.target_triple));
-    if let Some(march) = opts.board.march {
+    if let Some(ref march) = opts.board.march {
         clang_cmd.arg(format!("-march={march}"));
     }
-    if let Some(mcpu) = opts.board.mcpu {
+    if let Some(ref mcpu) = opts.board.mcpu {
         clang_cmd.arg(format!("-mcpu={mcpu}"));
     }
-    if let Some(mabi) = opts.board.mabi {
+    if let Some(ref mabi) = opts.board.mabi {
         clang_cmd.arg(format!("-mabi={mabi}"));
     }
-    if let Some(mcmodel) = opts.board.mcmodel {
+    if let Some(ref mcmodel) = opts.board.mcmodel {
         clang_cmd.arg(format!("-mcmodel={mcmodel}"));
+    }
+    for flag in &opts.board.extra_clang_flags {
+        clang_cmd.arg(flag);
     }
     let clang_out = clang_cmd
         .arg(opts.opt.flag())
@@ -730,6 +733,42 @@ pub fn test_file_filtered(
     })
 }
 
+/// Disassembles a compiled ELF image using `llvm-objdump` (or `objdump` fallback).
+pub fn disasm_elf(elf_path: &Path, with_source: bool) -> Result<String, String> {
+    let candidates = [
+        "llvm-objdump",
+        "llvm-objdump-20",
+        "llvm-objdump-19",
+        "llvm-objdump-18",
+        "llvm-objdump-17",
+        "objdump",
+    ];
+    let mut last_err = None;
+    for tool in candidates {
+        let mut cmd = Command::new(tool);
+        cmd.arg("-d");
+        if with_source {
+            cmd.arg("-S");
+        }
+        cmd.arg(elf_path);
+        match cmd.output() {
+            Ok(out) => {
+                if out.status.success() {
+                    return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+                }
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                last_err = Some(format!("{tool} failed:\n{stderr}"));
+            }
+            Err(e) => {
+                if last_err.is_none() {
+                    last_err = Some(format!("failed to launch '{tool}': {e}"));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| "no 'llvm-objdump' or 'objdump' found on PATH".into()))
+}
+
 fn compute_build_cache_key(llvm_ir: &str, ld_text: &str, opts: &CompileOptions) -> String {
     fn fnv1a_step(mut h: u64, bytes: &[u8]) -> u64 {
         for &b in bytes {
@@ -742,10 +781,10 @@ fn compute_build_cache_key(llvm_ir: &str, ld_text: &str, opts: &CompileOptions) 
     let mut h2 = 0x8422_2325_cbf2_9ce4u64;
     for piece in [
         opts.board.target_triple.as_bytes(),
-        opts.board.march.unwrap_or("").as_bytes(),
-        opts.board.mcpu.unwrap_or("").as_bytes(),
-        opts.board.mabi.unwrap_or("").as_bytes(),
-        opts.board.mcmodel.unwrap_or("").as_bytes(),
+        opts.board.march.as_deref().unwrap_or("").as_bytes(),
+        opts.board.mcpu.as_deref().unwrap_or("").as_bytes(),
+        opts.board.mabi.as_deref().unwrap_or("").as_bytes(),
+        opts.board.mcmodel.as_deref().unwrap_or("").as_bytes(),
         opts.opt.flag().as_bytes(),
         if opts.debug_info { b"dbg1" } else { b"dbg0" },
         b"\0",
@@ -756,7 +795,7 @@ fn compute_build_cache_key(llvm_ir: &str, ld_text: &str, opts: &CompileOptions) 
         h1 = fnv1a_step(h1, piece);
         h2 = fnv1a_step(h2 ^ 0x9e37_79b9_7f4a_7c15, piece);
     }
-    for flag in opts.board.extra_clang_flags {
+    for flag in &opts.board.extra_clang_flags {
         h1 = fnv1a_step(h1, flag.as_bytes());
         h2 = fnv1a_step(h2 ^ 0x9e37_79b9_7f4a_7c15, flag.as_bytes());
     }

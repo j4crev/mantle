@@ -4,15 +4,15 @@ use std::path::PathBuf;
 use std::process;
 
 use mantle::driver::{
-    CompileOptions, OptLevel, build_file, check_file_with_options, test_file_filtered,
+    CompileOptions, OptLevel, build_file, check_file_with_options, disasm_elf, test_file_filtered,
 };
 use mantle::fmt::format_source;
 use mantle::layout::BoardProfile;
 use mantle::lsp;
 use mantle::objfmt::OutputFormat;
-use mantle::project::load_manifest;
+use mantle::project::{clean_project, load_manifest, scaffold_project};
 use mantle::qemu;
-use mantle::stack_audit::{StackUsage, format_size_report};
+use mantle::stack_audit::{StackUsage, format_size_json, format_size_report};
 use mantle::svd::svd_to_mantle;
 
 fn print_usage() {
@@ -21,26 +21,34 @@ fn print_usage() {
 
 USAGE:
     mantle <command> [file.mantle | project_dir | mantle.toml] [options]
+    mantle init [--board <name>]
+    mantle new <name> [--board <name>]
+    mantle clean [project_dir]
     mantle fmt [--check] [file.mantle | dir ...]
     mantle lsp [--board <name>]
     mantle svd <file.svd> [-o <out.mantle>]
 
 COMMANDS:
-    check [target]      Lex, parse, typecheck, and run static bare-metal safety checks
-    build [target]      Compile and link into a freestanding ELF/BIN/HEX binary
-    run   [target]      Build and boot directly in QEMU with UART streamed to terminal
-    test  [target]      Build and run `@test` functions headlessly in QEMU
-    size  [target]      Show Flash/RAM section sizes and call-graph `.stack_sizes` tree
-    fmt   [paths...]    Format `.mantle` source files in-place (or verify with `--check`)
+    check  [target]     Lex, parse, typecheck, and run static bare-metal safety checks
+    build  [target]     Compile and link into a freestanding ELF/BIN/HEX binary
+    run    [target]     Build and boot directly in QEMU (or custom target.runner)
+    test   [target]     Build and run `@test` functions headlessly in QEMU
+    size   [target]     Show Flash/RAM section sizes and call-graph `.stack_sizes` tree (`--json`)
+    disasm [target]     Build and disassemble the linked ELF binary via llvm-objdump/objdump
+    init                Initialize a Mantle project (`mantle.toml` + `src/main.mantle`) in `.`
+    new    <name>       Create a new Mantle project directory with `mantle.toml` and starter code
+    clean  [target]     Remove `.mantle/` build artifacts
+    fmt    [paths...]   Format `.mantle` source files in-place (or verify with `--check`)
     lsp                 Run the Mantle Language Server over stdio (JSON-RPC 2.0)
-    svd   <file.svd>    Generate Mantle `mmio` blocks from a CMSIS-SVD XML file
+    svd    <file.svd>   Generate Mantle `mmio` blocks, enums, and IRQ constants from CMSIS-SVD
 
     If [target] is omitted, Mantle looks for 'mantle.toml' in the current directory.
 
 OPTIONS:
-    --board <name>      Target board profile (riscv64-qemu-virt, riscv64-qemu-virt-fp, aarch64-qemu-virt, arm-cortex-m4, arm-cortex-m4f, arm-cortex-m4-qemu)
+    --board <name>      Target board profile ({boards})
     --opt <0|2|z>       Optimization level (default: 2)
     --format <elf|bin|hex> Output image format for 'build' (default: elf)
+    --json              For 'size': emit machine-readable JSON for CI tracking
     -g, --debug         Emit DWARF debug info (.debug_info / .debug_line)
     --gdb               For 'run': enable DWARF debug info and pause QEMU for GDB on tcp::1234 (-s -S)
     --emit-ll           Print generated LLVM IR (.ll)
@@ -49,7 +57,8 @@ OPTIONS:
     --link-obj <path>   Link an additional .o/.a object or archive (repeatable)
     --filter <substr>   For 'test': run only '@test' functions matching substring
     -o <path>           Output path
-    -h, --help          Show this help message"#
+    -h, --help          Show this help message"#,
+        boards = BoardProfile::supported_names()
     );
 }
 
@@ -69,11 +78,23 @@ fn main() {
         run_fmt_cmd(&args[1..]);
         return;
     }
+    if cmd == "init" {
+        run_init_or_new_cmd(false, &args[1..]);
+        return;
+    }
+    if cmd == "new" {
+        run_init_or_new_cmd(true, &args[1..]);
+        return;
+    }
+    if cmd == "clean" {
+        run_clean_cmd(&args[1..]);
+        return;
+    }
     if cmd == "lsp" {
         run_lsp_cmd(&args[1..]);
         return;
     }
-    if !matches!(cmd, "check" | "build" | "run" | "test" | "size") {
+    if !matches!(cmd, "check" | "build" | "run" | "test" | "size" | "disasm") {
         eprintln!("error: unknown command '{cmd}'\n");
         print_usage();
         process::exit(2);
@@ -85,6 +106,7 @@ fn main() {
     let mut cli_format: Option<OutputFormat> = None;
     let mut cli_emit_ll = false;
     let mut cli_emit_ld = false;
+    let mut cli_json = false;
     let mut cli_debug = false;
     let mut cli_gdb = false;
     let mut cli_linker_script: Option<PathBuf> = None;
@@ -142,6 +164,7 @@ fn main() {
             }
             "--emit-ll" => cli_emit_ll = true,
             "--emit-ld" => cli_emit_ld = true,
+            "--json" => cli_json = true,
             "-g" | "--debug" => cli_debug = true,
             "--gdb" => {
                 cli_gdb = true;
@@ -338,8 +361,25 @@ fn main() {
         },
         "size" => match build_file(&file, &opts) {
             Ok(out) => {
-                print!("{}", format_size_report(&opts.board, &out.audit));
+                if cli_json {
+                    print!("{}", format_size_json(&opts.board, &out.audit));
+                } else {
+                    print!("{}", format_size_report(&opts.board, &out.audit));
+                }
             }
+            Err(err) => {
+                eprintln!("{err}");
+                process::exit(1);
+            }
+        },
+        "disasm" => match build_file(&file, &opts) {
+            Ok(out) => match disasm_elf(&out.elf_path, opts.debug_info) {
+                Ok(text) => print!("{text}"),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    process::exit(1);
+                }
+            },
             Err(err) => {
                 eprintln!("{err}");
                 process::exit(1);
@@ -563,5 +603,111 @@ fn run_lsp_cmd(args: &[String]) {
     if let Err(e) = lsp::run_stdio(board) {
         eprintln!("lsp error: {e}");
         process::exit(1);
+    }
+}
+
+fn run_init_or_new_cmd(is_new: bool, args: &[String]) {
+    let mut board = BoardProfile::riscv64_qemu_virt();
+    let mut name_arg: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--board" => {
+                i += 1;
+                let Some(bname) = args.get(i) else {
+                    eprintln!("error: --board requires a value");
+                    process::exit(2);
+                };
+                match BoardProfile::from_name(bname) {
+                    Some(b) => board = b,
+                    None => {
+                        eprintln!(
+                            "error: unknown board '{bname}' (supported: {})",
+                            BoardProfile::supported_names()
+                        );
+                        process::exit(2);
+                    }
+                }
+            }
+            "-h" | "--help" => {
+                print_usage();
+                return;
+            }
+            other if other.starts_with('-') => {
+                eprintln!("error: unknown option '{other}'");
+                process::exit(2);
+            }
+            pos => {
+                if name_arg.is_some() {
+                    eprintln!("error: unexpected extra argument '{pos}'");
+                    process::exit(2);
+                }
+                name_arg = Some(pos.to_owned());
+            }
+        }
+        i += 1;
+    }
+
+    let (dir, pkg_name) = if is_new {
+        let Some(n) = name_arg else {
+            eprintln!("error: 'mantle new' requires a project name (e.g. 'mantle new blinky')");
+            process::exit(2);
+        };
+        let d = PathBuf::from(&n);
+        let pname = d
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("mantle_app")
+            .to_owned();
+        (d, pname)
+    } else {
+        let d = name_arg
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let pname = fs::canonicalize(&d)
+            .ok()
+            .and_then(|c| c.file_name().map(|s| s.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "mantle_app".to_owned());
+        (d, pname)
+    };
+
+    if let Err(e) = scaffold_project(&dir, &pkg_name, &board) {
+        eprintln!("error: {e}");
+        process::exit(1);
+    }
+    eprintln!(
+        "created Mantle project '{pkg_name}' in '{}' (board: {})",
+        dir.display(),
+        board.name
+    );
+}
+
+fn run_clean_cmd(args: &[String]) {
+    let mut target: Option<PathBuf> = None;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return;
+            }
+            other if other.starts_with('-') => {
+                eprintln!("error: unknown option '{other}'");
+                process::exit(2);
+            }
+            p => {
+                if target.is_some() {
+                    eprintln!("error: unexpected extra argument '{p}'");
+                    process::exit(2);
+                }
+                target = Some(PathBuf::from(p));
+            }
+        }
+    }
+    match clean_project(target.as_deref()) {
+        Ok(dir) => eprintln!("cleaned '{}'", dir.display()),
+        Err(e) => {
+            eprintln!("error: {e}");
+            process::exit(1);
+        }
     }
 }

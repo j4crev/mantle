@@ -10,17 +10,21 @@ Use this skill when authoring, porting, debugging, or verifying freestanding pro
 ## 1. Fast Edit → Boot Loop
 
 ```sh
+mantle new   <name> [--board <name>]      # scaffold a new Mantle project (or `mantle init` in `.`)
 mantle check <target>                     # millisecond lex/parse/type/MMIO/wait/effect/recursion check
 mantle build <target> --emit-ll --emit-ld # compile, link, audit ELF + .stack_sizes, print IR & link.ld
 mantle build <target> --format bin        # emit flat binary (.bin) or Intel HEX (--format hex)
-mantle run   <target>                     # build + boot in qemu-system-riscv64 (UART on stdout)
+mantle run   <target>                     # build + boot in QEMU (or custom target.runner)
 mantle test  <target> [--filter <substr>] # build + run @test / @test(should_trap) functions in QEMU
-mantle svd   <chip.svd> -o regs.mantle    # generate Mantle `mmio` blocks from CMSIS-SVD XML
+mantle size  <target> [--json]            # Flash/RAM section totals & .stack_sizes call tree (or JSON)
+mantle disasm <target>                    # build + disassemble ELF via llvm-objdump / objdump
+mantle clean [target]                     # remove `.mantle/` build artifacts
+mantle svd   <chip.svd> -o regs.mantle    # generate `mmio` blocks, field `enum`s, & `IRQ_*` constants
 ```
 
 `<target>` may be a `.mantle` file, a project directory containing `mantle.toml`, a `mantle.toml` path, or omitted (auto-loads `./mantle.toml`).
 
-Options: `--board riscv64-qemu-virt|riscv64-qemu-virt-fp|aarch64-qemu-virt|arm-cortex-m4|arm-cortex-m4f|arm-cortex-m4-qemu`, `--opt 0|2|z` (default `2`), `--format elf|bin|hex` (default `elf`), `--linker-script <path>`, `--link-obj <path>` (repeatable), `--filter <substr>`, `-o <path>`.
+Options: `--board riscv64-qemu-virt|riscv64-qemu-virt-fp|riscv32-esp32c3|aarch64-qemu-virt|arm-cortex-m0+|arm-cortex-m4|arm-cortex-m4f|arm-cortex-m4-qemu|arm-cortex-m33|x86_64-freestanding`, `--opt 0|2|z` (default `2`), `--format elf|bin|hex` (default `elf`), `--json`, `--linker-script <path>`, `--link-obj <path>` (repeatable), `--filter <substr>`, `-o <path>`.
 
 ## 2. Core Mantle Patterns
 
@@ -182,4 +186,4 @@ Avoid these frequent first-try errors:
 - **Stack budget failures (preemptive):** Large stack arrays (e.g. `[u8; 4096]`) count directly against `[memory].stack` via LLVM's `.stack_sizes` section, and `@irq` handlers are added **preemptively** on top of `main` (`main_worst + sum over distinct @irq(priority = N) levels of max(hw_frame + irq_worst)`, including `36 B` hardware exception stacking on `arm-cortex-m4`). Either reduce frame sizes or raise `stack = "..."` in `mantle.toml`.
 - **Hardware FP (`E0304`) & 32-bit 64-bit div (`E0608`):** `f32`/`f64` require a hardware-FPU board (`riscv64-qemu-virt-fp`, `aarch64-qemu-virt`, or `arm-cortex-m4f` for `f32` only) and are forbidden inside `@no_fp`/`@irq`/`@irq_safe` (`E0304`). On 32-bit targets, `u64`/`i64` `/` and `%` are rejected (`E0608`) to avoid hidden `__aeabi_uldivmod` libcalls.
 - **Warnings (`W0001`/`W0002`/`W0003`):** Prefix intentionally unused local variables with `_` to silence `W0001`; avoid `|=`/`&=` on `w1c` MMIO registers (`W0002`)—assign a bitmask with `=` or write the specific bitfield; `W0003` flags `extern symbol` names that aren't in Mantle's auto-generated `link.ld` (pass `--linker-script` or `--link-obj` if defined externally).
-- **Debugging, testing & formatting:** Run `mantle size <target>` for Flash/RAM section totals and a call-graph `.stack_sizes` tree, `mantle test <target> [--filter <substr>]` to run `@test` and `@test(should_trap)` functions (with `assert(cond)` / `assert_eq(a, b)`) headlessly in QEMU, `mantle fmt [--check] <paths...>` to format `.mantle` source files, `mantle lsp` for editor diagnostics/hover/go-to-def, `mantle build -g <target>` for DWARF debug info, `mantle run --gdb <target>` to pause QEMU for GDB on `tcp::1234`, and `mantle build <target> --emit-ll --emit-ld` to inspect LLVM IR and `link.ld`.
+- **Debugging, testing & formatting:** Run `mantle size <target> [--json]` for Flash/RAM section totals and a call-graph `.stack_sizes` tree (or CI JSON), `mantle disasm <target>` for annotated disassembly, `mantle test <target> [--filter <substr>]` to run `@test` and `@test(should_trap)` functions headlessly in QEMU, `mantle fmt [--check] <paths...>` to format `.mantle` source files, `mantle lsp` for editor diagnostics/completion/hover/go-to-def/symbols/references/inlay-hints (auto-detects `mantle.toml`), `mantle build -g <target>` for DWARF debug info, `mantle run --gdb <target>` to pause QEMU for GDB on `tcp::1234`, and `mantle build <target> --emit-ll --emit-ld` to inspect LLVM IR and `link.ld`.

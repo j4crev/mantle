@@ -63,19 +63,19 @@ Everyday systems-programming capabilities that stay zero-cost and statically aud
 
 ---
 
-## Tier 3 — Targets, Tooling & Ecosystem
+## Tier 3 — Targets, Tooling & Ecosystem (Completed)
 
-- [ ] **Custom `[target]` definitions in `mantle.toml` & additional MCU board profiles**
-  - Custom `triple`, `march`, `mcpu`, `mabi`, `mcmodel`, `irq_hw_frame_bytes`, and custom `runner` command (e.g., `probe-rs`, `openocd`, custom QEMU flags).
-  - Built-in profiles for `riscv32` (`rv32imac`, e.g. ESP32-C3 / RP2350), `arm-cortex-m0+` (RP2040 / STM32G0), `arm-cortex-m33`, and `x86_64` freestanding.
-  - Full AArch64 `@irq` vector table (`VBAR_EL1`) + `eret` context-save support.
-- [ ] **LSP upgrades (`src/lsp.rs`)**
-  - `textDocument/completion` with hardware-aware dot-completion for `mmio` registers/bitfields, struct fields, and `Enum::` variants.
+- [x] **Custom `[target]` definitions in `mantle.toml` & additional MCU board profiles**
+  - Custom `triple`, `ptr_bits`, `has_fpu`, `march`, `mcpu`, `mabi`, `mcmodel`, `output_arch`, `clang_flags`, `irq_hw_frame_bytes`, and custom `runner` command (e.g., `probe-rs`, `openocd`, custom QEMU flags) in `mantle.toml`.
+  - Built-in profiles for `riscv32-esp32c3` (`rv32imac`), `arm-cortex-m0+` (`thumbv6m`, RP2040-style), `arm-cortex-m33` (`thumbv8m.main`), and `x86_64-freestanding`.
+  - Full AArch64 `@irq` vector table (`VBAR_EL1`, 2048-byte aligned `.text.vectors`) + caller-saved context-save (`208 B`) + `eret` trampoline support (`@irq(vector = "sync" | "irq" | "fiq" | "serror")`).
+- [x] **LSP upgrades (`src/lsp.rs`)**
+  - `textDocument/completion` with hardware-aware dot-completion for `mmio` registers/bitfields, struct/`@bitfield` fields, `impl` methods, atomics, and `Enum::` / `Struct::` completions.
   - Transitive cross-file import loading honoring unsaved in-memory buffers (`self.docs`) and auto-detecting the active board from `mantle.toml`.
-  - `textDocument/documentSymbol`, find references, and inlay hints (inferred types, MMIO addresses, `.stack_sizes` frame bytes).
-- [ ] **CMSIS-SVD generator upgrades (`src/svd.rs`)**
-  - Support `<cluster>` register groups, `<enumeratedValues>` → Mantle `enum`s, `<interrupt>` → Cortex-M vector numbers/constants, and XML comment stripping (`<!-- ... -->`).
-- [ ] **Formatter indentation for `(...)` and `[...]` (`src/fmt.rs`)**
-  - Track parenthesis and bracket nesting in addition to `{ ... }` braces so multi-line `asm(...)` calls and array literals indent cleanly.
-- [ ] **CLI ergonomics**
-  - `mantle init` / `mantle new` project scaffolding, `mantle clean`, `mantle disasm`, and `mantle size --json` for CI tracking.
+  - `textDocument/documentSymbol`, cross-file `textDocument/references`, and `textDocument/inlayHint` (inferred `let` types, MMIO absolute addresses, and `.stack_sizes` frame bytes from built ELFs).
+- [x] **CMSIS-SVD generator upgrades (`src/svd.rs`)**
+  - Supports XML comment stripping (`<!-- ... -->`), nested `<cluster>` register groups (including strided cluster arrays), `<enumeratedValues>` → Mantle `enum`s, and `<interrupt>` → Cortex-M vector constants (`const IRQ_*: u32 = N;`).
+- [x] **Formatter indentation for `(...)` and `[...]` (`src/fmt.rs`)**
+  - Tracks parenthesis and bracket nesting alongside `{ ... }` braces so multi-line `asm(...)` calls, parameter lists, and array literals indent cleanly and idempotently.
+- [x] **CLI ergonomics**
+  - `mantle init` / `mantle new <name>` project scaffolding, `mantle clean`, `mantle disasm` (via `llvm-objdump`/`objdump`), and `mantle size --json` for CI tracking.

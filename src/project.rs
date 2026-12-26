@@ -32,6 +32,17 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
     let mut board = BoardProfile::riscv64_qemu_virt();
     let mut opt = OptLevel::O2;
     let mut format = OutputFormat::Elf;
+    let mut triple_override: Option<String> = None;
+    let mut ptr_bits_override: Option<u8> = None;
+    let mut has_fpu_override: Option<bool> = None;
+    let mut march_override: Option<Option<String>> = None;
+    let mut mcpu_override: Option<Option<String>> = None;
+    let mut mabi_override: Option<Option<String>> = None;
+    let mut mcmodel_override: Option<Option<String>> = None;
+    let mut output_arch_override: Option<String> = None;
+    let mut clang_flags_override: Option<Vec<String>> = None;
+    let mut irq_hw_frame_override: Option<u64> = None;
+    let mut runner_override: Option<Vec<String>> = None;
     let mut flash_origin_override: Option<u64> = None;
     let mut flash_length_override: Option<u64> = None;
     let mut ram_origin_override: Option<u64> = None;
@@ -94,6 +105,82 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
                     )
                 })?;
             }
+            ("target", "triple") => {
+                triple_override = Some(parse_toml_string(val, manifest_path, line_no)?);
+            }
+            ("target", "ptr_bits") => {
+                let bits = parse_size_or_int(val, manifest_path, line_no)?;
+                if bits != 32 && bits != 64 {
+                    return Err(format!(
+                        "{}:{}: target.ptr_bits must be 32 or 64",
+                        manifest_path.display(),
+                        line_no
+                    ));
+                }
+                ptr_bits_override = Some(bits as u8);
+            }
+            ("target", "has_fpu") => {
+                has_fpu_override = Some(match val {
+                    "true" => true,
+                    "false" => false,
+                    _ => {
+                        return Err(format!(
+                            "{}:{}: target.has_fpu must be 'true' or 'false'",
+                            manifest_path.display(),
+                            line_no
+                        ));
+                    }
+                });
+            }
+            ("target", "march") => {
+                let s = parse_toml_string(val, manifest_path, line_no)?;
+                march_override = Some((!s.is_empty()).then_some(s));
+            }
+            ("target", "mcpu") => {
+                let s = parse_toml_string(val, manifest_path, line_no)?;
+                mcpu_override = Some((!s.is_empty()).then_some(s));
+            }
+            ("target", "mabi") => {
+                let s = parse_toml_string(val, manifest_path, line_no)?;
+                mabi_override = Some((!s.is_empty()).then_some(s));
+            }
+            ("target", "mcmodel") => {
+                let s = parse_toml_string(val, manifest_path, line_no)?;
+                mcmodel_override = Some((!s.is_empty()).then_some(s));
+            }
+            ("target", "output_arch") => {
+                output_arch_override = Some(parse_toml_string(val, manifest_path, line_no)?);
+            }
+            ("target", "clang_flags") => {
+                clang_flags_override = Some(parse_toml_string_array(val, manifest_path, line_no)?);
+            }
+            ("target", "irq_hw_frame_bytes") => {
+                irq_hw_frame_override = Some(parse_size_or_int(val, manifest_path, line_no)?);
+            }
+            ("target", "runner") => {
+                if val.starts_with('[') {
+                    let parts = parse_toml_string_array(val, manifest_path, line_no)?;
+                    if parts.is_empty() {
+                        return Err(format!(
+                            "{}:{}: target.runner cannot be empty",
+                            manifest_path.display(),
+                            line_no
+                        ));
+                    }
+                    runner_override = Some(parts);
+                } else {
+                    let cmd = parse_toml_string(val, manifest_path, line_no)?;
+                    let parts: Vec<String> = cmd.split_whitespace().map(|s| s.to_owned()).collect();
+                    if parts.is_empty() {
+                        return Err(format!(
+                            "{}:{}: target.runner cannot be empty",
+                            manifest_path.display(),
+                            line_no
+                        ));
+                    }
+                    runner_override = Some(parts);
+                }
+            }
             ("memory", "flash") => {
                 let (orig, len) = parse_region_table(val, "flash", manifest_path, line_no)?;
                 if let Some(o) = orig {
@@ -133,6 +220,72 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
                 ));
             }
         }
+    }
+
+    if let Some(triple) = triple_override {
+        // Infer defaults when a custom triple is provided
+        if triple.starts_with("riscv32") {
+            board.ptr_bits = 32;
+            board.output_arch = "riscv".into();
+            board.march = Some("rv32imac".into());
+            board.mcpu = None;
+            board.mabi = Some("ilp32".into());
+            board.mcmodel = Some("medany".into());
+        } else if triple.starts_with("riscv64") {
+            board.ptr_bits = 64;
+            board.output_arch = "riscv".into();
+        } else if triple.starts_with("thumb") || triple.starts_with("arm") {
+            board.ptr_bits = 32;
+            board.output_arch = "arm".into();
+            board.march = None;
+            board.mabi = None;
+            board.mcmodel = None;
+        } else if triple.starts_with("aarch64") {
+            board.ptr_bits = 64;
+            board.output_arch = "aarch64".into();
+            board.march = None;
+            board.mabi = None;
+            board.mcmodel = None;
+        } else if triple.starts_with("x86_64") {
+            board.ptr_bits = 64;
+            board.output_arch = "i386:x86-64".into();
+            board.march = None;
+            board.mcpu = None;
+            board.mabi = None;
+            board.mcmodel = Some("kernel".into());
+        }
+        board.name = format!("custom({triple})");
+        board.target_triple = triple;
+    }
+    if let Some(bits) = ptr_bits_override {
+        board.ptr_bits = bits;
+    }
+    if let Some(fpu) = has_fpu_override {
+        board.has_fpu = fpu;
+    }
+    if let Some(m) = march_override {
+        board.march = m;
+    }
+    if let Some(c) = mcpu_override {
+        board.mcpu = c;
+    }
+    if let Some(a) = mabi_override {
+        board.mabi = a;
+    }
+    if let Some(mc) = mcmodel_override {
+        board.mcmodel = mc;
+    }
+    if let Some(oa) = output_arch_override {
+        board.output_arch = oa;
+    }
+    if let Some(cf) = clang_flags_override {
+        board.extra_clang_flags = cf;
+    }
+    if let Some(hw) = irq_hw_frame_override {
+        board.irq_hw_frame_bytes = hw;
+    }
+    if let Some(r) = runner_override {
+        board.runner = Some(r);
     }
 
     if let Some(orig) = flash_origin_override {
@@ -189,6 +342,154 @@ impl ProjectManifest {
             linker_script: self.linker_script.clone(),
             extra_objects: self.extra_objects.clone(),
         }
+    }
+}
+
+/// Scaffolds a new Mantle project (`mantle.toml` + `src/main.mantle`) in `dir`.
+pub fn scaffold_project(dir: &Path, name: &str, board: &BoardProfile) -> Result<(), String> {
+    let manifest_path = dir.join("mantle.toml");
+    if manifest_path.exists() {
+        return Err(format!(
+            "'{}' already exists; refusing to overwrite",
+            manifest_path.display()
+        ));
+    }
+    let src_dir = dir.join("src");
+    fs::create_dir_all(&src_dir)
+        .map_err(|e| format!("failed to create '{}': {e}", src_dir.display()))?;
+
+    let toml_content = format!(
+        r#"[package]
+name = "{name}"
+entry = "src/main.mantle"
+
+[target]
+board = "{board_name}"
+opt = "2"
+format = "elf"
+"#,
+        board_name = board.name
+    );
+    fs::write(&manifest_path, toml_content)
+        .map_err(|e| format!("failed to write '{}': {e}", manifest_path.display()))?;
+
+    let main_src = starter_source_for_board(board);
+    let main_path = src_dir.join("main.mantle");
+    if !main_path.exists() {
+        fs::write(&main_path, main_src)
+            .map_err(|e| format!("failed to write '{}': {e}", main_path.display()))?;
+    }
+    Ok(())
+}
+
+/// Removes the `.mantle` build cache directory for a project or working directory.
+pub fn clean_project(target: Option<&Path>) -> Result<PathBuf, String> {
+    let root = match target {
+        Some(p) if p.is_file() => p
+            .parent()
+            .filter(|par| !par.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf(),
+        Some(p) => p.to_path_buf(),
+        None => PathBuf::from("."),
+    };
+    let mantle_dir = root.join(".mantle");
+    if mantle_dir.exists() {
+        fs::remove_dir_all(&mantle_dir)
+            .map_err(|e| format!("failed to remove '{}': {e}", mantle_dir.display()))?;
+    }
+    Ok(mantle_dir)
+}
+
+fn starter_source_for_board(board: &BoardProfile) -> &'static str {
+    if board.target_triple.starts_with("riscv64") {
+        r#"mmio Uart0 @ 0x1000_0000 {
+    thr: wo u8 @ 0x00,
+    lsr: ro u8 @ 0x05 {
+        tx_empty: bit 5,
+    },
+}
+
+mmio Power @ 0x0010_0000 {
+    finisher: wo u32 @ 0x00,
+}
+
+fn uart_putc(c: u8) {
+    wait Uart0.lsr.tx_empty;
+    Uart0.thr = c;
+}
+
+fn uart_puts(s: []const u8) {
+    for b in s {
+        uart_putc(b);
+    }
+}
+
+@test
+fn test_sanity() {
+    let x: u32 = 2 + 2;
+    assert_eq(x, 4);
+}
+
+@entry
+fn kmain() -> ! {
+    uart_puts("hello from mantle\n");
+    Power.finisher = 0x5555;
+    loop {
+        asm("wfi");
+    }
+}
+"#
+    } else if board.target_triple.starts_with("aarch64") {
+        r#"mmio Pl011 @ 0x0900_0000 {
+    dr: wo u32 @ 0x00,
+    fr: ro u32 @ 0x18 {
+        txff: bit 5,
+    },
+}
+
+fn uart_putc(c: u8) {
+    wait !Pl011.fr.txff;
+    Pl011.dr = c as u32;
+}
+
+fn uart_puts(s: []const u8) {
+    for b in s {
+        uart_putc(b);
+    }
+}
+
+@entry
+fn kmain() -> ! {
+    uart_puts("hello from mantle on aarch64\n");
+    loop {
+        asm("wfi");
+    }
+}
+"#
+    } else if board.target_triple.starts_with("x86_64") {
+        r#"static mut COUNTER: u64 = 0;
+
+@entry
+fn kmain() -> ! {
+    COUNTER +%= 1;
+    loop {
+        asm("hlt");
+    }
+}
+"#
+    } else {
+        // ARM Cortex-M / RISC-V 32-bit MCU starter
+        r#"static mut TICKS: u32 = 0;
+
+@entry
+fn kmain() -> ! {
+    TICKS +%= 1;
+    loop {
+        asm("wfi");
+    }
+}
+"#
     }
 }
 

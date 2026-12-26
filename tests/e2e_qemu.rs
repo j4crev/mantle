@@ -2393,7 +2393,7 @@ fn t_ok() {
         let mir = lower(&ast, &checked, &interner);
         let ir = emit_test_llvm_ir(
             &mir,
-            board.target_triple,
+            &board.target_triple,
             board.ptr_bits,
             board.flash_origin.is_some(),
             None,
@@ -2410,7 +2410,7 @@ fn t_ok() {
 
         let mut clang = Command::new("clang");
         clang.arg(format!("--target={}", board.target_triple));
-        if let Some(mcpu) = board.mcpu {
+        if let Some(ref mcpu) = board.mcpu {
             clang.arg(format!("-mcpu={mcpu}"));
         }
         let c_out = clang
@@ -2947,6 +2947,203 @@ fn main() -> ! {
     };
     let built = build_file(&cm4_src, &cm4_opts).expect("cm4 extern symbol build failed");
     assert!(built.audit.text_bytes > 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_tier3_new_targets_aarch64_irq_vectors_and_custom_target_build() {
+    use mantle::stack_audit::StackUsage;
+
+    let dir = temp_build_dir("tier3_targets");
+
+    // 1. Cross-compile, link, and ELF-audit all 4 new board profiles:
+    //    riscv32-esp32c3, arm-cortex-m0+, arm-cortex-m33, x86_64-freestanding
+    let mcu_src = r#"
+static mut ACC: u32 = 1;
+
+fn mix(x: u32) -> u32 {
+    return (x *% 3) ^ (x >> 1);
+}
+
+@entry
+fn kmain() -> ! {
+    critical {
+        ACC = mix(ACC +% 5);
+    }
+    fence();
+    loop {
+        asm("nop");
+    }
+}
+"#;
+    let mcu_path = dir.join("mcu.mantle");
+    fs::write(&mcu_path, mcu_src).unwrap();
+    for bname in [
+        "riscv32-esp32c3",
+        "arm-cortex-m0+",
+        "arm-cortex-m33",
+        "x86_64-freestanding",
+    ] {
+        let board = BoardProfile::from_name(bname).unwrap();
+        let opts = CompileOptions {
+            board,
+            opt: OptLevel::O2,
+            build_dir: dir.join(format!("build_{bname}")),
+            ..CompileOptions::default()
+        };
+        let built = build_file(&mcu_path, &opts)
+            .unwrap_or_else(|e| panic!("build failed for board '{bname}':\n{e}"));
+        assert!(built.audit.text_bytes > 0, "empty .text for {bname}");
+    }
+
+    // 2. Full AArch64 `@irq` VBAR_EL1 vector table + eret context-save cross-compile & preemptive stack audit
+    let aa64_src = dir.join("aa64_vectors.mantle");
+    fs::write(
+        &aa64_src,
+        r#"
+static TICKS: AtomicU64 = 0;
+
+@irq(vector = "irq")
+fn timer_irq() {
+    let _ = TICKS.add(1);
+}
+
+@irq(vector = "sync")
+fn sync_fault() {
+    let _ = TICKS.add(100);
+}
+
+@entry
+fn kmain() -> ! {
+    wait TICKS.load() > 0;
+    loop {
+        asm("wfi");
+    }
+}
+"#,
+    )
+    .unwrap();
+    let aa64_opts = CompileOptions {
+        board: BoardProfile::aarch64_qemu_virt(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("build_aa64_irq"),
+        ..CompileOptions::default()
+    };
+    let built_aa64 = build_file(&aa64_src, &aa64_opts).expect("aarch64 @irq vector build failed");
+    assert!(built_aa64.audit.text_bytes > 0);
+    if let StackUsage::Bounded { irq_layers, .. } = &built_aa64.audit.stack {
+        assert!(!irq_layers.is_empty());
+        assert_eq!(irq_layers[0].hw_frame_bytes, 208);
+    } else {
+        panic!("expected bounded stack on aarch64 irq");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_tier3_cli_scaffold_clean_disasm_size_json_and_lsp_stack_hints() {
+    use mantle::driver::disasm_elf;
+    use mantle::lsp::{JsonVal, LspServer, parse_json};
+    use mantle::project::{clean_project, load_manifest, scaffold_project};
+    use mantle::stack_audit::format_size_json;
+
+    let dir = temp_build_dir("tier3_cli_ergonomics");
+    let proj_dir = dir.join("hello_proj");
+
+    // 1. `mantle new` / `scaffold_project`
+    scaffold_project(&proj_dir, "hello_proj", &BoardProfile::riscv64_qemu_virt())
+        .expect("scaffold failed");
+    // Refuses to overwrite an existing mantle.toml
+    assert!(scaffold_project(&proj_dir, "hello_proj", &BoardProfile::riscv64_qemu_virt()).is_err());
+
+    // 2. Load manifest, build, and boot in QEMU!
+    let manifest = load_manifest(&proj_dir.join("mantle.toml")).expect("load scaffold manifest");
+    let opts = manifest.to_compile_options();
+    let built = build_file(&manifest.entry, &opts).expect("build scaffolded project");
+    let res = qemu::run_captured(&opts.board, &built.elf_path, Duration::from_secs(10))
+        .expect("qemu run scaffolded project");
+    assert_eq!(res.exit_code, 0);
+    assert_eq!(res.stdout, "hello from mantle\n");
+
+    // 3. `mantle size --json` emits valid JSON with board, ram, sections, frame_sizes, stack
+    let json_str = format_size_json(&opts.board, &built.audit);
+    let parsed = parse_json(&json_str).expect("size --json must be valid JSON");
+    assert_eq!(
+        parsed.get("board"),
+        Some(&JsonVal::Str("riscv64-qemu-virt".into()))
+    );
+    assert!(
+        parsed
+            .get("text_bytes")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            > 0
+    );
+    assert_eq!(
+        parsed.get("stack").and_then(|s| s.get("bounded")),
+        Some(&JsonVal::Bool(true))
+    );
+
+    // 4. `mantle disasm` disassembles the linked ELF via llvm-objdump / objdump
+    let asm_txt = disasm_elf(&built.elf_path, false).expect("disasm_elf failed");
+    assert!(
+        asm_txt.contains("kmain"),
+        "missing kmain in disasm:\n{asm_txt}"
+    );
+    assert!(
+        asm_txt.contains("auipc") && asm_txt.contains("wfi"),
+        "missing RISC-V instructions in disasm:\n{asm_txt}"
+    );
+
+    // 5. LSP inlay hints pick up `.stack_sizes` from the built `.mantle/build/*.elf`!
+    let mut server = LspServer::default();
+    let main_uri = format!("file://{}", manifest.entry.display());
+    let main_src = fs::read_to_string(&manifest.entry).unwrap();
+    let open_msg = JsonVal::Obj(vec![
+        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+        ("method".into(), JsonVal::Str("textDocument/didOpen".into())),
+        (
+            "params".into(),
+            JsonVal::Obj(vec![(
+                "textDocument".into(),
+                JsonVal::Obj(vec![
+                    ("uri".into(), JsonVal::Str(main_uri.clone())),
+                    ("languageId".into(), JsonVal::Str("mantle".into())),
+                    ("version".into(), JsonVal::Num(1)),
+                    ("text".into(), JsonVal::Str(main_src)),
+                ]),
+            )]),
+        ),
+    ]);
+    let _ = server.handle_message(&open_msg);
+    let hint_req = JsonVal::Obj(vec![
+        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+        ("id".into(), JsonVal::Num(1)),
+        (
+            "method".into(),
+            JsonVal::Str("textDocument/inlayHint".into()),
+        ),
+        (
+            "params".into(),
+            JsonVal::Obj(vec![(
+                "textDocument".into(),
+                JsonVal::Obj(vec![("uri".into(), JsonVal::Str(main_uri))]),
+            )]),
+        ),
+    ]);
+    let (hres, _) = server.handle_message(&hint_req);
+    let hints_json = hres[0].serialize();
+    assert!(
+        hints_json.contains("/* stack:"),
+        "expected .stack_sizes inlay hints from built ELF:\n{hints_json}"
+    );
+
+    // 6. `mantle clean` removes `.mantle/` build cache
+    assert!(proj_dir.join(".mantle").exists());
+    clean_project(Some(&proj_dir)).expect("clean failed");
+    assert!(!proj_dir.join(".mantle").exists());
 
     let _ = fs::remove_dir_all(&dir);
 }
