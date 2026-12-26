@@ -5,7 +5,9 @@ use std::process::Command;
 use std::time::Duration;
 
 use crate::ast::{Ast, Item, ModuleId, ModuleImport};
-use crate::codegen_llvm::{emit_llvm_ir, emit_test_llvm_ir_filtered};
+use crate::codegen_llvm::{
+    CodegenOptions, emit_llvm_ir, emit_llvm_ir_with_options, emit_test_llvm_ir_with_opt,
+};
 use crate::diag::{Diagnostics, FileMap};
 use crate::intern::Interner;
 use crate::layout::BoardProfile;
@@ -136,12 +138,18 @@ pub fn check_source(
 }
 
 pub fn check_file(path: &Path, board: &BoardProfile) -> Result<CheckOutput, String> {
-    check_file_inner(path, board, false, true)
+    check_file_inner(path, board, false, false, true)
 }
 
 pub fn check_file_with_options(path: &Path, opts: &CompileOptions) -> Result<CheckOutput, String> {
     let validate_builtin = opts.linker_script.is_none() && opts.extra_objects.is_empty();
-    check_file_inner(path, &opts.board, opts.debug_info, validate_builtin)
+    check_file_inner(
+        path,
+        &opts.board,
+        opts.opt == OptLevel::Oz,
+        opts.debug_info,
+        validate_builtin,
+    )
 }
 
 pub fn check_file_with_debug(
@@ -149,12 +157,55 @@ pub fn check_file_with_debug(
     board: &BoardProfile,
     debug_info: bool,
 ) -> Result<CheckOutput, String> {
-    check_file_inner(path, board, debug_info, true)
+    check_file_inner(path, board, false, debug_info, true)
+}
+
+/// Runs lex -> parse -> semantic & bare-metal safety checks without lowering MIR or emitting LLVM IR.
+/// Used by `mantle check` when `--emit-ll` is not requested (3x+ faster on large codebases).
+pub fn check_file_frontend_only(path: &Path, opts: &CompileOptions) -> Result<Diagnostics, String> {
+    let validate_builtin = opts.linker_script.is_none() && opts.extra_objects.is_empty();
+    let mut files = FileMap::new();
+    let mut diags = Diagnostics::new();
+    let mut interner = Interner::new();
+    let mut ast = Ast::new();
+    let mut loaded: HashMap<PathBuf, ModuleId> = HashMap::new();
+
+    load_module_recursive(
+        path,
+        true,
+        &mut files,
+        &mut interner,
+        &mut ast,
+        &mut diags,
+        &mut loaded,
+    )?;
+
+    if diags.has_errors() {
+        return Err(diags.render_all_with_files(&files));
+    }
+
+    let builtin_syms = validate_builtin.then(|| opts.board.builtin_linker_symbols());
+    let _checked = check_with_options(
+        &ast,
+        &interner,
+        opts.board.ptr_bits,
+        opts.board.has_fpu,
+        builtin_syms,
+        &mut diags,
+    );
+    if diags.has_errors() {
+        return Err(diags.render_all_with_files(&files));
+    }
+    if diags.has_warnings() {
+        eprint!("{}", diags.render_all_with_files(&files));
+    }
+    Ok(diags)
 }
 
 fn check_file_inner(
     path: &Path,
     board: &BoardProfile,
+    opt_for_size: bool,
     debug_info: bool,
     validate_builtin_linker_symbols: bool,
 ) -> Result<CheckOutput, String> {
@@ -195,11 +246,15 @@ fn check_file_inner(
     }
 
     let mir = lower(&ast, &checked, &interner);
-    let llvm_ir = emit_llvm_ir(
+    let llvm_ir = emit_llvm_ir_with_options(
         &mir,
         &board.target_triple,
         board.ptr_bits,
         board.flash_origin.is_some(),
+        CodegenOptions {
+            opt_for_size,
+            elide_empty_reset_sections: validate_builtin_linker_symbols,
+        },
         debug_info.then_some(&files),
     );
     Ok(CheckOutput {
@@ -324,8 +379,8 @@ pub fn build_file(path: &Path, opts: &CompileOptions) -> Result<BuildOutput, Str
         opts.build_dir.join(format!("{stem}.ld"))
     };
 
-    // Incremental build cache: skip `clang` + `ld.lld` if LLVM IR, linker script, and target flags match.
-    let cache_key = compute_build_cache_key(&checked.llvm_ir, &ld_text_for_hash, opts);
+    // Incremental build cache: skip `clang` + `ld.lld` if LLVM IR, linker script, output path, and target flags match.
+    let cache_key = compute_build_cache_key(&checked.llvm_ir, &ld_text_for_hash, &elf_path, opts);
     let cache_path = opts.build_dir.join(format!("{stem}.mantle.hash"));
     let cache_hit = elf_path.is_file()
         && fs::read_to_string(&cache_path)
@@ -566,11 +621,12 @@ pub fn test_file_filtered(
         ));
     }
 
-    let llvm_ir = emit_test_llvm_ir_filtered(
+    let llvm_ir = emit_test_llvm_ir_with_opt(
         &mir,
         &opts.board.target_triple,
         opts.board.ptr_bits,
         opts.board.flash_origin.is_some(),
+        opts.opt == OptLevel::Oz,
         opts.debug_info.then_some(&files),
         &files,
         filter,
@@ -590,17 +646,34 @@ pub fn test_file_filtered(
     let ll_path = opts.build_dir.join(format!("{stem}_test.ll"));
     let obj_path = opts.build_dir.join(format!("{stem}_test.o"));
     let elf_path = opts.build_dir.join(format!("{stem}_test.elf"));
+    let ld_text_for_hash = if let Some(custom) = &opts.linker_script {
+        fs::read_to_string(custom).unwrap_or_default()
+    } else {
+        opts.board.generate_linker_script("__mantle_reset")
+    };
     let ld_path = if let Some(custom) = &opts.linker_script {
         custom.clone()
     } else {
-        let ld_text = opts.board.generate_linker_script("__mantle_reset");
-        let p = opts.build_dir.join(format!("{stem}_test.ld"));
-        fs::write(&p, ld_text).map_err(|e| format!("failed to write '{}': {e}", p.display()))?;
-        p
+        opts.build_dir.join(format!("{stem}_test.ld"))
     };
 
-    fs::write(&ll_path, &llvm_ir)
-        .map_err(|e| format!("failed to write '{}': {e}", ll_path.display()))?;
+    // Incremental test build cache: skip `clang` + `ld.lld` if IR, linker script, filter, and flags match.
+    let cache_key =
+        compute_test_build_cache_key(&llvm_ir, &ld_text_for_hash, &elf_path, filter, opts);
+    let cache_path = opts.build_dir.join(format!("{stem}_test.mantle.hash"));
+    let cache_hit = elf_path.is_file()
+        && fs::read_to_string(&cache_path)
+            .map(|s| s.trim() == cache_key)
+            .unwrap_or(false);
+
+    if !cache_hit || opts.emit_ll {
+        fs::write(&ll_path, &llvm_ir)
+            .map_err(|e| format!("failed to write '{}': {e}", ll_path.display()))?;
+    }
+    if (!cache_hit || opts.emit_ld) && opts.linker_script.is_none() {
+        fs::write(&ld_path, &ld_text_for_hash)
+            .map_err(|e| format!("failed to write '{}': {e}", ld_path.display()))?;
+    }
 
     if opts.emit_ll {
         println!("--- {} ---\n{}", ll_path.display(), llvm_ir);
@@ -611,60 +684,64 @@ pub fn test_file_filtered(
         println!("--- {} ---\n{}", ld_path.display(), ld_text);
     }
 
-    let mut clang_cmd = Command::new("clang");
-    clang_cmd.arg(format!("--target={}", opts.board.target_triple));
-    if let Some(ref march) = opts.board.march {
-        clang_cmd.arg(format!("-march={march}"));
-    }
-    if let Some(ref mcpu) = opts.board.mcpu {
-        clang_cmd.arg(format!("-mcpu={mcpu}"));
-    }
-    if let Some(ref mabi) = opts.board.mabi {
-        clang_cmd.arg(format!("-mabi={mabi}"));
-    }
-    if let Some(ref mcmodel) = opts.board.mcmodel {
-        clang_cmd.arg(format!("-mcmodel={mcmodel}"));
-    }
-    for flag in &opts.board.extra_clang_flags {
-        clang_cmd.arg(flag);
-    }
-    let clang_out = clang_cmd
-        .arg(opts.opt.flag())
-        .arg("-ffreestanding")
-        .arg("-fno-builtin")
-        .arg("-nostdlib")
-        .arg("-ffunction-sections")
-        .arg("-fdata-sections")
-        .arg("-fstack-size-section")
-        .arg("-Wno-override-module")
-        .arg("-c")
-        .arg(&ll_path)
-        .arg("-o")
-        .arg(&obj_path)
-        .output()
-        .map_err(|e| format!("failed to run 'clang' (is clang installed on PATH?): {e}"))?;
-    if !clang_out.status.success() {
-        let stderr = String::from_utf8_lossy(&clang_out.stderr);
-        return Err(format!("clang codegen failed:\n{stderr}"));
-    }
+    if !cache_hit {
+        let mut clang_cmd = Command::new("clang");
+        clang_cmd.arg(format!("--target={}", opts.board.target_triple));
+        if let Some(ref march) = opts.board.march {
+            clang_cmd.arg(format!("-march={march}"));
+        }
+        if let Some(ref mcpu) = opts.board.mcpu {
+            clang_cmd.arg(format!("-mcpu={mcpu}"));
+        }
+        if let Some(ref mabi) = opts.board.mabi {
+            clang_cmd.arg(format!("-mabi={mabi}"));
+        }
+        if let Some(ref mcmodel) = opts.board.mcmodel {
+            clang_cmd.arg(format!("-mcmodel={mcmodel}"));
+        }
+        for flag in &opts.board.extra_clang_flags {
+            clang_cmd.arg(flag);
+        }
+        let clang_out = clang_cmd
+            .arg(opts.opt.flag())
+            .arg("-ffreestanding")
+            .arg("-fno-builtin")
+            .arg("-nostdlib")
+            .arg("-ffunction-sections")
+            .arg("-fdata-sections")
+            .arg("-fstack-size-section")
+            .arg("-Wno-override-module")
+            .arg("-c")
+            .arg(&ll_path)
+            .arg("-o")
+            .arg(&obj_path)
+            .output()
+            .map_err(|e| format!("failed to run 'clang' (is clang installed on PATH?): {e}"))?;
+        if !clang_out.status.success() {
+            let stderr = String::from_utf8_lossy(&clang_out.stderr);
+            return Err(format!("clang codegen failed:\n{stderr}"));
+        }
 
-    let mut lld_cmd = Command::new("ld.lld");
-    lld_cmd
-        .arg("-T")
-        .arg(&ld_path)
-        .arg("--gc-sections")
-        .arg("-o")
-        .arg(&elf_path)
-        .arg(&obj_path);
-    for extra in &opts.extra_objects {
-        lld_cmd.arg(extra);
-    }
-    let lld_out = lld_cmd
-        .output()
-        .map_err(|e| format!("failed to run 'ld.lld' (is lld installed on PATH?): {e}"))?;
-    if !lld_out.status.success() {
-        let stderr = String::from_utf8_lossy(&lld_out.stderr);
-        return Err(format!("ld.lld linking failed:\n{stderr}"));
+        let mut lld_cmd = Command::new("ld.lld");
+        lld_cmd
+            .arg("-T")
+            .arg(&ld_path)
+            .arg("--gc-sections")
+            .arg("-o")
+            .arg(&elf_path)
+            .arg(&obj_path);
+        for extra in &opts.extra_objects {
+            lld_cmd.arg(extra);
+        }
+        let lld_out = lld_cmd
+            .output()
+            .map_err(|e| format!("failed to run 'ld.lld' (is lld installed on PATH?): {e}"))?;
+        if !lld_out.status.success() {
+            let stderr = String::from_utf8_lossy(&lld_out.stderr);
+            return Err(format!("ld.lld linking failed:\n{stderr}"));
+        }
+
+        let _ = fs::write(&cache_path, &cache_key);
     }
 
     let elf_data = fs::read(&elf_path).map_err(|e| {
@@ -769,7 +846,28 @@ pub fn disasm_elf(elf_path: &Path, with_source: bool) -> Result<String, String> 
     Err(last_err.unwrap_or_else(|| "no 'llvm-objdump' or 'objdump' found on PATH".into()))
 }
 
-fn compute_build_cache_key(llvm_ir: &str, ld_text: &str, opts: &CompileOptions) -> String {
+fn compute_test_build_cache_key(
+    llvm_ir: &str,
+    ld_text: &str,
+    elf_path: &Path,
+    filter: Option<&str>,
+    opts: &CompileOptions,
+) -> String {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in filter.unwrap_or("").as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    let base = compute_build_cache_key(llvm_ir, ld_text, elf_path, opts);
+    format!("test:{base}:{h:016x}")
+}
+
+fn compute_build_cache_key(
+    llvm_ir: &str,
+    ld_text: &str,
+    elf_path: &Path,
+    opts: &CompileOptions,
+) -> String {
     fn fnv1a_step(mut h: u64, bytes: &[u8]) -> u64 {
         for &b in bytes {
             h ^= b as u64;
@@ -779,7 +877,10 @@ fn compute_build_cache_key(llvm_ir: &str, ld_text: &str, opts: &CompileOptions) 
     }
     let mut h1 = 0xcbf2_9ce4_8422_2325u64;
     let mut h2 = 0x8422_2325_cbf2_9ce4u64;
+    let elf_str = elf_path.to_string_lossy();
     for piece in [
+        elf_str.as_bytes(),
+        b"\0",
         opts.board.target_triple.as_bytes(),
         opts.board.march.as_deref().unwrap_or("").as_bytes(),
         opts.board.mcpu.as_deref().unwrap_or("").as_bytes(),

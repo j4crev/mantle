@@ -199,6 +199,7 @@ pub struct MirFunction {
 pub struct MirLocal {
     pub id: LocalId,
     pub ty: Ty,
+    pub min_align: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -451,18 +452,32 @@ pub fn lower(ast: &Ast, checked: &CheckedProgram, interner: &Interner) -> MirPro
     let mut functions = Vec::new();
     let mut extern_fns = Vec::new();
 
+    let word_bytes = (checked.ptr_bits / 8) as u64;
     let mut statics: Vec<MirStatic> = checked
         .statics
         .iter()
-        .map(|s| MirStatic {
-            name: s.link_name.clone(),
-            is_extern: s.is_extern,
-            is_internal: false,
-            mutable: s.mutable,
-            ty: s.ty.clone(),
-            init: s.init.as_ref().map(|cv| lower_const_value(cv, &mut rodata)),
-            section: s.section.clone(),
-            align: s.align,
+        .map(|s| {
+            // Word-align non-extern, non-custom-section byte/narrow arrays >= word_bytes
+            // so both direct and pointer-based word-width copies take the aligned fast path.
+            let mut align = s.align;
+            if !s.is_extern
+                && s.section.is_none()
+                && let Ty::Array { elem, len } = &s.ty
+                && let Some(eb) = narrow_scalar_bytes(elem, word_bytes)
+                && len.saturating_mul(eb) >= word_bytes
+            {
+                align = Some(align.unwrap_or(1).max(word_bytes));
+            }
+            MirStatic {
+                name: s.link_name.clone(),
+                is_extern: s.is_extern,
+                is_internal: false,
+                mutable: s.mutable,
+                ty: s.ty.clone(),
+                init: s.init.as_ref().map(|cv| lower_const_value(cv, &mut rodata)),
+                section: s.section.clone(),
+                align,
+            }
         })
         .collect();
 
@@ -659,8 +674,381 @@ impl<'a> FnBuilder<'a> {
 
     fn alloc_local(&mut self, ty: Ty) -> LocalId {
         let id = LocalId(self.locals.len() as u32);
-        self.locals.push(MirLocal { id, ty });
+        self.locals.push(MirLocal {
+            id,
+            ty,
+            min_align: 1,
+        });
         id
+    }
+
+    fn ensure_place_word_aligned(&mut self, place: &MirPlace, word_bytes: u64) -> bool {
+        if place.volatile {
+            return false;
+        }
+        // Walk field/array projections to verify offset % word_bytes == 0 (rejecting @packed structs).
+        let mut proj_off = 0u64;
+        for proj in &place.projs {
+            match proj {
+                MirProj::Field {
+                    struct_idx,
+                    field_idx,
+                    ..
+                } => {
+                    let Some(fo) =
+                        checked_struct_field_offset(*struct_idx, *field_idx, self.checked)
+                    else {
+                        return false;
+                    };
+                    let Some(next) = proj_off.checked_add(fo) else {
+                        return false;
+                    };
+                    proj_off = next;
+                }
+                MirProj::ArrayIndex { elem_ty, index, .. } => {
+                    let elem_sz = checked_ty_size(elem_ty, self.checked);
+                    if elem_sz == 0 || elem_sz.is_multiple_of(word_bytes) {
+                        continue;
+                    }
+                    if let Operand::IntConst(iv, _) = index
+                        && let Ok(iu) = u64::try_from(*iv)
+                        && let Some(delta) = iu.checked_mul(elem_sz)
+                        && let Some(next) = proj_off.checked_add(delta)
+                    {
+                        proj_off = next;
+                    } else {
+                        return false;
+                    }
+                }
+                MirProj::PtrIndex { .. }
+                | MirProj::TaggedTag { .. }
+                | MirProj::TaggedPayload { .. } => return false,
+            }
+        }
+        if !proj_off.is_multiple_of(word_bytes) {
+            return false;
+        }
+        match place.base {
+            MirPlaceBase::Local(lid) => {
+                let loc = &mut self.locals[lid.0 as usize];
+                loc.min_align = loc.min_align.max(word_bytes);
+                true
+            }
+            MirPlaceBase::Static(sid) => {
+                let st = &mut self.statics[sid];
+                if st.is_extern || st.section.is_some() {
+                    return false;
+                }
+                st.align = Some(st.align.unwrap_or(1).max(word_bytes));
+                true
+            }
+            MirPlaceBase::Ptr(_) => false,
+        }
+    }
+
+    fn splat_scalar_to_word(
+        &mut self,
+        val_op: &Operand,
+        elem_ty: &Ty,
+        elem_bytes: u64,
+        word_ty: &Ty,
+        word_bytes: u64,
+    ) -> Operand {
+        match val_op {
+            Operand::BoolConst(false) => return Operand::IntConst(0, word_ty.clone()),
+            Operand::BoolConst(true) => {
+                return Operand::IntConst(splat_const_word(1, 1, word_bytes), word_ty.clone());
+            }
+            Operand::IntConst(v, _) => {
+                return Operand::IntConst(
+                    splat_const_word(*v, elem_bytes, word_bytes),
+                    word_ty.clone(),
+                );
+            }
+            _ => {}
+        }
+        // Zero-extend dynamic narrow scalar (never sign-extend signed types) then replicate across word lanes.
+        let unsigned_elem = match elem_ty {
+            Ty::I8 => Ty::U8,
+            Ty::I16 => Ty::U16,
+            Ty::I32 => Ty::U32,
+            other => other.clone(),
+        };
+        let u_op = if unsigned_elem != *elem_ty {
+            let ul = self.alloc_local(unsigned_elem.clone());
+            self.push_stmt(MirStmt::Assign(
+                ul,
+                Rvalue::Cast {
+                    operand: val_op.clone(),
+                    from: elem_ty.clone(),
+                    to: unsigned_elem.clone(),
+                },
+            ));
+            Operand::Local(ul, unsigned_elem.clone())
+        } else {
+            val_op.clone()
+        };
+        let widened = self.alloc_local(word_ty.clone());
+        self.push_stmt(MirStmt::Assign(
+            widened,
+            Rvalue::Cast {
+                operand: u_op,
+                from: unsigned_elem,
+                to: word_ty.clone(),
+            },
+        ));
+        let mul_const = splat_const_word(1, elem_bytes, word_bytes);
+        let splatted = self.alloc_local(word_ty.clone());
+        self.push_stmt(MirStmt::Assign(
+            splatted,
+            Rvalue::Binary {
+                op: BinaryOp::WrapMul,
+                lhs: Operand::Local(widened, word_ty.clone()),
+                rhs: Operand::IntConst(mul_const, word_ty.clone()),
+                ty: word_ty.clone(),
+            },
+        ));
+        Operand::Local(splatted, word_ty.clone())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_word_array_copy(
+        &mut self,
+        dst: &MirPlace,
+        src: &MirPlace,
+        elem: &Ty,
+        len: u64,
+        word_ty: &Ty,
+        word_count: u64,
+        elems_per_word: u64,
+    ) {
+        let dst_ptr_ty = Ty::Ptr {
+            mutable: true,
+            volatile: false,
+            elem: Box::new(word_ty.clone()),
+        };
+        let src_ptr_ty = Ty::Ptr {
+            mutable: false,
+            volatile: false,
+            elem: Box::new(word_ty.clone()),
+        };
+        let dst_base = self.alloc_local(dst_ptr_ty.clone());
+        self.push_stmt(MirStmt::Assign(dst_base, Rvalue::AddrOf(dst.clone())));
+        let src_base = self.alloc_local(src_ptr_ty.clone());
+        self.push_stmt(MirStmt::Assign(src_base, Rvalue::AddrOf(src.clone())));
+
+        if word_count <= 4 {
+            for wi in 0..word_count {
+                let sptr = self.alloc_local(src_ptr_ty.clone());
+                self.push_stmt(MirStmt::Assign(
+                    sptr,
+                    Rvalue::PtrAdd {
+                        ptr: Operand::Local(src_base, src_ptr_ty.clone()),
+                        index: Operand::IntConst(wi as u128, Ty::Usize),
+                        elem_ty: word_ty.clone(),
+                    },
+                ));
+                let wtmp = self.alloc_local(word_ty.clone());
+                self.push_stmt(MirStmt::Assign(
+                    wtmp,
+                    Rvalue::PlaceRead(MirPlace {
+                        base: MirPlaceBase::Ptr(Operand::Local(sptr, src_ptr_ty.clone())),
+                        projs: Vec::new(),
+                        ty: word_ty.clone(),
+                        volatile: false,
+                    }),
+                ));
+                let dptr = self.alloc_local(dst_ptr_ty.clone());
+                self.push_stmt(MirStmt::Assign(
+                    dptr,
+                    Rvalue::PtrAdd {
+                        ptr: Operand::Local(dst_base, dst_ptr_ty.clone()),
+                        index: Operand::IntConst(wi as u128, Ty::Usize),
+                        elem_ty: word_ty.clone(),
+                    },
+                ));
+                self.push_stmt(MirStmt::PlaceAssign {
+                    place: MirPlace {
+                        base: MirPlaceBase::Ptr(Operand::Local(dptr, dst_ptr_ty.clone())),
+                        projs: Vec::new(),
+                        ty: word_ty.clone(),
+                        volatile: false,
+                    },
+                    value: Operand::Local(wtmp, word_ty.clone()),
+                });
+            }
+        } else {
+            let idx_local = self.alloc_local(Ty::Usize);
+            self.push_stmt(MirStmt::Assign(
+                idx_local,
+                Rvalue::Use(Operand::IntConst(0, Ty::Usize)),
+            ));
+            let hdr_bb = self.new_block();
+            let body_bb = self.new_block();
+            let done_bb = self.new_block();
+            self.terminate(Terminator::Goto(hdr_bb));
+
+            self.switch_to(hdr_bb);
+            let cmp = self.alloc_local(Ty::Bool);
+            self.push_stmt(MirStmt::Assign(
+                cmp,
+                Rvalue::Binary {
+                    op: BinaryOp::Lt,
+                    lhs: Operand::Local(idx_local, Ty::Usize),
+                    rhs: Operand::IntConst(word_count as u128, Ty::Usize),
+                    ty: Ty::Bool,
+                },
+            ));
+            self.terminate(Terminator::Branch {
+                cond: Operand::Local(cmp, Ty::Bool),
+                then_bb: body_bb,
+                else_bb: done_bb,
+            });
+
+            self.switch_to(body_bb);
+            let sptr = self.alloc_local(src_ptr_ty.clone());
+            self.push_stmt(MirStmt::Assign(
+                sptr,
+                Rvalue::PtrAdd {
+                    ptr: Operand::Local(src_base, src_ptr_ty.clone()),
+                    index: Operand::Local(idx_local, Ty::Usize),
+                    elem_ty: word_ty.clone(),
+                },
+            ));
+            let wtmp = self.alloc_local(word_ty.clone());
+            self.push_stmt(MirStmt::Assign(
+                wtmp,
+                Rvalue::PlaceRead(MirPlace {
+                    base: MirPlaceBase::Ptr(Operand::Local(sptr, src_ptr_ty)),
+                    projs: Vec::new(),
+                    ty: word_ty.clone(),
+                    volatile: false,
+                }),
+            ));
+            let dptr = self.alloc_local(dst_ptr_ty.clone());
+            self.push_stmt(MirStmt::Assign(
+                dptr,
+                Rvalue::PtrAdd {
+                    ptr: Operand::Local(dst_base, dst_ptr_ty.clone()),
+                    index: Operand::Local(idx_local, Ty::Usize),
+                    elem_ty: word_ty.clone(),
+                },
+            ));
+            self.push_stmt(MirStmt::PlaceAssign {
+                place: MirPlace {
+                    base: MirPlaceBase::Ptr(Operand::Local(dptr, dst_ptr_ty)),
+                    projs: Vec::new(),
+                    ty: word_ty.clone(),
+                    volatile: false,
+                },
+                value: Operand::Local(wtmp, word_ty.clone()),
+            });
+            let next_idx = self.alloc_local(Ty::Usize);
+            self.push_stmt(MirStmt::Assign(
+                next_idx,
+                Rvalue::Binary {
+                    op: BinaryOp::WrapAdd,
+                    lhs: Operand::Local(idx_local, Ty::Usize),
+                    rhs: Operand::IntConst(1, Ty::Usize),
+                    ty: Ty::Usize,
+                },
+            ));
+            self.push_stmt(MirStmt::Assign(
+                idx_local,
+                Rvalue::Use(Operand::Local(next_idx, Ty::Usize)),
+            ));
+            self.terminate(Terminator::Goto(hdr_bb));
+
+            self.switch_to(done_bb);
+        }
+
+        // Scalar tail for remaining `len % elems_per_word` elements (at most 7).
+        for ti in (word_count * elems_per_word)..len {
+            let mut d_elem = dst.clone();
+            d_elem.projs.push(MirProj::ArrayIndex {
+                elem_ty: elem.clone(),
+                len,
+                index: Operand::IntConst(ti as u128, Ty::Usize),
+            });
+            d_elem.ty = elem.clone();
+            let mut s_elem = src.clone();
+            s_elem.projs.push(MirProj::ArrayIndex {
+                elem_ty: elem.clone(),
+                len,
+                index: Operand::IntConst(ti as u128, Ty::Usize),
+            });
+            s_elem.ty = elem.clone();
+            let tmp = self.alloc_local(elem.clone());
+            self.push_stmt(MirStmt::Assign(tmp, Rvalue::PlaceRead(s_elem)));
+            self.push_stmt(MirStmt::PlaceAssign {
+                place: d_elem,
+                value: Operand::Local(tmp, elem.clone()),
+            });
+        }
+    }
+
+    fn emit_scalar_array_copy(&mut self, dst: &MirPlace, src: &MirPlace, elem: &Ty, len: u64) {
+        let idx_local = self.alloc_local(Ty::Usize);
+        self.push_stmt(MirStmt::Assign(
+            idx_local,
+            Rvalue::Use(Operand::IntConst(0, Ty::Usize)),
+        ));
+        let hdr_bb = self.new_block();
+        let body_bb = self.new_block();
+        let done_bb = self.new_block();
+        self.terminate(Terminator::Goto(hdr_bb));
+
+        self.switch_to(hdr_bb);
+        let cmp = self.alloc_local(Ty::Bool);
+        self.push_stmt(MirStmt::Assign(
+            cmp,
+            Rvalue::Binary {
+                op: BinaryOp::Lt,
+                lhs: Operand::Local(idx_local, Ty::Usize),
+                rhs: Operand::IntConst(len as u128, Ty::Usize),
+                ty: Ty::Bool,
+            },
+        ));
+        self.terminate(Terminator::Branch {
+            cond: Operand::Local(cmp, Ty::Bool),
+            then_bb: body_bb,
+            else_bb: done_bb,
+        });
+
+        self.switch_to(body_bb);
+        let mut d_elem = dst.clone();
+        d_elem.projs.push(MirProj::ArrayIndex {
+            elem_ty: elem.clone(),
+            len,
+            index: Operand::Local(idx_local, Ty::Usize),
+        });
+        d_elem.ty = elem.clone();
+        let mut s_elem = src.clone();
+        s_elem.projs.push(MirProj::ArrayIndex {
+            elem_ty: elem.clone(),
+            len,
+            index: Operand::Local(idx_local, Ty::Usize),
+        });
+        s_elem.ty = elem.clone();
+        self.lower_copy_place_to_place(d_elem, s_elem, elem);
+
+        let next_idx = self.alloc_local(Ty::Usize);
+        self.push_stmt(MirStmt::Assign(
+            next_idx,
+            Rvalue::Binary {
+                op: BinaryOp::WrapAdd,
+                lhs: Operand::Local(idx_local, Ty::Usize),
+                rhs: Operand::IntConst(1, Ty::Usize),
+                ty: Ty::Usize,
+            },
+        ));
+        self.push_stmt(MirStmt::Assign(
+            idx_local,
+            Rvalue::Use(Operand::Local(next_idx, Ty::Usize)),
+        ));
+        self.terminate(Terminator::Goto(hdr_bb));
+
+        self.switch_to(done_bb);
     }
 
     fn new_block(&mut self) -> BlockId {
@@ -2001,67 +2389,121 @@ impl<'a> FnBuilder<'a> {
     fn lower_copy_place_to_place(&mut self, dst: MirPlace, src: MirPlace, ty: &Ty) {
         match ty {
             Ty::Array { elem, len } => {
-                let idx_local = self.alloc_local(Ty::Usize);
-                self.push_stmt(MirStmt::Assign(
-                    idx_local,
-                    Rvalue::Use(Operand::IntConst(0, Ty::Usize)),
-                ));
-                let hdr_bb = self.new_block();
-                let body_bb = self.new_block();
-                let done_bb = self.new_block();
-                self.terminate(Terminator::Goto(hdr_bb));
-
-                self.switch_to(hdr_bb);
-                let cmp = self.alloc_local(Ty::Bool);
-                self.push_stmt(MirStmt::Assign(
-                    cmp,
-                    Rvalue::Binary {
-                        op: BinaryOp::Lt,
-                        lhs: Operand::Local(idx_local, Ty::Usize),
-                        rhs: Operand::IntConst(*len as u128, Ty::Usize),
-                        ty: Ty::Bool,
-                    },
-                ));
-                self.terminate(Terminator::Branch {
-                    cond: Operand::Local(cmp, Ty::Bool),
-                    then_bb: body_bb,
-                    else_bb: done_bb,
-                });
-
-                self.switch_to(body_bb);
-                let mut d_elem = dst.clone();
-                d_elem.projs.push(MirProj::ArrayIndex {
-                    elem_ty: (**elem).clone(),
-                    len: *len,
-                    index: Operand::Local(idx_local, Ty::Usize),
-                });
-                d_elem.ty = (**elem).clone();
-                let mut s_elem = src.clone();
-                s_elem.projs.push(MirProj::ArrayIndex {
-                    elem_ty: (**elem).clone(),
-                    len: *len,
-                    index: Operand::Local(idx_local, Ty::Usize),
-                });
-                s_elem.ty = (**elem).clone();
-                self.lower_copy_place_to_place(d_elem, s_elem, elem);
-
-                let next_idx = self.alloc_local(Ty::Usize);
-                self.push_stmt(MirStmt::Assign(
-                    next_idx,
-                    Rvalue::Binary {
-                        op: BinaryOp::WrapAdd,
-                        lhs: Operand::Local(idx_local, Ty::Usize),
-                        rhs: Operand::IntConst(1, Ty::Usize),
-                        ty: Ty::Usize,
-                    },
-                ));
-                self.push_stmt(MirStmt::Assign(
-                    idx_local,
-                    Rvalue::Use(Operand::Local(next_idx, Ty::Usize)),
-                ));
-                self.terminate(Terminator::Goto(hdr_bb));
-
-                self.switch_to(done_bb);
+                let word_bytes = (self.ptr_bits / 8) as u64;
+                let word_ty = if self.ptr_bits == 32 {
+                    Ty::U32
+                } else {
+                    Ty::U64
+                };
+                if !dst.volatile
+                    && !src.volatile
+                    && let Some(elem_bytes) = narrow_scalar_bytes(elem, word_bytes)
+                    && let Some(total_bytes) = len.checked_mul(elem_bytes)
+                    && total_bytes >= word_bytes
+                {
+                    let elems_per_word = word_bytes / elem_bytes;
+                    let word_count = len / elems_per_word;
+                    let dst_aligned = self.ensure_place_word_aligned(&dst, word_bytes);
+                    let src_aligned = self.ensure_place_word_aligned(&src, word_bytes);
+                    if dst_aligned && src_aligned {
+                        self.emit_word_array_copy(
+                            &dst,
+                            &src,
+                            elem,
+                            *len,
+                            &word_ty,
+                            word_count,
+                            elems_per_word,
+                        );
+                        return;
+                    }
+                    if total_bytes >= word_bytes * 4 {
+                        // Runtime alignment guard: fast word-width copy when both pointers are
+                        // word-aligned, safe scalar fallback otherwise (no faults on strict CPUs).
+                        let p_ty = Ty::Ptr {
+                            mutable: false,
+                            volatile: false,
+                            elem: Box::new(Ty::U8),
+                        };
+                        let dp = self.alloc_local(p_ty.clone());
+                        self.push_stmt(MirStmt::Assign(dp, Rvalue::AddrOf(dst.clone())));
+                        let sp = self.alloc_local(p_ty.clone());
+                        self.push_stmt(MirStmt::Assign(sp, Rvalue::AddrOf(src.clone())));
+                        let d_int = self.alloc_local(Ty::Usize);
+                        self.push_stmt(MirStmt::Assign(
+                            d_int,
+                            Rvalue::Cast {
+                                operand: Operand::Local(dp, p_ty.clone()),
+                                from: p_ty.clone(),
+                                to: Ty::Usize,
+                            },
+                        ));
+                        let s_int = self.alloc_local(Ty::Usize);
+                        self.push_stmt(MirStmt::Assign(
+                            s_int,
+                            Rvalue::Cast {
+                                operand: Operand::Local(sp, p_ty.clone()),
+                                from: p_ty,
+                                to: Ty::Usize,
+                            },
+                        ));
+                        let ored = self.alloc_local(Ty::Usize);
+                        self.push_stmt(MirStmt::Assign(
+                            ored,
+                            Rvalue::Binary {
+                                op: BinaryOp::BitOr,
+                                lhs: Operand::Local(d_int, Ty::Usize),
+                                rhs: Operand::Local(s_int, Ty::Usize),
+                                ty: Ty::Usize,
+                            },
+                        ));
+                        let rem = self.alloc_local(Ty::Usize);
+                        self.push_stmt(MirStmt::Assign(
+                            rem,
+                            Rvalue::Binary {
+                                op: BinaryOp::BitAnd,
+                                lhs: Operand::Local(ored, Ty::Usize),
+                                rhs: Operand::IntConst((word_bytes - 1) as u128, Ty::Usize),
+                                ty: Ty::Usize,
+                            },
+                        ));
+                        let is_aligned = self.alloc_local(Ty::Bool);
+                        self.push_stmt(MirStmt::Assign(
+                            is_aligned,
+                            Rvalue::Binary {
+                                op: BinaryOp::Eq,
+                                lhs: Operand::Local(rem, Ty::Usize),
+                                rhs: Operand::IntConst(0, Ty::Usize),
+                                ty: Ty::Bool,
+                            },
+                        ));
+                        let fast_bb = self.new_block();
+                        let slow_bb = self.new_block();
+                        let merge_bb = self.new_block();
+                        self.terminate(Terminator::Branch {
+                            cond: Operand::Local(is_aligned, Ty::Bool),
+                            then_bb: fast_bb,
+                            else_bb: slow_bb,
+                        });
+                        self.switch_to(fast_bb);
+                        self.emit_word_array_copy(
+                            &dst,
+                            &src,
+                            elem,
+                            *len,
+                            &word_ty,
+                            word_count,
+                            elems_per_word,
+                        );
+                        self.terminate(Terminator::Goto(merge_bb));
+                        self.switch_to(slow_bb);
+                        self.emit_scalar_array_copy(&dst, &src, elem, *len);
+                        self.terminate(Terminator::Goto(merge_bb));
+                        self.switch_to(merge_bb);
+                        return;
+                    }
+                }
+                self.emit_scalar_array_copy(&dst, &src, elem, *len);
             }
             Ty::Struct(struct_idx) => {
                 let fields: Vec<Ty> = self.checked.structs[*struct_idx]
@@ -2110,78 +2552,109 @@ impl<'a> FnBuilder<'a> {
                     value: Operand::Local(t_tmp, tag_ty),
                 });
 
-                // Copy payload storage words via explicit loop (zero hidden memcpy)
-                let idx_local = self.alloc_local(Ty::Usize);
-                self.push_stmt(MirStmt::Assign(
-                    idx_local,
-                    Rvalue::Use(Operand::IntConst(0, Ty::Usize)),
-                ));
-                let hdr_bb = self.new_block();
-                let body_bb = self.new_block();
-                let done_bb = self.new_block();
-                self.terminate(Terminator::Goto(hdr_bb));
+                // Copy payload storage words (unrolled for small payloads <= 4 words; explicit loop otherwise).
+                if count <= 4 {
+                    for wi in 0..count {
+                        let mut d_p = dst.clone();
+                        d_p.projs.push(MirProj::TaggedPayload {
+                            enum_idx: *enum_idx,
+                        });
+                        d_p.projs.push(MirProj::ArrayIndex {
+                            elem_ty: chunk_ty.clone(),
+                            len: count,
+                            index: Operand::IntConst(wi as u128, Ty::Usize),
+                        });
+                        d_p.ty = chunk_ty.clone();
+                        let mut s_p = src.clone();
+                        s_p.projs.push(MirProj::TaggedPayload {
+                            enum_idx: *enum_idx,
+                        });
+                        s_p.projs.push(MirProj::ArrayIndex {
+                            elem_ty: chunk_ty.clone(),
+                            len: count,
+                            index: Operand::IntConst(wi as u128, Ty::Usize),
+                        });
+                        s_p.ty = chunk_ty.clone();
+                        let w_tmp = self.alloc_local(chunk_ty.clone());
+                        self.push_stmt(MirStmt::Assign(w_tmp, Rvalue::PlaceRead(s_p)));
+                        self.push_stmt(MirStmt::PlaceAssign {
+                            place: d_p,
+                            value: Operand::Local(w_tmp, chunk_ty.clone()),
+                        });
+                    }
+                } else {
+                    let idx_local = self.alloc_local(Ty::Usize);
+                    self.push_stmt(MirStmt::Assign(
+                        idx_local,
+                        Rvalue::Use(Operand::IntConst(0, Ty::Usize)),
+                    ));
+                    let hdr_bb = self.new_block();
+                    let body_bb = self.new_block();
+                    let done_bb = self.new_block();
+                    self.terminate(Terminator::Goto(hdr_bb));
 
-                self.switch_to(hdr_bb);
-                let cmp = self.alloc_local(Ty::Bool);
-                self.push_stmt(MirStmt::Assign(
-                    cmp,
-                    Rvalue::Binary {
-                        op: BinaryOp::Lt,
-                        lhs: Operand::Local(idx_local, Ty::Usize),
-                        rhs: Operand::IntConst(count as u128, Ty::Usize),
-                        ty: Ty::Bool,
-                    },
-                ));
-                self.terminate(Terminator::Branch {
-                    cond: Operand::Local(cmp, Ty::Bool),
-                    then_bb: body_bb,
-                    else_bb: done_bb,
-                });
+                    self.switch_to(hdr_bb);
+                    let cmp = self.alloc_local(Ty::Bool);
+                    self.push_stmt(MirStmt::Assign(
+                        cmp,
+                        Rvalue::Binary {
+                            op: BinaryOp::Lt,
+                            lhs: Operand::Local(idx_local, Ty::Usize),
+                            rhs: Operand::IntConst(count as u128, Ty::Usize),
+                            ty: Ty::Bool,
+                        },
+                    ));
+                    self.terminate(Terminator::Branch {
+                        cond: Operand::Local(cmp, Ty::Bool),
+                        then_bb: body_bb,
+                        else_bb: done_bb,
+                    });
 
-                self.switch_to(body_bb);
-                let mut d_p = dst.clone();
-                d_p.projs.push(MirProj::TaggedPayload {
-                    enum_idx: *enum_idx,
-                });
-                d_p.projs.push(MirProj::ArrayIndex {
-                    elem_ty: chunk_ty.clone(),
-                    len: count,
-                    index: Operand::Local(idx_local, Ty::Usize),
-                });
-                d_p.ty = chunk_ty.clone();
-                let mut s_p = src.clone();
-                s_p.projs.push(MirProj::TaggedPayload {
-                    enum_idx: *enum_idx,
-                });
-                s_p.projs.push(MirProj::ArrayIndex {
-                    elem_ty: chunk_ty.clone(),
-                    len: count,
-                    index: Operand::Local(idx_local, Ty::Usize),
-                });
-                s_p.ty = chunk_ty.clone();
-                let w_tmp = self.alloc_local(chunk_ty.clone());
-                self.push_stmt(MirStmt::Assign(w_tmp, Rvalue::PlaceRead(s_p)));
-                self.push_stmt(MirStmt::PlaceAssign {
-                    place: d_p,
-                    value: Operand::Local(w_tmp, chunk_ty),
-                });
+                    self.switch_to(body_bb);
+                    let mut d_p = dst.clone();
+                    d_p.projs.push(MirProj::TaggedPayload {
+                        enum_idx: *enum_idx,
+                    });
+                    d_p.projs.push(MirProj::ArrayIndex {
+                        elem_ty: chunk_ty.clone(),
+                        len: count,
+                        index: Operand::Local(idx_local, Ty::Usize),
+                    });
+                    d_p.ty = chunk_ty.clone();
+                    let mut s_p = src.clone();
+                    s_p.projs.push(MirProj::TaggedPayload {
+                        enum_idx: *enum_idx,
+                    });
+                    s_p.projs.push(MirProj::ArrayIndex {
+                        elem_ty: chunk_ty.clone(),
+                        len: count,
+                        index: Operand::Local(idx_local, Ty::Usize),
+                    });
+                    s_p.ty = chunk_ty.clone();
+                    let w_tmp = self.alloc_local(chunk_ty.clone());
+                    self.push_stmt(MirStmt::Assign(w_tmp, Rvalue::PlaceRead(s_p)));
+                    self.push_stmt(MirStmt::PlaceAssign {
+                        place: d_p,
+                        value: Operand::Local(w_tmp, chunk_ty),
+                    });
 
-                let next_idx = self.alloc_local(Ty::Usize);
-                self.push_stmt(MirStmt::Assign(
-                    next_idx,
-                    Rvalue::Binary {
-                        op: BinaryOp::WrapAdd,
-                        lhs: Operand::Local(idx_local, Ty::Usize),
-                        rhs: Operand::IntConst(1, Ty::Usize),
-                        ty: Ty::Usize,
-                    },
-                ));
-                self.push_stmt(MirStmt::Assign(
-                    idx_local,
-                    Rvalue::Use(Operand::Local(next_idx, Ty::Usize)),
-                ));
-                self.terminate(Terminator::Goto(hdr_bb));
-                self.switch_to(done_bb);
+                    let next_idx = self.alloc_local(Ty::Usize);
+                    self.push_stmt(MirStmt::Assign(
+                        next_idx,
+                        Rvalue::Binary {
+                            op: BinaryOp::WrapAdd,
+                            lhs: Operand::Local(idx_local, Ty::Usize),
+                            rhs: Operand::IntConst(1, Ty::Usize),
+                            ty: Ty::Usize,
+                        },
+                    ));
+                    self.push_stmt(MirStmt::Assign(
+                        idx_local,
+                        Rvalue::Use(Operand::Local(next_idx, Ty::Usize)),
+                    ));
+                    self.terminate(Terminator::Goto(hdr_bb));
+                    self.switch_to(done_bb);
+                }
             }
             _ => {
                 let tmp = self.alloc_local(ty.clone());
@@ -3686,52 +4159,73 @@ impl<'a> FnBuilder<'a> {
             }
             BinaryOp::Div | BinaryOp::Rem => {
                 // Guard against divide-by-zero (and signed INT_MIN / -1) via `@llvm.trap()`.
+                // Skip statically-impossible trap checks when dividing by a safe constant.
                 let op_ty = lhs.ty();
-                let is_zero = self.alloc_local(Ty::Bool);
-                self.push_stmt(MirStmt::Assign(
-                    is_zero,
-                    Rvalue::Binary {
-                        op: BinaryOp::Eq,
-                        lhs: rhs.clone(),
-                        rhs: Operand::IntConst(0, op_ty.clone()),
-                        ty: Ty::Bool,
-                    },
-                ));
-                let trap_bb = self.new_block();
-                let ok_bb = self.new_block();
-                if op_ty.is_signed() {
-                    let check_min_bb = self.new_block();
-                    self.terminate(Terminator::Branch {
-                        cond: Operand::Local(is_zero, Ty::Bool),
-                        then_bb: trap_bb,
-                        else_bb: check_min_bb,
-                    });
-                    self.switch_to(check_min_bb);
-                    let is_min_ov = self.alloc_local(Ty::Bool);
-                    self.push_stmt(MirStmt::Assign(
-                        is_min_ov,
-                        Rvalue::SignedDivOverflow {
-                            lhs: lhs.clone(),
-                            rhs: rhs.clone(),
-                            ty: op_ty,
-                        },
-                    ));
-                    self.terminate(Terminator::Branch {
-                        cond: Operand::Local(is_min_ov, Ty::Bool),
-                        then_bb: trap_bb,
-                        else_bb: ok_bb,
-                    });
+                let bits = op_ty.int_bits_for(self.ptr_bits).unwrap_or(64);
+                let mask = if bits == 64 {
+                    u128::from(u64::MAX)
                 } else {
-                    self.terminate(Terminator::Branch {
-                        cond: Operand::Local(is_zero, Ty::Bool),
-                        then_bb: trap_bb,
-                        else_bb: ok_bb,
-                    });
+                    (1u128 << bits) - 1
+                };
+                let const_rhs = match &rhs {
+                    Operand::IntConst(v, _) => Some(*v & mask),
+                    _ => None,
+                };
+                let needs_zero_check = !matches!(const_rhs, Some(k) if k != 0);
+                let needs_signed_min_check =
+                    op_ty.is_signed() && !matches!(const_rhs, Some(k) if k != mask);
+
+                if needs_zero_check || needs_signed_min_check {
+                    let trap_bb = self.new_block();
+                    let ok_bb = self.new_block();
+                    if needs_zero_check {
+                        let is_zero = self.alloc_local(Ty::Bool);
+                        self.push_stmt(MirStmt::Assign(
+                            is_zero,
+                            Rvalue::Binary {
+                                op: BinaryOp::Eq,
+                                lhs: rhs.clone(),
+                                rhs: Operand::IntConst(0, op_ty.clone()),
+                                ty: Ty::Bool,
+                            },
+                        ));
+                        if needs_signed_min_check {
+                            let check_min_bb = self.new_block();
+                            self.terminate(Terminator::Branch {
+                                cond: Operand::Local(is_zero, Ty::Bool),
+                                then_bb: trap_bb,
+                                else_bb: check_min_bb,
+                            });
+                            self.switch_to(check_min_bb);
+                        } else {
+                            self.terminate(Terminator::Branch {
+                                cond: Operand::Local(is_zero, Ty::Bool),
+                                then_bb: trap_bb,
+                                else_bb: ok_bb,
+                            });
+                        }
+                    }
+                    if needs_signed_min_check {
+                        let is_min_ov = self.alloc_local(Ty::Bool);
+                        self.push_stmt(MirStmt::Assign(
+                            is_min_ov,
+                            Rvalue::SignedDivOverflow {
+                                lhs: lhs.clone(),
+                                rhs: rhs.clone(),
+                                ty: op_ty,
+                            },
+                        ));
+                        self.terminate(Terminator::Branch {
+                            cond: Operand::Local(is_min_ov, Ty::Bool),
+                            then_bb: trap_bb,
+                            else_bb: ok_bb,
+                        });
+                    }
+                    self.switch_to(trap_bb);
+                    self.push_stmt(MirStmt::Trap);
+                    self.terminate(Terminator::Unreachable);
+                    self.switch_to(ok_bb);
                 }
-                self.switch_to(trap_bb);
-                self.push_stmt(MirStmt::Trap);
-                self.terminate(Terminator::Unreachable);
-                self.switch_to(ok_bb);
 
                 let lid = self.alloc_local(ty.clone());
                 self.push_stmt(MirStmt::Assign(
@@ -3955,67 +4449,428 @@ impl<'a> FnBuilder<'a> {
                     unreachable!();
                 };
                 let val_op = self.lower_expr(*value);
+                let word_bytes = (self.ptr_bits / 8) as u64;
+                let word_ty = if self.ptr_bits == 32 {
+                    Ty::U32
+                } else {
+                    Ty::U64
+                };
+                // Word-width in-place lowering for aligned non-volatile narrow-scalar arrays
+                // (4x-8x faster than byte loops while emitting zero hidden `memset` calls).
+                if !dst.volatile
+                    && let Some(elem_bytes) = narrow_scalar_bytes(&elem, word_bytes)
+                    && let Some(total_bytes) = len.checked_mul(elem_bytes)
+                    && total_bytes >= word_bytes
+                {
+                    let elems_per_word = word_bytes / elem_bytes;
+                    let word_count = len / elems_per_word;
+                    if self.ensure_place_word_aligned(&dst, word_bytes) {
+                        self.emit_word_array_repeat(
+                            &dst,
+                            &elem,
+                            len,
+                            &val_op,
+                            &word_ty,
+                            word_count,
+                            elems_per_word,
+                            elem_bytes,
+                            word_bytes,
+                        );
+                        return;
+                    }
+                    if total_bytes >= word_bytes * 4 {
+                        // Runtime alignment guard for pointer / unaligned-offset destinations
+                        // (fast word-width loop when aligned, safe scalar fallback on strict CPUs).
+                        let p_ty = Ty::Ptr {
+                            mutable: false,
+                            volatile: false,
+                            elem: Box::new(Ty::U8),
+                        };
+                        let dp = self.alloc_local(p_ty.clone());
+                        self.push_stmt(MirStmt::Assign(dp, Rvalue::AddrOf(dst.clone())));
+                        let d_int = self.alloc_local(Ty::Usize);
+                        self.push_stmt(MirStmt::Assign(
+                            d_int,
+                            Rvalue::Cast {
+                                operand: Operand::Local(dp, p_ty),
+                                from: Ty::Ptr {
+                                    mutable: false,
+                                    volatile: false,
+                                    elem: Box::new(Ty::U8),
+                                },
+                                to: Ty::Usize,
+                            },
+                        ));
+                        let rem = self.alloc_local(Ty::Usize);
+                        self.push_stmt(MirStmt::Assign(
+                            rem,
+                            Rvalue::Binary {
+                                op: BinaryOp::BitAnd,
+                                lhs: Operand::Local(d_int, Ty::Usize),
+                                rhs: Operand::IntConst((word_bytes - 1) as u128, Ty::Usize),
+                                ty: Ty::Usize,
+                            },
+                        ));
+                        let is_aligned = self.alloc_local(Ty::Bool);
+                        self.push_stmt(MirStmt::Assign(
+                            is_aligned,
+                            Rvalue::Binary {
+                                op: BinaryOp::Eq,
+                                lhs: Operand::Local(rem, Ty::Usize),
+                                rhs: Operand::IntConst(0, Ty::Usize),
+                                ty: Ty::Bool,
+                            },
+                        ));
+                        let fast_bb = self.new_block();
+                        let slow_bb = self.new_block();
+                        let merge_bb = self.new_block();
+                        self.terminate(Terminator::Branch {
+                            cond: Operand::Local(is_aligned, Ty::Bool),
+                            then_bb: fast_bb,
+                            else_bb: slow_bb,
+                        });
+                        self.switch_to(fast_bb);
+                        self.emit_word_array_repeat(
+                            &dst,
+                            &elem,
+                            len,
+                            &val_op,
+                            &word_ty,
+                            word_count,
+                            elems_per_word,
+                            elem_bytes,
+                            word_bytes,
+                        );
+                        self.terminate(Terminator::Goto(merge_bb));
+                        self.switch_to(slow_bb);
+                        self.emit_scalar_array_repeat(&dst, &elem, len, val_op);
+                        self.terminate(Terminator::Goto(merge_bb));
+                        self.switch_to(merge_bb);
+                        return;
+                    }
+                }
+
                 // Lower `[val; N]` to an explicit MIR loop so LLVM never synthesizes memset.
-                let idx_local = self.alloc_local(Ty::Usize);
-                self.push_stmt(MirStmt::Assign(
-                    idx_local,
-                    Rvalue::Use(Operand::IntConst(0, Ty::Usize)),
-                ));
-                let hdr_bb = self.new_block();
-                let body_bb = self.new_block();
-                let done_bb = self.new_block();
-                self.terminate(Terminator::Goto(hdr_bb));
-
-                self.switch_to(hdr_bb);
-                let cmp = self.alloc_local(Ty::Bool);
-                self.push_stmt(MirStmt::Assign(
-                    cmp,
-                    Rvalue::Binary {
-                        op: BinaryOp::Lt,
-                        lhs: Operand::Local(idx_local, Ty::Usize),
-                        rhs: Operand::IntConst(len as u128, Ty::Usize),
-                        ty: Ty::Bool,
-                    },
-                ));
-                self.terminate(Terminator::Branch {
-                    cond: Operand::Local(cmp, Ty::Bool),
-                    then_bb: body_bb,
-                    else_bb: done_bb,
-                });
-
-                self.switch_to(body_bb);
-                let mut elem_place = dst.clone();
-                elem_place.projs.push(MirProj::ArrayIndex {
-                    elem_ty: (*elem).clone(),
-                    len,
-                    index: Operand::Local(idx_local, Ty::Usize),
-                });
-                elem_place.ty = (*elem).clone();
-                self.push_stmt(MirStmt::PlaceAssign {
-                    place: elem_place,
-                    value: val_op,
-                });
-                let next_idx = self.alloc_local(Ty::Usize);
-                self.push_stmt(MirStmt::Assign(
-                    next_idx,
-                    Rvalue::Binary {
-                        op: BinaryOp::WrapAdd,
-                        lhs: Operand::Local(idx_local, Ty::Usize),
-                        rhs: Operand::IntConst(1, Ty::Usize),
-                        ty: Ty::Usize,
-                    },
-                ));
-                self.push_stmt(MirStmt::Assign(
-                    idx_local,
-                    Rvalue::Use(Operand::Local(next_idx, Ty::Usize)),
-                ));
-                self.terminate(Terminator::Goto(hdr_bb));
-
-                self.switch_to(done_bb);
+                self.emit_scalar_array_repeat(&dst, &elem, len, val_op);
             }
             _ => unreachable!(),
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_word_array_repeat(
+        &mut self,
+        dst: &MirPlace,
+        elem: &Ty,
+        len: u64,
+        val_op: &Operand,
+        word_ty: &Ty,
+        word_count: u64,
+        elems_per_word: u64,
+        elem_bytes: u64,
+        word_bytes: u64,
+    ) {
+        let word_val = self.splat_scalar_to_word(val_op, elem, elem_bytes, word_ty, word_bytes);
+        let wptr_ty = Ty::Ptr {
+            mutable: true,
+            volatile: false,
+            elem: Box::new(word_ty.clone()),
+        };
+        let base_wptr = self.alloc_local(wptr_ty.clone());
+        self.push_stmt(MirStmt::Assign(base_wptr, Rvalue::AddrOf(dst.clone())));
+
+        if word_count <= 4 {
+            for wi in 0..word_count {
+                let wptr = self.alloc_local(wptr_ty.clone());
+                self.push_stmt(MirStmt::Assign(
+                    wptr,
+                    Rvalue::PtrAdd {
+                        ptr: Operand::Local(base_wptr, wptr_ty.clone()),
+                        index: Operand::IntConst(wi as u128, Ty::Usize),
+                        elem_ty: word_ty.clone(),
+                    },
+                ));
+                self.push_stmt(MirStmt::PlaceAssign {
+                    place: MirPlace {
+                        base: MirPlaceBase::Ptr(Operand::Local(wptr, wptr_ty.clone())),
+                        projs: Vec::new(),
+                        ty: word_ty.clone(),
+                        volatile: false,
+                    },
+                    value: word_val.clone(),
+                });
+            }
+        } else {
+            let idx_local = self.alloc_local(Ty::Usize);
+            self.push_stmt(MirStmt::Assign(
+                idx_local,
+                Rvalue::Use(Operand::IntConst(0, Ty::Usize)),
+            ));
+            let hdr_bb = self.new_block();
+            let body_bb = self.new_block();
+            let done_bb = self.new_block();
+            self.terminate(Terminator::Goto(hdr_bb));
+
+            self.switch_to(hdr_bb);
+            let cmp = self.alloc_local(Ty::Bool);
+            self.push_stmt(MirStmt::Assign(
+                cmp,
+                Rvalue::Binary {
+                    op: BinaryOp::Lt,
+                    lhs: Operand::Local(idx_local, Ty::Usize),
+                    rhs: Operand::IntConst(word_count as u128, Ty::Usize),
+                    ty: Ty::Bool,
+                },
+            ));
+            self.terminate(Terminator::Branch {
+                cond: Operand::Local(cmp, Ty::Bool),
+                then_bb: body_bb,
+                else_bb: done_bb,
+            });
+
+            self.switch_to(body_bb);
+            let wptr = self.alloc_local(wptr_ty.clone());
+            self.push_stmt(MirStmt::Assign(
+                wptr,
+                Rvalue::PtrAdd {
+                    ptr: Operand::Local(base_wptr, wptr_ty.clone()),
+                    index: Operand::Local(idx_local, Ty::Usize),
+                    elem_ty: word_ty.clone(),
+                },
+            ));
+            self.push_stmt(MirStmt::PlaceAssign {
+                place: MirPlace {
+                    base: MirPlaceBase::Ptr(Operand::Local(wptr, wptr_ty)),
+                    projs: Vec::new(),
+                    ty: word_ty.clone(),
+                    volatile: false,
+                },
+                value: word_val,
+            });
+            let next_idx = self.alloc_local(Ty::Usize);
+            self.push_stmt(MirStmt::Assign(
+                next_idx,
+                Rvalue::Binary {
+                    op: BinaryOp::WrapAdd,
+                    lhs: Operand::Local(idx_local, Ty::Usize),
+                    rhs: Operand::IntConst(1, Ty::Usize),
+                    ty: Ty::Usize,
+                },
+            ));
+            self.push_stmt(MirStmt::Assign(
+                idx_local,
+                Rvalue::Use(Operand::Local(next_idx, Ty::Usize)),
+            ));
+            self.terminate(Terminator::Goto(hdr_bb));
+
+            self.switch_to(done_bb);
+        }
+
+        // Scalar tail for remaining `len % elems_per_word` elements (at most 7).
+        for ti in (word_count * elems_per_word)..len {
+            let mut elem_place = dst.clone();
+            elem_place.projs.push(MirProj::ArrayIndex {
+                elem_ty: elem.clone(),
+                len,
+                index: Operand::IntConst(ti as u128, Ty::Usize),
+            });
+            elem_place.ty = elem.clone();
+            self.push_stmt(MirStmt::PlaceAssign {
+                place: elem_place,
+                value: val_op.clone(),
+            });
+        }
+    }
+
+    fn emit_scalar_array_repeat(&mut self, dst: &MirPlace, elem: &Ty, len: u64, val_op: Operand) {
+        let idx_local = self.alloc_local(Ty::Usize);
+        self.push_stmt(MirStmt::Assign(
+            idx_local,
+            Rvalue::Use(Operand::IntConst(0, Ty::Usize)),
+        ));
+        let hdr_bb = self.new_block();
+        let body_bb = self.new_block();
+        let done_bb = self.new_block();
+        self.terminate(Terminator::Goto(hdr_bb));
+
+        self.switch_to(hdr_bb);
+        let cmp = self.alloc_local(Ty::Bool);
+        self.push_stmt(MirStmt::Assign(
+            cmp,
+            Rvalue::Binary {
+                op: BinaryOp::Lt,
+                lhs: Operand::Local(idx_local, Ty::Usize),
+                rhs: Operand::IntConst(len as u128, Ty::Usize),
+                ty: Ty::Bool,
+            },
+        ));
+        self.terminate(Terminator::Branch {
+            cond: Operand::Local(cmp, Ty::Bool),
+            then_bb: body_bb,
+            else_bb: done_bb,
+        });
+
+        self.switch_to(body_bb);
+        let mut elem_place = dst.clone();
+        elem_place.projs.push(MirProj::ArrayIndex {
+            elem_ty: elem.clone(),
+            len,
+            index: Operand::Local(idx_local, Ty::Usize),
+        });
+        elem_place.ty = elem.clone();
+        self.push_stmt(MirStmt::PlaceAssign {
+            place: elem_place,
+            value: val_op,
+        });
+        let next_idx = self.alloc_local(Ty::Usize);
+        self.push_stmt(MirStmt::Assign(
+            next_idx,
+            Rvalue::Binary {
+                op: BinaryOp::WrapAdd,
+                lhs: Operand::Local(idx_local, Ty::Usize),
+                rhs: Operand::IntConst(1, Ty::Usize),
+                ty: Ty::Usize,
+            },
+        ));
+        self.push_stmt(MirStmt::Assign(
+            idx_local,
+            Rvalue::Use(Operand::Local(next_idx, Ty::Usize)),
+        ));
+        self.terminate(Terminator::Goto(hdr_bb));
+
+        self.switch_to(done_bb);
+    }
+}
+
+fn checked_ty_align(ty: &Ty, checked: &CheckedProgram) -> u64 {
+    let ptr_bytes = (checked.ptr_bits / 8) as u64;
+    match ty {
+        Ty::Unit | Ty::Never | Ty::Error | Ty::Bool | Ty::U8 | Ty::I8 => 1,
+        Ty::U16 | Ty::I16 => 2,
+        Ty::U32 | Ty::I32 | Ty::F32 => 4,
+        Ty::U64 | Ty::I64 | Ty::F64 | Ty::IntLit | Ty::FloatLit => 8,
+        Ty::Usize | Ty::Isize | Ty::Ptr { .. } | Ty::MmioHandle(_) | Ty::Slice { .. } => ptr_bytes,
+        Ty::Atomic(ak) => match ak {
+            AtomicKind::Bool | AtomicKind::U8 => 1,
+            AtomicKind::U16 => 2,
+            AtomicKind::U32 => 4,
+            AtomicKind::U64 => 8,
+            AtomicKind::Usize => ptr_bytes,
+        },
+        Ty::Enum(idx) => {
+            let en = &checked.enums[*idx];
+            if en.is_tagged {
+                checked_ty_align(&en.backing_ty, checked).max(en.payload_align.max(1))
+            } else {
+                checked_ty_align(&en.backing_ty, checked)
+            }
+        }
+        Ty::Array { elem, .. } => checked_ty_align(elem, checked),
+        Ty::Struct(idx) => {
+            let st = &checked.structs[*idx];
+            if st.packed {
+                return 1;
+            }
+            let mut a = st.align.unwrap_or(1).max(1);
+            for (_, ft) in &st.fields {
+                a = a.max(checked_ty_align(ft, checked));
+            }
+            a
+        }
+        _ => 1,
+    }
+}
+
+fn checked_ty_size(ty: &Ty, checked: &CheckedProgram) -> u64 {
+    let ptr_bytes = (checked.ptr_bits / 8) as u64;
+    match ty {
+        Ty::Unit | Ty::Never | Ty::Error => 0,
+        Ty::Bool | Ty::U8 | Ty::I8 => 1,
+        Ty::U16 | Ty::I16 => 2,
+        Ty::U32 | Ty::I32 | Ty::F32 => 4,
+        Ty::U64 | Ty::I64 | Ty::F64 | Ty::IntLit | Ty::FloatLit => 8,
+        Ty::Usize | Ty::Isize | Ty::Ptr { .. } | Ty::MmioHandle(_) => ptr_bytes,
+        Ty::Slice { .. } => ptr_bytes * 2,
+        Ty::Atomic(ak) => match ak {
+            AtomicKind::Bool | AtomicKind::U8 => 1,
+            AtomicKind::U16 => 2,
+            AtomicKind::U32 => 4,
+            AtomicKind::U64 => 8,
+            AtomicKind::Usize => ptr_bytes,
+        },
+        Ty::Array { elem, len } => checked_ty_size(elem, checked).saturating_mul(*len),
+        Ty::Enum(idx) => {
+            let en = &checked.enums[*idx];
+            if en.is_tagged {
+                let tag_sz = checked_ty_size(&en.backing_ty, checked);
+                let align = checked_ty_align(ty, checked).max(1);
+                let pa = en.payload_align.max(1);
+                let pay_off = tag_sz.div_ceil(pa) * pa;
+                let total = pay_off.saturating_add(en.payload_size);
+                total.div_ceil(align) * align
+            } else {
+                checked_ty_size(&en.backing_ty, checked)
+            }
+        }
+        Ty::Struct(idx) => {
+            let st = &checked.structs[*idx];
+            let mut off = 0u64;
+            for (_, ft) in &st.fields {
+                if !st.packed {
+                    let fa = checked_ty_align(ft, checked).max(1);
+                    off = off.div_ceil(fa) * fa;
+                }
+                off = off.saturating_add(checked_ty_size(ft, checked));
+            }
+            if !st.packed {
+                off = off.saturating_add(st.tail_pad);
+            }
+            off
+        }
+        _ => 0,
+    }
+}
+
+fn checked_struct_field_offset(
+    struct_idx: usize,
+    field_idx: usize,
+    checked: &CheckedProgram,
+) -> Option<u64> {
+    let st = &checked.structs[struct_idx];
+    if st.packed {
+        return None;
+    }
+    let mut off = 0u64;
+    for (i, (_, ft)) in st.fields.iter().enumerate() {
+        let fa = checked_ty_align(ft, checked).max(1);
+        off = off.div_ceil(fa).checked_mul(fa)?;
+        if i == field_idx {
+            return Some(off);
+        }
+        off = off.checked_add(checked_ty_size(ft, checked))?;
+    }
+    None
+}
+
+fn narrow_scalar_bytes(ty: &Ty, word_bytes: u64) -> Option<u64> {
+    match ty {
+        Ty::U8 | Ty::I8 | Ty::Bool => Some(1),
+        Ty::U16 | Ty::I16 if word_bytes >= 4 => Some(2),
+        Ty::U32 | Ty::I32 if word_bytes >= 8 => Some(4),
+        _ => None,
+    }
+}
+
+fn splat_const_word(val: u128, elem_bytes: u64, word_bytes: u64) -> u128 {
+    let elem_bits = elem_bytes * 8;
+    let lane_mask = (1u128 << elem_bits) - 1;
+    let lane = val & lane_mask;
+    let mut acc = 0u128;
+    let lanes = word_bytes / elem_bytes;
+    for i in 0..lanes {
+        acc |= lane << (i * elem_bits);
+    }
+    acc
 }
 
 fn assign_to_bin(op: AssignOp) -> BinaryOp {

@@ -4,10 +4,13 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use mantle::driver::{CompileOptions, OptLevel, build_file, check_file, check_source, test_file};
+use mantle::driver::{
+    CompileOptions, OptLevel, build_file, check_file_frontend_only, check_file_with_debug,
+    check_file_with_options, check_source, test_file,
+};
 use mantle::fmt::format_source;
 use mantle::layout::BoardProfile;
-use mantle::lsp::{JsonVal, LspServer};
+use mantle::lsp::{JsonVal, LspServer, parse_json};
 use mantle::qemu::run_captured;
 use mantle::stack_audit::{StackUsage, audit_elf64};
 use mantle::svd::svd_to_mantle;
@@ -127,9 +130,15 @@ fn run_compile_suite(work_dir: &Path) {
             let mut au_s = Vec::new();
             let mut tot_s = Vec::new();
 
+            let stage_opts = CompileOptions {
+                board: rv.clone(),
+                opt,
+                ..CompileOptions::default()
+            };
             for _ in 0..5 {
                 let t0 = Instant::now();
-                let checked = check_file(path, &rv).expect("check_file failed");
+                let checked =
+                    check_file_with_options(path, &stage_opts).expect("check_file failed");
                 let t1 = Instant::now();
 
                 let ll_path = bdir.join("out.ll");
@@ -311,6 +320,201 @@ fn run_compile_suite(work_dir: &Path) {
         fmt_ms(svd_us),
         (svd_xml.len() as f64 / 1_000_000.0) / (svd_us / 1_000_000.0),
     );
+
+    // Large (5,514 LOC) deep IDE & debug-info scaling: JSON-parsed LSP open, inlayHint,
+    // documentSymbol, references, frontend-only `check`, and `--debug` DWARF emission.
+    let large_src = generate_synthetic_firmware(500);
+    let large_inlay_src = large_src
+        .replace("let p: Packet =", "let p =")
+        .replace("let mut acc: u32 =", "let mut acc =");
+    let large_path = work_dir.join("synth_large.mantle");
+    fs::write(&large_path, &large_src).unwrap();
+    let large_loc = large_src.lines().count();
+    let large_opts = CompileOptions {
+        board: rv.clone(),
+        ..CompileOptions::default()
+    };
+
+    let mut fe_only_s = Vec::new();
+    let mut dbg_ir_s = Vec::new();
+    let mut json_open_s = Vec::new();
+    let mut inlay_s = Vec::new();
+    let mut docsym_s = Vec::new();
+    let mut refs_s = Vec::new();
+    let mut semtok_s = Vec::new();
+
+    let uri = "file:///tmp/synth_large.mantle";
+    let open_json = JsonVal::Obj(vec![
+        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+        ("method".into(), JsonVal::Str("textDocument/didOpen".into())),
+        (
+            "params".into(),
+            JsonVal::Obj(vec![(
+                "textDocument".into(),
+                JsonVal::Obj(vec![
+                    ("uri".into(), JsonVal::Str(uri.into())),
+                    ("text".into(), JsonVal::Str(large_inlay_src)),
+                ]),
+            )]),
+        ),
+    ])
+    .serialize();
+    let inlay_req = JsonVal::Obj(vec![
+        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+        ("id".into(), JsonVal::Num(2)),
+        (
+            "method".into(),
+            JsonVal::Str("textDocument/inlayHint".into()),
+        ),
+        (
+            "params".into(),
+            JsonVal::Obj(vec![(
+                "textDocument".into(),
+                JsonVal::Obj(vec![("uri".into(), JsonVal::Str(uri.into()))]),
+            )]),
+        ),
+    ]);
+    let docsym_req = JsonVal::Obj(vec![
+        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+        ("id".into(), JsonVal::Num(3)),
+        (
+            "method".into(),
+            JsonVal::Str("textDocument/documentSymbol".into()),
+        ),
+        (
+            "params".into(),
+            JsonVal::Obj(vec![(
+                "textDocument".into(),
+                JsonVal::Obj(vec![("uri".into(), JsonVal::Str(uri.into()))]),
+            )]),
+        ),
+    ]);
+    let refs_req = JsonVal::Obj(vec![
+        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+        ("id".into(), JsonVal::Num(4)),
+        (
+            "method".into(),
+            JsonVal::Str("textDocument/references".into()),
+        ),
+        (
+            "params".into(),
+            JsonVal::Obj(vec![
+                (
+                    "textDocument".into(),
+                    JsonVal::Obj(vec![("uri".into(), JsonVal::Str(uri.into()))]),
+                ),
+                (
+                    "position".into(),
+                    JsonVal::Obj(vec![
+                        ("line".into(), JsonVal::Num(6)),
+                        ("character".into(), JsonVal::Num(6)),
+                    ]),
+                ),
+            ]),
+        ),
+    ]);
+    let semtok_req = JsonVal::Obj(vec![
+        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+        ("id".into(), JsonVal::Num(5)),
+        (
+            "method".into(),
+            JsonVal::Str("textDocument/semanticTokens/full".into()),
+        ),
+        (
+            "params".into(),
+            JsonVal::Obj(vec![(
+                "textDocument".into(),
+                JsonVal::Obj(vec![("uri".into(), JsonVal::Str(uri.into()))]),
+            )]),
+        ),
+    ]);
+
+    for _ in 0..5 {
+        let t0 = Instant::now();
+        let _ = check_file_frontend_only(&large_path, &large_opts).expect("fe-only check failed");
+        fe_only_s.push(t0.elapsed().as_micros());
+
+        let t1 = Instant::now();
+        let _ = check_file_with_debug(&large_path, &rv, true).expect("debug IR check failed");
+        dbg_ir_s.push(t1.elapsed().as_micros());
+
+        let mut srv = LspServer::default();
+        let t2 = Instant::now();
+        let parsed = parse_json(&open_json).expect("json parse failed");
+        let _ = srv.handle_message(&parsed);
+        json_open_s.push(t2.elapsed().as_micros());
+
+        let t3 = Instant::now();
+        let _ = srv.handle_message(&inlay_req);
+        inlay_s.push(t3.elapsed().as_micros());
+
+        let t4 = Instant::now();
+        let _ = srv.handle_message(&docsym_req);
+        docsym_s.push(t4.elapsed().as_micros());
+
+        let t5 = Instant::now();
+        let _ = srv.handle_message(&refs_req);
+        refs_s.push(t5.elapsed().as_micros());
+
+        let t6 = Instant::now();
+        let _ = srv.handle_message(&semtok_req);
+        semtok_s.push(t6.elapsed().as_micros());
+    }
+
+    // 500-fn HAL/firmware cold build (-O0 & -O2) measuring dead-function pruning + expanded SSA
+    let mut hal_o0_s = Vec::new();
+    let mut hal_o2_s = Vec::new();
+    for iter in 0..3 {
+        let bdir0 = work_dir.join(format!("hal_o0_{iter}"));
+        let t0 = Instant::now();
+        let _ = build_file(
+            &large_path,
+            &CompileOptions {
+                board: rv.clone(),
+                opt: OptLevel::O0,
+                build_dir: bdir0,
+                ..CompileOptions::default()
+            },
+        )
+        .expect("500-fn O0 build failed");
+        hal_o0_s.push(t0.elapsed().as_micros());
+
+        let bdir2 = work_dir.join(format!("hal_o2_{iter}"));
+        let t1 = Instant::now();
+        let _ = build_file(
+            &large_path,
+            &CompileOptions {
+                board: rv.clone(),
+                opt: OptLevel::O2,
+                build_dir: bdir2,
+                ..CompileOptions::default()
+            },
+        )
+        .expect("500-fn O2 build failed");
+        hal_o2_s.push(t1.elapsed().as_micros());
+    }
+
+    let fe_only_us = median_us(fe_only_s);
+    let fe_only_kloc = (large_loc as f64 / 1000.0) / (fe_only_us / 1_000_000.0);
+    println!(
+        "| `mantle check` (FE only, large) | {large_loc} LOC | {} | {:.0} kLOC/s | — | {} (`json+open`) | {} (`inlay`) |",
+        fmt_ms(fe_only_us),
+        fe_only_kloc,
+        fmt_ms(median_us(json_open_s)),
+        fmt_ms(median_us(inlay_s)),
+    );
+    println!(
+        "| `--debug` DWARF + LSP indexing | {large_loc} LOC | {} (`FE+IR+dbg`) | — | {} (`semTok`) | {} (`symbols`) | {} (`refs`) |",
+        fmt_ms(median_us(dbg_ir_s)),
+        fmt_ms(median_us(semtok_s)),
+        fmt_ms(median_us(docsym_s)),
+        fmt_ms(median_us(refs_s)),
+    );
+    println!(
+        "| 500-fn HAL cold build (`-O0`/`-O2`) | {large_loc} LOC | {} (`-O0`) | — | {} (`-O2`) | — | — |",
+        fmt_ms(median_us(hal_o0_s)),
+        fmt_ms(median_us(hal_o2_s)),
+    );
     println!();
 
     // 1C. End-to-End Edit -> QEMU Boot Loop
@@ -371,24 +575,32 @@ fn run_compile_suite(work_dir: &Path) {
         );
     }
 
-    // `mantle test` E2E
-    let mut test_s = Vec::new();
-    let t_opts = CompileOptions {
-        board: rv,
-        opt: OptLevel::O2,
-        build_dir: work_dir.join("e2e_test"),
-        ..CompileOptions::default()
-    };
-    for _ in 0..3 {
+    // `mantle test` E2E (cold vs. cached rebuild)
+    let mut test_cold_s = Vec::new();
+    let mut test_warm_s = Vec::new();
+    for run in 0..3 {
+        let t_opts = CompileOptions {
+            board: rv.clone(),
+            opt: OptLevel::O2,
+            build_dir: work_dir.join(format!("e2e_test_{run}")),
+            ..CompileOptions::default()
+        };
         let t0 = Instant::now();
         let rep = test_file(Path::new("examples/timer_scheduler.mantle"), &t_opts)
             .expect("test_file failed");
         assert_eq!(rep.failed, 0);
-        test_s.push(t0.elapsed().as_micros());
+        let t1 = Instant::now();
+        let rep2 = test_file(Path::new("examples/timer_scheduler.mantle"), &t_opts)
+            .expect("cached test_file failed");
+        assert_eq!(rep2.failed, 0);
+        let t2 = Instant::now();
+        test_cold_s.push((t1 - t0).as_micros());
+        test_warm_s.push((t2 - t1).as_micros());
     }
     println!(
-        "| `mantle test examples/timer_scheduler.mantle` | — | — | — | **{}** |",
-        fmt_ms(median_us(test_s))
+        "| `mantle test examples/timer_scheduler.mantle` | — | — | — | **{} / {}** |",
+        fmt_ms(median_us(test_cold_s)),
+        fmt_ms(median_us(test_warm_s)),
     );
     println!();
 }
@@ -1088,6 +1300,12 @@ struct DmaDesc {
     flags: u32,
 }
 
+@repr(C)
+struct Packet {
+    hdr: u64,
+    payload: [u8; 512],
+}
+
 static mut BUF: [u8; 4096] = [0; 4096];
 static mut RING_BUF: [u8; 64] = [0; 64];
 static RING_HEAD: AtomicUsize = 0;
@@ -1095,6 +1313,7 @@ static RING_TAIL: AtomicUsize = 0;
 static mut CRIT_HEAD: usize = 0;
 static mut CRIT_TAIL: usize = 0;
 static mut DMA_RING: [DmaDesc; 4] = [DmaDesc { addr: 0, len: 0, flags: 0 }; 4];
+static mut COPY_SRC: [u8; 256] = [7; 256];
 
 fn putc(c: u8) {
     wait Uart0.lsr.tx_empty;
@@ -1237,6 +1456,50 @@ fn kernel_dma_volatile(buf_addr: usize) -> u64 {
     return acc +% (ring[0].len as u64);
 }
 
+fn kernel_buf_zero_512() -> u64 {
+    let mut acc: u64 = 0;
+    let mut r: u64 = 0;
+    while r < 16 {
+        let mut buf: [u8; 512] = [0; 512];
+        buf[0] = r as u8;
+        buf[511] = (r +% 1) as u8;
+        let ptr: usize = &mut buf[0] as usize;
+        asm("/* {p} */", p = in(reg) ptr, clobber("memory"));
+        acc +%= (buf[0] as u64) +% (buf[255] as u64) +% (buf[511] as u64);
+        r +%= 1;
+    }
+    return acc;
+}
+
+fn kernel_buf_copy_256() -> u64 {
+    let mut acc: u64 = 0;
+    let mut r: u64 = 0;
+    while r < 16 {
+        COPY_SRC[0] = r as u8;
+        let mut cp: [u8; 256] = COPY_SRC;
+        let ptr: usize = &mut cp[0] as usize;
+        asm("/* {p} */", p = in(reg) ptr, clobber("memory"));
+        acc +%= (cp[0] as u64) +% (cp[128] as u64) +% (cp[255] as u64);
+        r +%= 1;
+    }
+    return acc;
+}
+
+fn kernel_struct_zero_512() -> u64 {
+    let mut acc: u64 = 0;
+    let mut r: u64 = 0;
+    while r < 16 {
+        let mut p: Packet = Packet { hdr: r, payload: [0; 512] };
+        p.payload[0] = r as u8;
+        p.payload[511] = (r +% 1) as u8;
+        let ptr: usize = &mut p.payload[0] as usize;
+        asm("/* {x} */", x = in(reg) ptr, clobber("memory"));
+        acc +%= p.hdr +% (p.payload[0] as u64) +% (p.payload[511] as u64);
+        r +%= 1;
+    }
+    return acc;
+}
+
 @entry
 fn kmain() -> ! {
     let boot_insts: u64 = rdinstret();
@@ -1279,6 +1542,21 @@ fn kmain() -> ! {
     let t11 = rdinstret();
     report("dma_volatile_1k", t11 -% t10, c6);
 
+    let t12 = rdinstret();
+    let c7 = kernel_buf_zero_512();
+    let t13 = rdinstret();
+    report("buf_zero_512_x16", t13 -% t12, c7);
+
+    let t14 = rdinstret();
+    let c8 = kernel_buf_copy_256();
+    let t15 = rdinstret();
+    report("buf_copy_256_x16", t15 -% t14, c8);
+
+    let t16 = rdinstret();
+    let c9 = kernel_struct_zero_512();
+    let t17 = rdinstret();
+    report("struct_zero_512_x16", t17 -% t16, c9);
+
     Power.finisher = 0x5555;
     loop { asm("wfi"); }
 }
@@ -1290,6 +1568,7 @@ fn kmain() -> ! {
 #include <stdatomic.h>
 
 struct DmaDesc { uint64_t addr; uint32_t len; uint32_t flags; };
+struct Packet { uint64_t hdr; uint8_t payload[512]; };
 
 static uint8_t BUF[4096];
 static uint8_t RING_BUF[64];
@@ -1298,6 +1577,7 @@ _Atomic size_t RING_TAIL = 0;
 static size_t CRIT_HEAD = 0;
 static size_t CRIT_TAIL = 0;
 static struct DmaDesc DMA_RING[4];
+static uint8_t COPY_SRC[256] __attribute__((aligned(8))) = { [0 ... 255] = 7 };
 
 static void putc_uart(uint8_t c) {
     volatile uint8_t *lsr = (volatile uint8_t *)0x10000005ULL;
@@ -1399,6 +1679,52 @@ static uint64_t kernel_dma_volatile(uintptr_t buf_addr) {
     return acc + ring[0].len;
 }
 
+__attribute__((noinline))
+static uint64_t kernel_buf_zero_512(void) {
+    uint64_t acc = 0;
+    for (uint64_t r = 0; r < 16; r++) {
+        uint64_t words[64];
+        for (size_t w = 0; w < 64; w++) words[w] = 0;
+        uint8_t *buf = (uint8_t *)words;
+        buf[0] = (uint8_t)r;
+        buf[511] = (uint8_t)(r + 1);
+        __asm__ volatile("/* %0 */" :: "r"(buf) : "memory");
+        acc += (uint64_t)buf[0] + (uint64_t)buf[255] + (uint64_t)buf[511];
+    }
+    return acc;
+}
+
+__attribute__((noinline))
+static uint64_t kernel_buf_copy_256(void) {
+    uint64_t acc = 0;
+    for (uint64_t r = 0; r < 16; r++) {
+        COPY_SRC[0] = (uint8_t)r;
+        uint64_t dst_w[32];
+        const uint64_t *src_w = (const uint64_t *)COPY_SRC;
+        for (size_t w = 0; w < 32; w++) dst_w[w] = src_w[w];
+        uint8_t *cp = (uint8_t *)dst_w;
+        __asm__ volatile("/* %0 */" :: "r"(cp) : "memory");
+        acc += (uint64_t)cp[0] + (uint64_t)cp[128] + (uint64_t)cp[255];
+    }
+    return acc;
+}
+
+__attribute__((noinline))
+static uint64_t kernel_struct_zero_512(void) {
+    uint64_t acc = 0;
+    for (uint64_t r = 0; r < 16; r++) {
+        struct Packet p;
+        p.hdr = r;
+        uint64_t *w = (uint64_t *)p.payload;
+        for (size_t i = 0; i < 64; i++) w[i] = 0;
+        p.payload[0] = (uint8_t)r;
+        p.payload[511] = (uint8_t)(r + 1);
+        __asm__ volatile("/* %0 */" :: "r"(p.payload) : "memory");
+        acc += p.hdr + (uint64_t)p.payload[0] + (uint64_t)p.payload[511];
+    }
+    return acc;
+}
+
 void kmain(void) {
     uint64_t boot_insts = rdinstret();
     report("boot_naked_start", boot_insts, 1);
@@ -1429,6 +1755,21 @@ void kmain(void) {
     uint64_t c5 = kernel_dma_volatile((uintptr_t)&BUF[0]);
     uint64_t t9 = rdinstret();
     report("dma_volatile_1k", t9 - t8, c5);
+
+    uint64_t t10 = rdinstret();
+    uint64_t c6 = kernel_buf_zero_512();
+    uint64_t t11 = rdinstret();
+    report("buf_zero_512_x16", t11 - t10, c6);
+
+    uint64_t t12 = rdinstret();
+    uint64_t c7 = kernel_buf_copy_256();
+    uint64_t t13 = rdinstret();
+    report("buf_copy_256_x16", t13 - t12, c7);
+
+    uint64_t t14 = rdinstret();
+    uint64_t c8 = kernel_struct_zero_512();
+    uint64_t t15 = rdinstret();
+    report("struct_zero_512_x16", t15 - t14, c8);
 
     *(volatile uint32_t *)0x00100000ULL = 0x5555u;
     for (;;) __asm__ volatile("wfi");
@@ -1495,6 +1836,21 @@ void _start(void) {
             "Volatile DMA ring + 1 KiB slice",
             "dma_volatile_1k",
             "dma_volatile_1k",
+        ),
+        (
+            "Stack buffer zero-init `[0; 512]` (16x)",
+            "buf_zero_512_x16",
+            "buf_zero_512_x16",
+        ),
+        (
+            "Array copy `[u8; 256]` (16x)",
+            "buf_copy_256_x16",
+            "buf_copy_256_x16",
+        ),
+        (
+            "Struct embedded `[0; 512]` (16x)",
+            "struct_zero_512_x16",
+            "struct_zero_512_x16",
         ),
     ];
 

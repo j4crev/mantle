@@ -3,7 +3,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::ast::{Ast, Item, MmioAccess, ModuleId, ModuleImport, StmtId, StmtKind};
-use crate::diag::{Diagnostics, FileMap, Severity, Span};
+use crate::diag::{Diagnostics, FileMap, Severity, Span, offset_to_line_col_indexed};
 use crate::fmt::format_source;
 use crate::intern::Interner;
 use crate::layout::BoardProfile;
@@ -57,23 +57,7 @@ impl JsonVal {
             JsonVal::Null => out.push_str("null"),
             JsonVal::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             JsonVal::Num(n) => out.push_str(&n.to_string()),
-            JsonVal::Str(s) => {
-                out.push('"');
-                for ch in s.chars() {
-                    match ch {
-                        '"' => out.push_str("\\\""),
-                        '\\' => out.push_str("\\\\"),
-                        '\n' => out.push_str("\\n"),
-                        '\r' => out.push_str("\\r"),
-                        '\t' => out.push_str("\\t"),
-                        c if (c as u32) < 0x20 => {
-                            out.push_str(&format!("\\u{:04x}", c as u32));
-                        }
-                        c => out.push(c),
-                    }
-                }
-                out.push('"');
-            }
+            JsonVal::Str(s) => write_json_str(out, s),
             JsonVal::Arr(items) => {
                 out.push('[');
                 for (i, item) in items.iter().enumerate() {
@@ -90,7 +74,7 @@ impl JsonVal {
                     if i > 0 {
                         out.push(',');
                     }
-                    JsonVal::Str(k.clone()).write_to(out);
+                    write_json_str(out, k);
                     out.push(':');
                     v.write_to(out);
                 }
@@ -100,8 +84,27 @@ impl JsonVal {
     }
 }
 
+fn write_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
 pub fn parse_json(input: &str) -> Result<JsonVal, String> {
     let mut p = JsonParser {
+        src: input,
         bytes: input.as_bytes(),
         pos: 0,
     };
@@ -111,6 +114,7 @@ pub fn parse_json(input: &str) -> Result<JsonVal, String> {
 }
 
 struct JsonParser<'a> {
+    src: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -185,46 +189,51 @@ impl<'a> JsonParser<'a> {
         self.pos += 1;
         let mut out = String::new();
         while self.pos < self.bytes.len() {
+            // Fast O(N) bulk scan over contiguous unescaped UTF-8 bytes (`"` and `\` are ASCII
+            // and can never occur inside a multi-byte UTF-8 continuation byte).
+            let run_start = self.pos;
+            while self.pos < self.bytes.len()
+                && self.bytes[self.pos] != b'"'
+                && self.bytes[self.pos] != b'\\'
+            {
+                self.pos += 1;
+            }
+            if self.pos > run_start {
+                out.push_str(&self.src[run_start..self.pos]);
+            }
+            if self.pos >= self.bytes.len() {
+                break;
+            }
             let b = self.bytes[self.pos];
             self.pos += 1;
             if b == b'"' {
                 return Ok(out);
             }
-            if b == b'\\' {
-                if self.pos >= self.bytes.len() {
-                    return Err("unterminated escape".into());
-                }
-                let esc = self.bytes[self.pos];
-                self.pos += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'b' => out.push('\u{0008}'),
-                    b'f' => out.push('\u{000C}'),
-                    b'u' if self.pos + 4 <= self.bytes.len() => {
-                        let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                            .unwrap_or("0000");
-                        self.pos += 4;
-                        if let Ok(cp) = u32::from_str_radix(hex, 16)
-                            && let Some(ch) = char::from_u32(cp)
-                        {
-                            out.push(ch);
-                        }
+            // `b == b'\\'`
+            if self.pos >= self.bytes.len() {
+                return Err("unterminated escape".into());
+            }
+            let esc = self.bytes[self.pos];
+            self.pos += 1;
+            match esc {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'b' => out.push('\u{0008}'),
+                b'f' => out.push('\u{000C}'),
+                b'u' if self.pos + 4 <= self.bytes.len() => {
+                    let hex = &self.src[self.pos..self.pos + 4];
+                    self.pos += 4;
+                    if let Ok(cp) = u32::from_str_radix(hex, 16)
+                        && let Some(ch) = char::from_u32(cp)
+                    {
+                        out.push(ch);
                     }
-                    other => out.push(other as char),
                 }
-            } else {
-                // Copy UTF-8 character safely
-                let start = self.pos - 1;
-                let s = std::str::from_utf8(&self.bytes[start..]).map_err(|e| e.to_string())?;
-                if let Some(ch) = s.chars().next() {
-                    out.push(ch);
-                    self.pos = start + ch.len_utf8();
-                }
+                other => out.push(other as char),
             }
         }
         Err("unterminated JSON string".into())
@@ -672,11 +681,10 @@ impl LspServer {
         let mut diag_arr = Vec::new();
         if let Some(doc) = self.get_or_analyze(uri) {
             for d in doc.diags.items() {
-                if let Some((fname, fsrc, local_span)) = doc.files.resolve(d.span)
+                if let Some((fname, (sl, sc), (el, ec))) =
+                    doc.files.resolve_zero_based_range(d.span)
                     && fname == uri
                 {
-                    let (sl, sc) = offset_to_lsp_pos(fsrc, local_span.start as usize);
-                    let (el, ec) = offset_to_lsp_pos(fsrc, local_span.end as usize);
                     let mut message = d.message.clone();
                     if let Some(note) = &d.note {
                         message.push_str("\nnote: ");
@@ -741,9 +749,7 @@ impl LspServer {
         let doc = self.get_or_analyze(uri)?;
 
         let target_span = lookup_definition_span(doc, &ident, prev_ident.as_deref())?;
-        let (def_uri, def_src, local_span) = doc.files.resolve(target_span)?;
-        let (sl, sc) = offset_to_lsp_pos(def_src, local_span.start as usize);
-        let (el, ec) = offset_to_lsp_pos(def_src, local_span.end as usize);
+        let (def_uri, (sl, sc), (el, ec)) = doc.files.resolve_zero_based_range(target_span)?;
         Some(JsonVal::Obj(vec![
             ("uri".into(), JsonVal::Str(def_uri.to_owned())),
             ("range".into(), lsp_range(sl, sc, el, ec)),
@@ -918,7 +924,7 @@ fn compute_semantic_tokens(doc: &AnalyzedDoc, src: &str) -> Vec<u32> {
     }
 
     // Build raw (start_byte, end_byte, token_type, modifiers) entries
-    let mut raw: Vec<(usize, usize, u32, u32)> = Vec::new();
+    let mut raw: Vec<(usize, usize, u32, u32)> = Vec::with_capacity(src.len() / 5 + 16);
 
     // 1. Scan comments (`//...` and nested `/* ... */`) directly from source
     collect_comment_spans(src, &mut raw);
@@ -1142,18 +1148,50 @@ fn compute_semantic_tokens(doc: &AnalyzedDoc, src: &str) -> Vec<u32> {
         i += 1;
     }
 
-    // Sort by start offset and split any multi-line tokens per line (required by LSP spec)
+    // Sort by start offset and emit LSP delta-encoded tokens in a single O(N) monotonic cursor
+    // pass (avoids O(T²) per-line UTF-16 rescans and redundant `line_starts` binary searches).
     raw.sort_by_key(|t| (t.0, t.1));
-    let mut line_starts: Vec<usize> = vec![0];
-    for (idx, b) in src.bytes().enumerate() {
-        if b == b'\n' {
-            line_starts.push(idx + 1);
-        }
-    }
 
     let mut data: Vec<u32> = Vec::with_capacity(raw.len() * 5);
+    let bytes = src.as_bytes();
+    let mut cur_byte = 0usize;
+    let mut cur_line = 0u32;
+    let mut cur_col = 0u32;
     let mut prev_line = 0u32;
     let mut prev_col = 0u32;
+
+    let advance_cursor =
+        |target: usize, cur_byte: &mut usize, cur_line: &mut u32, cur_col: &mut u32| {
+            if target < *cur_byte {
+                // Rare overlap fallback: rewind to start of current file
+                *cur_byte = 0;
+                *cur_line = 0;
+                *cur_col = 0;
+            }
+            if target == *cur_byte {
+                return;
+            }
+            let gap = &src[*cur_byte..target];
+            if gap.is_ascii() {
+                if let Some(last_nl) = gap.as_bytes().iter().rposition(|&b| b == b'\n') {
+                    let nls = gap.as_bytes().iter().filter(|&&b| b == b'\n').count() as u32;
+                    *cur_line += nls;
+                    *cur_col = (gap.len() - last_nl - 1) as u32;
+                } else {
+                    *cur_col += gap.len() as u32;
+                }
+            } else {
+                for ch in gap.chars() {
+                    if ch == '\n' {
+                        *cur_line += 1;
+                        *cur_col = 0;
+                    } else {
+                        *cur_col += ch.len_utf16() as u32;
+                    }
+                }
+            }
+            *cur_byte = target;
+        };
 
     for (start, end, tt, mods) in raw {
         if start >= end || end > src.len() {
@@ -1161,27 +1199,27 @@ fn compute_semantic_tokens(doc: &AnalyzedDoc, src: &str) -> Vec<u32> {
         }
         let mut seg_start = start;
         while seg_start < end {
-            let line_idx = match line_starts.binary_search(&seg_start) {
-                Ok(i) => i,
-                Err(i) => i.saturating_sub(1),
-            };
-            let line_begin = line_starts[line_idx];
-            let next_line_nl = src[seg_start..end]
-                .find('\n')
+            let next_line_nl = bytes[seg_start..end]
+                .iter()
+                .position(|&b| b == b'\n')
                 .map(|rel| seg_start + rel)
                 .unwrap_or(end);
-            let seg_end = if next_line_nl > seg_start
-                && src.as_bytes().get(next_line_nl - 1) == Some(&b'\r')
-            {
+            let seg_end = if next_line_nl > seg_start && bytes[next_line_nl - 1] == b'\r' {
                 next_line_nl - 1
             } else {
                 next_line_nl
             };
 
             if seg_end > seg_start {
-                let line = line_idx as u32;
-                let col = src[line_begin..seg_start].encode_utf16().count() as u32;
-                let len = src[seg_start..seg_end].encode_utf16().count() as u32;
+                advance_cursor(seg_start, &mut cur_byte, &mut cur_line, &mut cur_col);
+                let line = cur_line;
+                let col = cur_col;
+                let seg_str = &src[seg_start..seg_end];
+                let len = if seg_str.is_ascii() {
+                    seg_str.len() as u32
+                } else {
+                    seg_str.encode_utf16().count() as u32
+                };
                 let delta_line = line.saturating_sub(prev_line);
                 let delta_col = if delta_line == 0 {
                     col.saturating_sub(prev_col)
@@ -1195,6 +1233,8 @@ fn compute_semantic_tokens(doc: &AnalyzedDoc, src: &str) -> Vec<u32> {
                 data.push(mods);
                 prev_line = line;
                 prev_col = col;
+                cur_byte = seg_end;
+                cur_col += len;
             }
             seg_start = next_line_nl.saturating_add(1);
         }
@@ -1651,9 +1691,7 @@ fn infer_ident_ty(doc: &AnalyzedDoc, ident: &str) -> Option<Ty> {
 }
 
 fn span_to_lsp_range(doc: &AnalyzedDoc, span: Span) -> Option<JsonVal> {
-    let (_, fsrc, local) = doc.files.resolve(span)?;
-    let (sl, sc) = offset_to_lsp_pos(fsrc, local.start as usize);
-    let (el, ec) = offset_to_lsp_pos(fsrc, local.end as usize);
+    let (_, (sl, sc), (el, ec)) = doc.files.resolve_zero_based_range(span)?;
     Some(lsp_range(sl, sc, el, ec))
 }
 
@@ -1894,7 +1932,7 @@ fn compute_document_symbols(doc: &AnalyzedDoc, uri: &str) -> Vec<JsonVal> {
 
 fn compute_references(doc: &AnalyzedDoc, ident: &str) -> Vec<JsonVal> {
     let mut locs = Vec::new();
-    for (file_uri, fsrc, _) in doc.files.iter_files() {
+    for (file_uri, fsrc, line_starts, _) in doc.files.iter_files_with_lines() {
         let mut dummy_diags = Diagnostics::new();
         let toks = lex_with_offset(fsrc, 0, &mut dummy_diags);
         for tok in toks {
@@ -1902,8 +1940,10 @@ fn compute_references(doc: &AnalyzedDoc, ident: &str) -> Vec<JsonVal> {
                 && let Some(slice) = fsrc.get(tok.span.start as usize..tok.span.end as usize)
                 && slice == ident
             {
-                let (sl, sc) = offset_to_lsp_pos(fsrc, tok.span.start as usize);
-                let (el, ec) = offset_to_lsp_pos(fsrc, tok.span.end as usize);
+                let (sl, sc) =
+                    offset_to_line_col_indexed(line_starts, fsrc.len(), tok.span.start as usize);
+                let (el, ec) =
+                    offset_to_line_col_indexed(line_starts, fsrc.len(), tok.span.end as usize);
                 locs.push(JsonVal::Obj(vec![
                     ("uri".into(), JsonVal::Str(file_uri.to_owned())),
                     ("range".into(), lsp_range(sl, sc, el, ec)),
@@ -1931,10 +1971,10 @@ fn compute_inlay_hints(doc: &AnalyzedDoc, uri: &str) -> Vec<JsonVal> {
                     && let Some(base) = blk.base_addr
                 {
                     for (r_ast, r_res) in m.regs.iter().zip(blk.regs.iter()) {
-                        if let Some((fname, fsrc, local)) = doc.files.resolve(r_ast.name_span)
+                        if let Some((fname, _, (el, ec))) =
+                            doc.files.resolve_zero_based_range(r_ast.name_span)
                             && fname == uri
                         {
-                            let (el, ec) = offset_to_lsp_pos(fsrc, local.end as usize);
                             hints.push(inlay_hint(
                                 el,
                                 ec,
@@ -1949,10 +1989,10 @@ fn compute_inlay_hints(doc: &AnalyzedDoc, uri: &str) -> Vec<JsonVal> {
                 if let Some(&fid) = doc.checked.item_fn_ids.get(&idx) {
                     let link_name = &doc.checked.fn_sigs[fid].link_name;
                     if let Some(&sz) = frame_sizes.get(link_name)
-                        && let Some((fname, fsrc, local)) = doc.files.resolve(f.name_span)
+                        && let Some((fname, _, (el, ec))) =
+                            doc.files.resolve_zero_based_range(f.name_span)
                         && fname == uri
                     {
-                        let (el, ec) = offset_to_lsp_pos(fsrc, local.end as usize);
                         hints.push(inlay_hint(el, ec, &format!(" /* stack: {sz} B */"), 2));
                     }
                 }
@@ -1963,10 +2003,10 @@ fn compute_inlay_hints(doc: &AnalyzedDoc, uri: &str) -> Vec<JsonVal> {
                     if let Some(&fid) = doc.checked.item_impl_fn_ids.get(&(idx, m_idx)) {
                         let link_name = &doc.checked.fn_sigs[fid].link_name;
                         if let Some(&sz) = frame_sizes.get(link_name)
-                            && let Some((fname, fsrc, local)) = doc.files.resolve(m.name_span)
+                            && let Some((fname, _, (el, ec))) =
+                                doc.files.resolve_zero_based_range(m.name_span)
                             && fname == uri
                         {
-                            let (el, ec) = offset_to_lsp_pos(fsrc, local.end as usize);
                             hints.push(inlay_hint(el, ec, &format!(" /* stack: {sz} B */"), 2));
                         }
                     }
@@ -1995,10 +2035,10 @@ fn collect_let_inlay_hints(
             } => {
                 let inferred = &doc.checked.expr_types[init.0 as usize];
                 if *inferred != Ty::Error
-                    && let Some((fname, fsrc, local)) = doc.files.resolve(*name_span)
+                    && let Some((fname, _, (el, ec))) =
+                        doc.files.resolve_zero_based_range(*name_span)
                     && fname == uri
                 {
-                    let (el, ec) = offset_to_lsp_pos(fsrc, local.end as usize);
                     let ty_label = format_ty_for_hint(doc, inferred);
                     hints.push(inlay_hint(el, ec, &format!(": {ty_label}"), 1));
                 }

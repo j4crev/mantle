@@ -1,74 +1,150 @@
 use crate::diag::Diagnostics;
 use crate::lexer::{TokenKind, lex};
 
-#[derive(Debug, Clone)]
-enum Piece {
-    Tok { kind: TokenKind, text: String },
-    LineComment(String),
-    BlockComment(String),
+#[derive(Debug, Clone, Copy)]
+enum Piece<'a> {
+    Tok { kind: TokenKind, text: &'a str },
+    LineComment(&'a str),
+    BlockComment(&'a str),
 }
 
 /// Formats a Mantle source file using canonical 4-space indentation, clean operator/punctuation
 /// spacing, comment preservation, and single trailing newline.
 /// Returns `Err` if the file has unrecoverable lexical errors (e.g. unterminated string/comment).
 pub fn format_source(src: &str) -> Result<String, String> {
-    let mut diags = Diagnostics::new();
-    let _ = lex(src, &mut diags);
-    if diags.has_errors() {
-        return Err(diags.render_all("<fmt>", src));
-    }
-
-    let lines_of_pieces = scan_lines(src);
-    let mut out = String::with_capacity(src.len() + 64);
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+    let mut out = String::with_capacity(len + 64);
+    let mut line_pieces: Vec<Piece<'_>> = Vec::with_capacity(32);
     let mut indent: usize = 0;
     let mut prev_blank = false;
+    let mut had_lex_error = false;
 
-    for raw_line in lines_of_pieces {
-        if raw_line.is_empty() {
+    loop {
+        line_pieces.clear();
+        while pos < len {
+            let b = bytes[pos];
+            if b == b'\n' {
+                pos += 1;
+                break;
+            }
+            if b == b' ' || b == b'\t' || b == b'\r' {
+                pos += 1;
+                continue;
+            }
+            // Line comment
+            if b == b'/' && pos + 1 < len && bytes[pos + 1] == b'/' {
+                let start = pos;
+                pos += 2;
+                while pos < len && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+                line_pieces.push(Piece::LineComment(src[start..pos].trim_end()));
+                continue;
+            }
+            // Block comment (may span lines)
+            if b == b'/' && pos + 1 < len && bytes[pos + 1] == b'*' {
+                let start = pos;
+                pos += 2;
+                let mut depth = 1usize;
+                while pos < len && depth > 0 {
+                    if pos + 1 < len && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
+                        depth += 1;
+                        pos += 2;
+                    } else if pos + 1 < len && bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
+                        depth -= 1;
+                        pos += 2;
+                    } else {
+                        pos += 1;
+                    }
+                }
+                if depth > 0 {
+                    had_lex_error = true;
+                    break;
+                }
+                line_pieces.push(Piece::BlockComment(&src[start..pos]));
+                continue;
+            }
+
+            // Single-pass zero-copy token scan & validation
+            let tok_start = pos;
+            let (tok_end, tok_err) = next_token_end(src, tok_start);
+            if tok_err {
+                had_lex_error = true;
+                break;
+            }
+            let tok_text = &src[tok_start..tok_end];
+            if let Some(kind) = classify_token(tok_text) {
+                line_pieces.push(Piece::Tok {
+                    kind,
+                    text: tok_text,
+                });
+            } else {
+                had_lex_error = true;
+                break;
+            }
+            pos = tok_end;
+        }
+
+        if had_lex_error {
+            let mut diags = Diagnostics::new();
+            let _ = lex(src, &mut diags);
+            if diags.has_errors() {
+                return Err(diags.render_all("<fmt>", src));
+            }
+            // Defensive fallback if `lex` accepted a sequence our fast scanner flagged.
+            had_lex_error = false;
+        }
+
+        if line_pieces.is_empty() {
             if !out.is_empty() && !prev_blank {
                 out.push('\n');
                 prev_blank = true;
             }
-            continue;
-        }
-        prev_blank = false;
+        } else {
+            prev_blank = false;
 
-        // Compute leading dedent if the line starts with closing delimiters `}`, `)`, `]`
-        let mut leading_closes = 0usize;
-        for p in &raw_line {
-            if matches!(
-                p,
-                Piece::Tok {
-                    kind: TokenKind::RBrace | TokenKind::RParen | TokenKind::RBracket,
-                    ..
-                }
-            ) {
-                leading_closes += 1;
-            } else {
-                break;
-            }
-        }
-        let line_indent = indent.saturating_sub(leading_closes);
-
-        for _ in 0..line_indent {
-            out.push_str("    ");
-        }
-        out.push_str(&format_line(&raw_line));
-        out.push('\n');
-
-        // Update delimiter nesting depth (`{...}`, `(...)`, `[...]`) for subsequent lines
-        let mut opens = 0usize;
-        let mut closes = 0usize;
-        for p in &raw_line {
-            if let Piece::Tok { kind, .. } = p {
-                match kind {
-                    TokenKind::LBrace | TokenKind::LParen | TokenKind::LBracket => opens += 1,
-                    TokenKind::RBrace | TokenKind::RParen | TokenKind::RBracket => closes += 1,
-                    _ => {}
+            // Compute leading dedent if the line starts with closing delimiters `}`, `)`, `]`
+            let mut leading_closes = 0usize;
+            for p in &line_pieces {
+                if matches!(
+                    p,
+                    Piece::Tok {
+                        kind: TokenKind::RBrace | TokenKind::RParen | TokenKind::RBracket,
+                        ..
+                    }
+                ) {
+                    leading_closes += 1;
+                } else {
+                    break;
                 }
             }
+            let line_indent = indent.saturating_sub(leading_closes);
+            for _ in 0..line_indent {
+                out.push_str("    ");
+            }
+            format_line_into(&line_pieces, &mut out);
+            out.push('\n');
+
+            // Update delimiter nesting depth (`{...}`, `(...)`, `[...]`) for subsequent lines
+            let mut opens = 0usize;
+            let mut closes = 0usize;
+            for p in &line_pieces {
+                if let Piece::Tok { kind, .. } = p {
+                    match kind {
+                        TokenKind::LBrace | TokenKind::LParen | TokenKind::LBracket => opens += 1,
+                        TokenKind::RBrace | TokenKind::RParen | TokenKind::RBracket => closes += 1,
+                        _ => {}
+                    }
+                }
+            }
+            indent = indent.saturating_add(opens).saturating_sub(closes);
         }
-        indent = indent.saturating_add(opens).saturating_sub(closes);
+
+        if pos >= len {
+            break;
+        }
     }
 
     // Trim any trailing blank lines while guaranteeing a single trailing newline for non-empty files.
@@ -79,71 +155,6 @@ pub fn format_source(src: &str) -> Result<String, String> {
         out.push('\n');
     }
     Ok(out)
-}
-
-/// Scans source into per-line token + comment lists (losslessly preserving comments and blank lines).
-fn scan_lines(src: &str) -> Vec<Vec<Piece>> {
-    let bytes = src.as_bytes();
-    let len = bytes.len();
-    let mut pos = 0usize;
-    let mut lines: Vec<Vec<Piece>> = vec![Vec::new()];
-
-    while pos < len {
-        let b = bytes[pos];
-        if b == b'\n' {
-            lines.push(Vec::new());
-            pos += 1;
-            continue;
-        }
-        if b == b' ' || b == b'\t' || b == b'\r' {
-            pos += 1;
-            continue;
-        }
-        // Line comment
-        if b == b'/' && pos + 1 < len && bytes[pos + 1] == b'/' {
-            let start = pos;
-            while pos < len && bytes[pos] != b'\n' {
-                pos += 1;
-            }
-            let text = src[start..pos].trim_end().to_owned();
-            lines.last_mut().unwrap().push(Piece::LineComment(text));
-            continue;
-        }
-        // Block comment (may span lines)
-        if b == b'/' && pos + 1 < len && bytes[pos + 1] == b'*' {
-            let start = pos;
-            pos += 2;
-            let mut depth = 1usize;
-            while pos < len && depth > 0 {
-                if pos + 1 < len && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
-                    depth += 1;
-                    pos += 2;
-                } else if pos + 1 < len && bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
-                    depth -= 1;
-                    pos += 2;
-                } else {
-                    pos += 1;
-                }
-            }
-            let text = src[start..pos].to_owned();
-            lines.last_mut().unwrap().push(Piece::BlockComment(text));
-            continue;
-        }
-
-        // Single-pass token classification (zero per-token lexer/Vec/Diagnostics allocations).
-        let tok_start = pos;
-        let tok_end = next_token_end(src, tok_start);
-        let tok_text = &src[tok_start..tok_end];
-        if let Some(kind) = classify_token(tok_text) {
-            lines.last_mut().unwrap().push(Piece::Tok {
-                kind,
-                text: tok_text.to_owned(),
-            });
-        }
-        pos = tok_end;
-    }
-
-    lines
 }
 
 fn classify_token(text: &str) -> Option<TokenKind> {
@@ -262,7 +273,7 @@ fn classify_token(text: &str) -> Option<TokenKind> {
     })
 }
 
-fn next_token_end(src: &str, start: usize) -> usize {
+fn next_token_end(src: &str, start: usize) -> (usize, bool) {
     let bytes = src.as_bytes();
     let len = bytes.len();
     let b = bytes[start];
@@ -273,14 +284,14 @@ fn next_token_end(src: &str, start: usize) -> usize {
         while p < len && (bytes[p].is_ascii_alphanumeric() || bytes[p] == b'_') {
             p += 1;
         }
-        return p;
+        return (p, false);
     }
     // Int or float literal
     if b.is_ascii_digit() {
         let mut p = start + 1;
         if b == b'0' && p < len && matches!(bytes[p], b'x' | b'X' | b'b' | b'B' | b'o' | b'O') {
             p += 1;
-            while p < len && (bytes[p].is_ascii_hexdigit() || bytes[p] == b'_') {
+            while p < len && (bytes[p].is_ascii_alphanumeric() || bytes[p] == b'_') {
                 p += 1;
             }
         } else {
@@ -306,9 +317,9 @@ fn next_token_end(src: &str, start: usize) -> usize {
                 }
             }
         }
-        return p;
+        return (p, false);
     }
-    // String or char literal
+    // String or char literal (must terminate before newline or EOF)
     if b == b'"' || b == b'\'' {
         let quote = b;
         let mut p = start + 1;
@@ -318,16 +329,19 @@ fn next_token_end(src: &str, start: usize) -> usize {
                 continue;
             }
             if bytes[p] == quote {
-                return p + 1;
+                return (p + 1, false);
+            }
+            if bytes[p] == b'\n' {
+                return (p, true);
             }
             p += 1;
         }
-        return len;
+        return (len, true);
     }
     // 3-char operators
     if start + 3 <= len {
         match &src[start..start + 3] {
-            "+%=" | "-%=" | "*%=" | "+|=" | "-|=" | "*|=" | "..=" => return start + 3,
+            "+%=" | "-%=" | "*%=" | "+|=" | "-|=" | "*|=" | "..=" => return (start + 3, false),
             _ => {}
         }
     }
@@ -336,50 +350,49 @@ fn next_token_end(src: &str, start: usize) -> usize {
         match &src[start..start + 2] {
             "::" | ".." | "->" | "=>" | "==" | "!=" | "<=" | ">=" | "<<" | ">>" | "&&" | "||"
             | "+=" | "-=" | "*=" | "&=" | "|=" | "^=" | "+%" | "-%" | "*%" | "+|" | "-|" | "*|" => {
-                return start + 2;
+                return (start + 2, false);
             }
             _ => {}
         }
     }
-    start + 1
+    (start + 1, false)
 }
 
-fn format_line(pieces: &[Piece]) -> String {
-    let mut out = String::new();
+fn format_line_into(pieces: &[Piece<'_>], out: &mut String) {
+    let line_start = out.len();
     let mut prev_tok: Option<(TokenKind, &str)> = None;
     let mut prev_prev_tok: Option<TokenKind> = None;
 
     for (idx, piece) in pieces.iter().enumerate() {
-        match piece {
+        match *piece {
             Piece::LineComment(c) => {
-                if !out.is_empty() {
+                if out.len() > line_start {
                     out.push(' ');
                 }
                 out.push_str(c);
             }
             Piece::BlockComment(c) => {
-                if !out.is_empty() {
+                if out.len() > line_start {
                     out.push(' ');
                 }
                 out.push_str(c);
             }
             Piece::Tok { kind, text } => {
-                let next_tok = pieces.get(idx + 1).and_then(|p| match p {
-                    Piece::Tok { kind, text } => Some((*kind, text.as_str())),
+                let next_tok = pieces.get(idx + 1).and_then(|p| match *p {
+                    Piece::Tok { kind, text } => Some((kind, text)),
                     _ => None,
                 });
                 if let Some((pk, pt)) = prev_tok
-                    && needs_space(prev_prev_tok, pk, pt, *kind, text, next_tok)
+                    && needs_space(prev_prev_tok, pk, pt, kind, text, next_tok)
                 {
                     out.push(' ');
                 }
                 out.push_str(text);
                 prev_prev_tok = prev_tok.map(|(k, _)| k);
-                prev_tok = Some((*kind, text.as_str()));
+                prev_tok = Some((kind, text));
             }
         }
     }
-    out
 }
 
 fn is_unary_context(prev_prev: Option<TokenKind>) -> bool {

@@ -3147,3 +3147,562 @@ fn e2e_tier3_cli_scaffold_clean_disasm_size_json_and_lsp_stack_hints() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_perf_optimizations_runtime_correctness_and_safety() {
+    use mantle::driver::{check_file_frontend_only, test_file_filtered};
+
+    let dir = temp_build_dir("perf_opts_e2e");
+
+    // 1. Word-width `[val; N]`, aligned + unaligned array copies, bounded static ring + critical,
+    //    unrolled `__mantle_reset` `.bss` zeroing, AND `--debug` + `!range` combined in QEMU!
+    let src_path = dir.join("perf_runtime.mantle");
+    fs::write(
+        &src_path,
+        r#"
+mmio Uart0 @ 0x1000_0000 {
+    thr: wo u8 @ 0x00,
+    lsr: ro u8 @ 0x05 { tx_empty: bit 5 },
+}
+mmio Power @ 0x0010_0000 {
+    finisher: wo u32 @ 0x00,
+}
+
+static RING_HEAD: AtomicUsize = 0;
+static mut CRIT_IDX: usize = 0;
+static mut RING_BUF: [u8; 64] = [0; 64];
+static mut BSS_LARGE: [u8; 4104] = [0; 4104]; // > 32 B and non-multiple of 32 B
+static mut SRC_BYTES: [u8; 67] = [0x33; 67];
+
+fn putc(c: u8) {
+    wait Uart0.lsr.tx_empty;
+    Uart0.thr = c;
+}
+
+fn puts(s: []const u8) {
+    for b in s { putc(b); }
+}
+
+fn check_word_ops(dyn_u: u8, dyn_s: i8) -> bool {
+    // Zero-init, non-zero const repeat, dynamic u8, dynamic negative i8, bool repeat
+    let z: [u8; 512] = [0; 512];
+    let p: [u8; 67] = [0x5A; 67];
+    let du: [u8; 35] = [dyn_u; 35];
+    let ds: [i8; 19] = [dyn_s; 19];
+    let bf: [bool; 17] = [true; 17];
+    let mut i: usize = 0;
+    while i < 512 {
+        if z[i] != 0 { return false; }
+        i +%= 1;
+    }
+    i = 0;
+    while i < 67 {
+        if p[i] != 0x5A { return false; }
+        i +%= 1;
+    }
+    i = 0;
+    while i < 35 {
+        if du[i] != dyn_u { return false; }
+        i +%= 1;
+    }
+    i = 0;
+    while i < 19 {
+        if ds[i] != dyn_s { return false; }
+        i +%= 1;
+    }
+    i = 0;
+    while i < 17 {
+        if !bf[i] { return false; }
+        i +%= 1;
+    }
+
+    // Direct aligned static -> local copy (67 bytes = 8 words + 3-byte tail)
+    SRC_BYTES[0] = 0x11;
+    SRC_BYTES[66] = 0x99;
+    let cp: [u8; 67] = SRC_BYTES;
+    if cp[0] != 0x11 || cp[1] != 0x33 || cp[65] != 0x33 || cp[66] != 0x99 {
+        return false;
+    }
+
+    // Deliberately unaligned pointer copy (offset +1 into buffer -> tests runtime alignment fallback!)
+    let mut raw: [u8; 48] = [0; 48];
+    i = 0;
+    while i < 48 {
+        raw[i] = (i +% 10) as u8;
+        i +%= 1;
+    }
+    let unaligned_ptr: *const [u8; 40] = ((&raw[0] as usize) +% 1) as *const [u8; 40];
+    let unaligned_cp: [u8; 40] = *unaligned_ptr;
+    i = 0;
+    while i < 40 {
+        if unaligned_cp[i] != ((i +% 11) as u8) { return false; }
+        i +%= 1;
+    }
+    return true;
+}
+
+@entry
+fn kmain() -> ! {
+    // Verify 4x-unrolled __mantle_reset zeroed all 4104 bytes of .bss (including tail)
+    let mut bss_ok: bool = true;
+    let mut k: usize = 0;
+    while k < 4104 {
+        if BSS_LARGE[k] != 0 { bss_ok = false; }
+        k +%= 1;
+    }
+
+    // Exercise bounded AtomicUsize + critical ring buffer + nested critical
+    let mut sum: u64 = 0;
+    let mut n: u64 = 0;
+    while n < 128 {
+        let h: usize = RING_HEAD.load();
+        RING_BUF[h] = (n & 0xff) as u8;
+        RING_HEAD.store((h +% 1) & 63);
+        critical {
+            critical {
+                sum +%= RING_BUF[CRIT_IDX] as u64;
+                CRIT_IDX = (CRIT_IDX +% 1) & 63;
+            }
+        }
+        n +%= 1;
+    }
+
+    let ops_ok: bool = check_word_ops(0xA5, -3);
+    if bss_ok && ops_ok && sum == 8128 {
+        puts("PERF_OK\n");
+    } else {
+        puts("PERF_FAIL\n");
+    }
+    Power.finisher = 0x5555;
+    loop { asm("wfi"); }
+}
+"#,
+    )
+    .unwrap();
+
+    // Build with `--debug` + `--opt 2` (verifies `!dbg` + `!range` coexist cleanly) and run in QEMU
+    let rv_opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O2,
+        debug_info: true,
+        build_dir: dir.join("build_rv_dbg"),
+        ..CompileOptions::default()
+    };
+    assert!(check_file_frontend_only(&src_path, &rv_opts).is_ok());
+    let built = build_file(&src_path, &rv_opts).expect("perf_runtime build failed");
+    let res = qemu::run_captured(&rv_opts.board, &built.elf_path, Duration::from_secs(10))
+        .expect("qemu run perf_runtime failed");
+    assert_eq!(res.exit_code, 0);
+    assert_eq!(res.stdout, "PERF_OK\n");
+
+    // 2. Cross-compile & ELF-audit word-width array ops across strict-alignment & Flash boards
+    //    (guarantees zero hidden `memset`/`memcpy`/`__aeabi_memcpy*` symbols!)
+    for (bname, opt) in [
+        ("arm-cortex-m4", OptLevel::Oz),
+        ("aarch64-qemu-virt", OptLevel::O2),
+        ("riscv32-esp32c3", OptLevel::O2),
+    ] {
+        let opts = CompileOptions {
+            board: BoardProfile::from_name(bname).unwrap(),
+            opt,
+            build_dir: dir.join(format!("build_{bname}")),
+            ..CompileOptions::default()
+        };
+        let b = build_file(&src_path, &opts)
+            .unwrap_or_else(|e| panic!("word-width cross-build failed on {bname}:\n{e}"));
+        assert!(b.audit.text_bytes > 0);
+    }
+
+    // Strict-alignment ARMv6-M (Cortex-M0+, no hardware atomics): verify word-width init/copy
+    // + runtime unaligned pointer fallback compiles cleanly with zero runtime library calls.
+    let m0_path = dir.join("m0_word_ops.mantle");
+    fs::write(
+        &m0_path,
+        r#"
+static mut SRC: [u8; 67] = [0x33; 67];
+static mut BSS: [u8; 512] = [0; 512];
+
+@entry
+fn kmain() -> ! {
+    let z: [u8; 67] = [0; 67];
+    let p: [u8; 35] = [0x5A; 35];
+    let cp: [u8; 67] = SRC;
+    let unaligned_ptr: *const [u8; 40] = ((&cp[0] as usize) +% 1) as *const [u8; 40];
+    let ucp: [u8; 40] = *unaligned_ptr;
+    BSS[0] = z[0] +% p[0] +% ucp[0];
+    loop { asm("wfi"); }
+}
+"#,
+    )
+    .unwrap();
+    for (label, opt) in [("m0_o2", OptLevel::O2), ("m0_oz", OptLevel::Oz)] {
+        let opts = CompileOptions {
+            board: BoardProfile::arm_cortex_m0plus(),
+            opt,
+            build_dir: dir.join(format!("build_{label}")),
+            ..CompileOptions::default()
+        };
+        let b = build_file(&m0_path, &opts)
+            .unwrap_or_else(|e| panic!("strict-alignment Cortex-M0+ build failed ({label}):\n{e}"));
+        assert!(b.audit.text_bytes > 0);
+    }
+
+    // 3. Safety regression: escaped/unbounded static MUST still trap on OOB in `mantle test`!
+    //    Also tests `mantle test` incremental build cache hit & filter invalidation!
+    let trap_path = dir.join("bounds_safety.mantle");
+    fs::write(
+        &trap_path,
+        r#"
+static mut ESCAPED_IDX: usize = 0;
+static mut SMALL_BUF: [u8; 8] = [0; 8];
+
+@test
+fn test_in_bounds_ok() {
+    SMALL_BUF[7] = 42;
+    assert_eq(SMALL_BUF[7], 42);
+}
+
+@test(should_trap)
+fn test_escaped_static_oob_still_traps() {
+    let p: *usize = &mut ESCAPED_IDX;
+    *p = 10;
+    let _ = SMALL_BUF[ESCAPED_IDX];
+}
+"#,
+    )
+    .unwrap();
+    let test_opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("build_test_cache"),
+        ..CompileOptions::default()
+    };
+    let rep1 = test_file_filtered(&trap_path, &test_opts, None).expect("first test run failed");
+    assert_eq!(rep1.passed, 2);
+    assert_eq!(rep1.failed, 0);
+    let elf_p = test_opts.build_dir.join("bounds_safety_test.elf");
+    let hash_p = test_opts.build_dir.join("bounds_safety_test.mantle.hash");
+    assert!(hash_p.is_file(), "expected test incremental hash cache");
+    let mtime1 = fs::metadata(&elf_p).unwrap().modified().unwrap();
+
+    // Second identical run must hit cache (ELF mtime unchanged!)
+    let rep2 = test_file_filtered(&trap_path, &test_opts, None).expect("cached test run failed");
+    assert_eq!(rep2.passed, 2);
+    assert_eq!(rep2.failed, 0);
+    let mtime2 = fs::metadata(&elf_p).unwrap().modified().unwrap();
+    assert_eq!(mtime1, mtime2, "expected cached test ELF not to be rebuilt");
+
+    // Different `--filter` invalidates cache and runs only the matching test
+    let rep3 = test_file_filtered(&trap_path, &test_opts, Some("in_bounds"))
+        .expect("filtered test run failed");
+    assert_eq!(rep3.passed, 1);
+    assert_eq!(rep3.failed, 0);
+
+    // 4. Layout regression: RV64 `hello_uart` `.text` is no longer bloated to 2048 B,
+    //    while AArch64 `@irq` `__mantle_aarch64_vectors` stays 2048-byte aligned!
+    let hello_built = build_file(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/hello_uart.mantle"),
+        &CompileOptions {
+            board: BoardProfile::riscv64_qemu_virt(),
+            opt: OptLevel::O2,
+            build_dir: dir.join("build_hello_sz"),
+            ..CompileOptions::default()
+        },
+    )
+    .expect("hello_uart build failed");
+    assert!(
+        hello_built.audit.text_bytes <= 128,
+        "RV64 hello_uart .text unexpectedly bloated to {} B",
+        hello_built.audit.text_bytes
+    );
+
+    let aa64_path = dir.join("aa64_align.mantle");
+    fs::write(
+        &aa64_path,
+        r#"
+static TICKS: AtomicU64 = 0;
+@irq(vector = "irq")
+fn on_irq() { let _ = TICKS.add(1); }
+@entry
+fn kmain() -> ! { wait TICKS.load() > 0; loop { asm("wfi"); } }
+"#,
+    )
+    .unwrap();
+    let aa64_built = build_file(
+        &aa64_path,
+        &CompileOptions {
+            board: BoardProfile::aarch64_qemu_virt(),
+            opt: OptLevel::O2,
+            build_dir: dir.join("build_aa64_align"),
+            ..CompileOptions::default()
+        },
+    )
+    .expect("aa64 align build failed");
+    let elf_bytes = fs::read(&aa64_built.elf_path).unwrap();
+    let vec_addr = find_elf64_symbol_addr(&elf_bytes, "__mantle_aarch64_vectors")
+        .expect("__mantle_aarch64_vectors missing from AArch64 ELF");
+    assert_eq!(
+        vec_addr % 2048,
+        0,
+        "AArch64 VBAR_EL1 vector table at 0x{vec_addr:x} is not 2048-byte aligned"
+    );
+
+    // 5. Code-size & stack-size regressions (noreturn `-> !`, compact reset, closed-world elision)
+    let blinky_built = build_file(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/cortex_m4_blinky.mantle"),
+        &CompileOptions {
+            board: BoardProfile::arm_cortex_m4(),
+            opt: OptLevel::Oz,
+            build_dir: dir.join("build_blinky_sz"),
+            ..CompileOptions::default()
+        },
+    )
+    .expect("cortex_m4_blinky Oz build failed");
+    assert!(
+        blinky_built.audit.text_bytes <= 260,
+        "cortex_m4_blinky Oz .text regressed to {} B",
+        blinky_built.audit.text_bytes
+    );
+    match blinky_built.audit.stack {
+        mantle::stack_audit::StackUsage::Bounded { main_bytes, .. } => assert_eq!(
+            main_bytes, 0,
+            "noreturn kmain on Cortex-M4 should use 0 B main stack"
+        ),
+        other => panic!("expected bounded stack, got {other:?}"),
+    }
+
+    let aa64_uart_built = build_file(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/aarch64_uart.mantle"),
+        &CompileOptions {
+            board: BoardProfile::aarch64_qemu_virt(),
+            opt: OptLevel::O2,
+            build_dir: dir.join("build_aa64_uart_sz"),
+            ..CompileOptions::default()
+        },
+    )
+    .expect("aarch64_uart O2 build failed");
+    assert!(
+        aa64_uart_built.audit.text_bytes <= 184,
+        "aarch64_uart O2 .text regressed to {} B",
+        aa64_uart_built.audit.text_bytes
+    );
+
+    // 6. Cache-key isolation regression: `-o custom.elf` must NOT poison default `.mantle/build/{stem}.elf`
+    let shared_bdir = dir.join("shared_cache");
+    let custom_out = dir.join("custom_hello.elf");
+    let hello_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/hello_uart.mantle");
+    let b_custom = build_file(
+        &hello_src,
+        &CompileOptions {
+            board: BoardProfile::riscv64_qemu_virt(),
+            opt: OptLevel::O2,
+            output: Some(custom_out.clone()),
+            build_dir: shared_bdir.clone(),
+            ..CompileOptions::default()
+        },
+    )
+    .expect("custom -o build failed");
+    assert_eq!(b_custom.elf_path, custom_out);
+    let default_elf = shared_bdir.join("hello_uart.elf");
+    fs::write(&default_elf, b"stale_placeholder").unwrap();
+    let b_default = build_file(
+        &hello_src,
+        &CompileOptions {
+            board: BoardProfile::riscv64_qemu_virt(),
+            opt: OptLevel::O2,
+            output: None,
+            build_dir: shared_bdir.clone(),
+            ..CompileOptions::default()
+        },
+    )
+    .expect("default build after -o must rebuild instead of reading stale placeholder");
+    assert_eq!(b_default.elf_path, default_elf);
+    assert!(b_default.audit.text_bytes <= 128);
+
+    // 7. Pass-2 runtime correctness & safety in QEMU + Cortex-M0+ strict alignment:
+    //    - Embedded `[0; 512]` / `[val; 35]` inside `@repr(C)` struct (word-width) & `@packed` struct (byte-safe)
+    //    - Pointer-based `[val; 40]` with deliberately unaligned +1 pointer (runtime fallback!)
+    //    - Unrolled small tagged-enum copy + safe constant div/rem + expanded SSA `CheckedArith` & `critical`
+    let p2_path = dir.join("pass2_rt.mantle");
+    fs::write(
+        &p2_path,
+        r#"
+mmio Uart0 @ 0x1000_0000 { thr: wo u8 @ 0x00, lsr: ro u8 @ 0x05 { tx_empty: bit 5 } }
+mmio Power @ 0x0010_0000 { finisher: wo u32 @ 0x00 }
+
+@repr(C)
+struct Packet { hdr: u64, payload: [u8; 67] }
+@packed
+struct PackedPkt { tag: u8, payload: [u8; 19] }
+enum Ev { None, Val(u32), Pair(u32) }
+
+static mut SRC_PKT: Packet = Packet { hdr: 99, payload: [0x44; 67] };
+static mut CRIT_SUM: u32 = 0;
+
+fn unused_dead_fn(a: u32) -> u32 { return a + 1; }
+fn putc(c: u8) { wait Uart0.lsr.tx_empty; Uart0.thr = c; }
+fn puts(s: []const u8) { for b in s { putc(b); } }
+
+fn check_pass2(seed: u8, div_in: u32) -> bool {
+    // Embedded aligned struct repeat init + copy
+    let p: Packet = Packet { hdr: 7, payload: [seed; 67] };
+    if p.hdr != 7 || p.payload[0] != seed || p.payload[66] != seed { return false; }
+    let cp: Packet = SRC_PKT;
+    if cp.hdr != 99 || cp.payload[0] != 0x44 || cp.payload[66] != 0x44 { return false; }
+
+    // @packed struct embedded repeat init (must stay byte-safe)
+    let pp: PackedPkt = PackedPkt { tag: 3, payload: [0x77; 19] };
+    if pp.tag != 3 || pp.payload[0] != 0x77 || pp.payload[18] != 0x77 { return false; }
+
+    // Unaligned pointer-based ArrayRepeat (>= 4 words -> exercises runtime alignment fallback!)
+    let mut raw: [u8; 48] = [0xEE; 48];
+    let uptr: *mut [u8; 40] = ((&mut raw[0] as usize) +% 1) as *mut [u8; 40];
+    *uptr = [0x3C; 40];
+    if raw[0] != 0xEE || raw[1] != 0x3C || raw[40] != 0x3C || raw[41] != 0xEE { return false; }
+
+    // Small tagged-enum copy + constant div/rem + checked add with SSA params
+    let e1: Ev = Ev::Val(div_in);
+    let e2: Ev = e1;
+    let q: u32 = match e2 {
+        Ev::None => 0,
+        Ev::Val(v) => (v / 10) + (v % 10),
+        Ev::Pair(v) => v,
+    };
+    if q != 17 { return false; } // 125 / 10 + 125 % 10 = 12 + 5 = 17
+
+    critical {
+        CRIT_SUM = CRIT_SUM + q;
+    }
+    return CRIT_SUM == 17;
+}
+
+@entry
+fn kmain() -> ! {
+    if check_pass2(0x5A, 125) {
+        puts("PASS2_OK\n");
+    } else {
+        puts("PASS2_FAIL\n");
+    }
+    Power.finisher = 0x5555;
+    loop { asm("wfi"); }
+}
+"#,
+    )
+    .unwrap();
+    let p2_rv_opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O2,
+        debug_info: true,
+        build_dir: dir.join("build_p2_rv"),
+        ..CompileOptions::default()
+    };
+    let p2_built = build_file(&p2_path, &p2_rv_opts).expect("pass2_rt RV64 build failed");
+    let p2_res = qemu::run_captured(
+        &p2_rv_opts.board,
+        &p2_built.elf_path,
+        Duration::from_secs(10),
+    )
+    .expect("pass2_rt QEMU run failed");
+    assert_eq!(p2_res.exit_code, 0);
+    assert_eq!(p2_res.stdout, "PASS2_OK\n");
+
+    // Verify Cortex-M0+ strict-alignment cross-build of pointer/struct ArrayRepeat (zero runtime calls)
+    let p2_m0_built = build_file(
+        &p2_path,
+        &CompileOptions {
+            board: BoardProfile::arm_cortex_m0plus(),
+            opt: OptLevel::Oz,
+            build_dir: dir.join("build_p2_m0"),
+            ..CompileOptions::default()
+        },
+    )
+    .expect("pass2_rt Cortex-M0+ build failed");
+    assert!(p2_m0_built.audit.text_bytes > 0);
+
+    // Verify signed `INT_MIN / -1` still traps in `mantle test`!
+    let sdiv_path = dir.join("sdiv_trap.mantle");
+    fs::write(
+        &sdiv_path,
+        r#"
+fn do_div(a: i64, b: i64) -> i64 { return a / b; }
+@test
+fn test_const_div_ok() {
+    let x: i64 = -42;
+    assert_eq(x / 7, -6);
+}
+@test(should_trap)
+fn test_signed_min_div_neg1_traps() {
+    let min_val: i64 = (-9223372036854775807 as i64) -% 1;
+    let _ = do_div(min_val, -1);
+}
+@test(should_trap)
+fn test_const_signed_min_div_neg1_traps() {
+    let min_val: i64 = (-9223372036854775807 as i64) -% 1;
+    let _ = min_val / -1;
+}
+"#,
+    )
+    .unwrap();
+    let sdiv_rep = test_file_filtered(
+        &sdiv_path,
+        &CompileOptions {
+            board: BoardProfile::riscv64_qemu_virt(),
+            opt: OptLevel::O2,
+            build_dir: dir.join("build_sdiv_test"),
+            ..CompileOptions::default()
+        },
+        None,
+    )
+    .expect("sdiv trap test failed");
+    assert_eq!(sdiv_rep.passed, 3);
+    assert_eq!(sdiv_rep.failed, 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn find_elf64_symbol_addr(data: &[u8], target_name: &str) -> Option<u64> {
+    let r16 = |o: usize| u16::from_le_bytes([data[o], data[o + 1]]);
+    let r32 = |o: usize| u32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
+    let r64 = |o: usize| {
+        u64::from_le_bytes([
+            data[o],
+            data[o + 1],
+            data[o + 2],
+            data[o + 3],
+            data[o + 4],
+            data[o + 5],
+            data[o + 6],
+            data[o + 7],
+        ])
+    };
+    let e_shoff = r64(40) as usize;
+    let e_shentsize = r16(58) as usize;
+    let e_shnum = r16(60) as usize;
+    for i in 0..e_shnum {
+        let sh = e_shoff + i * e_shentsize;
+        if r32(sh + 4) != 2 {
+            continue; // SHT_SYMTAB
+        }
+        let sh_off = r64(sh + 24) as usize;
+        let sh_size = r64(sh + 32) as usize;
+        let str_idx = r32(sh + 40) as usize;
+        let entsize = r64(sh + 56) as usize;
+        let str_sh = e_shoff + str_idx * e_shentsize;
+        let str_off = r64(str_sh + 24) as usize;
+        let str_size = r64(str_sh + 32) as usize;
+        let strtab = &data[str_off..str_off + str_size];
+        for s in 0..(sh_size / entsize) {
+            let sym = sh_off + s * entsize;
+            let name_off = r32(sym) as usize;
+            let end = strtab[name_off..]
+                .iter()
+                .position(|&b| b == 0)
+                .map(|p| name_off + p)
+                .unwrap_or(strtab.len());
+            if &strtab[name_off..end] == target_name.as_bytes() {
+                return Some(r64(sym + 8));
+            }
+        }
+    }
+    None
+}

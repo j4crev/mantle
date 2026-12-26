@@ -68,12 +68,24 @@ impl Diagnostic {
     }
 
     pub fn render(&self, filename: &str, src: &str) -> String {
+        let (line, col, line_start, line_end) = line_col(src, self.span.start as usize);
+        self.render_with_loc(filename, src, line, col, line_start, line_end)
+    }
+
+    fn render_with_loc(
+        &self,
+        filename: &str,
+        src: &str,
+        line: usize,
+        col: usize,
+        line_start: usize,
+        line_end: usize,
+    ) -> String {
         let mut out = String::new();
         let sev = match self.severity {
             Severity::Error => "error",
             Severity::Warning => "warning",
         };
-        let (line, col, line_start, line_end) = line_col(src, self.span.start as usize);
         out.push_str(&format!(
             "{sev}[{}]: {}\n  --> {}:{}:{}\n",
             self.code, self.message, filename, line, col
@@ -154,10 +166,19 @@ impl Diagnostics {
     pub fn render_all_with_files(&self, files: &FileMap) -> String {
         let mut out = String::new();
         for diag in &self.items {
-            if let Some((name, src, local_span)) = files.resolve(diag.span) {
+            if let Some((entry, local_span)) = files.resolve_entry(diag.span) {
                 let mut local = diag.clone();
                 local.span = local_span;
-                out.push_str(&local.render(name, src));
+                let (line, col, line_start, line_end) =
+                    entry.line_col_one_based(local_span.start as usize);
+                out.push_str(&local.render_with_loc(
+                    &entry.name,
+                    &entry.src,
+                    line,
+                    col,
+                    line_start,
+                    line_end,
+                ));
             } else {
                 out.push_str(&format!("error[{}]: {}\n", diag.code, diag.message));
             }
@@ -165,6 +186,9 @@ impl Diagnostics {
         out
     }
 }
+
+/// 0-based `(file_name, (start_line, start_col), (end_line, end_col))` range.
+pub type ZeroBasedFileRange<'a> = (&'a str, (usize, usize), (usize, usize));
 
 /// Maps concatenated global `Span` byte offsets back to per-file names and local spans.
 #[derive(Debug, Default)]
@@ -178,6 +202,47 @@ struct FileEntry {
     name: String,
     src: String,
     base: u32,
+    line_starts: Vec<u32>,
+}
+
+impl FileEntry {
+    fn offset_to_line_col_zero(&self, offset: usize) -> (usize, usize) {
+        offset_to_line_col_indexed(&self.line_starts, self.src.len(), offset)
+    }
+
+    fn line_col_one_based(&self, offset: usize) -> (usize, usize, usize, usize) {
+        let clamped = offset.min(self.src.len());
+        let line_idx = self
+            .line_starts
+            .partition_point(|&s| (s as usize) <= clamped)
+            .saturating_sub(1);
+        let line_start = self.line_starts[line_idx] as usize;
+        let raw_end = if line_idx + 1 < self.line_starts.len() {
+            (self.line_starts[line_idx + 1] as usize).saturating_sub(1)
+        } else {
+            self.src.len()
+        };
+        let line_end = if raw_end > line_start && self.src.as_bytes()[raw_end - 1] == b'\r' {
+            raw_end - 1
+        } else {
+            raw_end
+        };
+        (line_idx + 1, clamped - line_start + 1, line_start, line_end)
+    }
+}
+
+/// Converts a byte offset into a 0-based `(line, col)` using a precomputed `line_starts` index (`O(log L)`).
+pub fn offset_to_line_col_indexed(
+    line_starts: &[u32],
+    src_len: usize,
+    offset: usize,
+) -> (usize, usize) {
+    let clamped = offset.min(src_len);
+    let line_idx = line_starts
+        .partition_point(|&s| (s as usize) <= clamped)
+        .saturating_sub(1);
+    let line_start = line_starts.get(line_idx).copied().unwrap_or(0) as usize;
+    (line_idx, clamped - line_start)
 }
 
 impl FileMap {
@@ -191,29 +256,52 @@ impl FileMap {
             .next_offset
             .saturating_add(src.len() as u32)
             .saturating_add(1);
+        let mut line_starts = vec![0u32];
+        for (i, b) in src.bytes().enumerate() {
+            if b == b'\n' {
+                line_starts.push((i + 1) as u32);
+            }
+        }
         self.files.push(FileEntry {
             name: name.into(),
             src,
             base,
+            line_starts,
         });
         base
     }
 
-    pub fn resolve(&self, span: Span) -> Option<(&str, &str, Span)> {
-        for f in self.files.iter().rev() {
-            if span.start >= f.base {
-                let local_start = span.start - f.base;
-                let local_end = span.end.saturating_sub(f.base);
-                return Some((&f.name, &f.src, Span::new(local_start, local_end)));
-            }
+    fn resolve_entry(&self, span: Span) -> Option<(&FileEntry, Span)> {
+        if self.files.is_empty() {
+            return None;
         }
-        None
+        let idx = self
+            .files
+            .partition_point(|f| f.base <= span.start)
+            .checked_sub(1)?;
+        let f = &self.files[idx];
+        let local_start = span.start - f.base;
+        let local_end = span.end.saturating_sub(f.base);
+        Some((f, Span::new(local_start, local_end)))
+    }
+
+    pub fn resolve(&self, span: Span) -> Option<(&str, &str, Span)> {
+        let (f, local) = self.resolve_entry(span)?;
+        Some((&f.name, &f.src, local))
     }
 
     pub fn resolve_line_col(&self, span: Span) -> Option<(&str, usize, usize)> {
-        let (name, src, local) = self.resolve(span)?;
-        let (line, col, _, _) = line_col(src, local.start as usize);
-        Some((name, line, col))
+        let (f, local) = self.resolve_entry(span)?;
+        let (line0, col0) = f.offset_to_line_col_zero(local.start as usize);
+        Some((&f.name, line0 + 1, col0 + 1))
+    }
+
+    /// Resolves `span` to `(file_name, (start_line0, start_col0), (end_line0, end_col0))` in `O(log L)`.
+    pub fn resolve_zero_based_range(&self, span: Span) -> Option<ZeroBasedFileRange<'_>> {
+        let (f, local) = self.resolve_entry(span)?;
+        let start = f.offset_to_line_col_zero(local.start as usize);
+        let end = f.offset_to_line_col_zero(local.end as usize);
+        Some((&f.name, start, end))
     }
 
     pub fn primary_filename(&self) -> Option<&str> {
@@ -224,6 +312,17 @@ impl FileMap {
         self.files
             .iter()
             .map(|f| (f.name.as_str(), f.src.as_str(), f.base))
+    }
+
+    pub fn iter_files_with_lines(&self) -> impl Iterator<Item = (&str, &str, &[u32], u32)> {
+        self.files.iter().map(|f| {
+            (
+                f.name.as_str(),
+                f.src.as_str(),
+                f.line_starts.as_slice(),
+                f.base,
+            )
+        })
     }
 }
 

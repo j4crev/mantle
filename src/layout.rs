@@ -435,7 +435,6 @@ SECTIONS {{
         KEEP(*(.text.entry))
         KEEP(*(.text.irq))
         *(.text .text.*)
-        . = ALIGN(2048);
         KEEP(*(.text.vectors))
         __text_end = .;
     }} > RAM

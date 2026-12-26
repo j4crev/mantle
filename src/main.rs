@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use std::process;
 
 use mantle::driver::{
-    CompileOptions, OptLevel, build_file, check_file_with_options, disasm_elf, test_file_filtered,
+    CompileOptions, OptLevel, build_file, check_file_frontend_only, check_file_with_options,
+    disasm_elf, test_file_filtered,
 };
 use mantle::fmt::format_source;
 use mantle::layout::BoardProfile;
@@ -291,18 +292,30 @@ fn main() {
     }
 
     match cmd {
-        "check" => match check_file_with_options(&file, &opts) {
-            Ok(out) => {
-                if opts.emit_ll {
-                    println!("{}", out.llvm_ir);
+        "check" => {
+            if opts.emit_ll {
+                match check_file_with_options(&file, &opts) {
+                    Ok(out) => {
+                        println!("{}", out.llvm_ir);
+                        eprintln!("ok: '{}' passed all Mantle checks", file.display());
+                    }
+                    Err(err) => {
+                        eprint!("{err}");
+                        process::exit(1);
+                    }
                 }
-                eprintln!("ok: '{}' passed all Mantle checks", file.display());
+            } else {
+                match check_file_frontend_only(&file, &opts) {
+                    Ok(_) => {
+                        eprintln!("ok: '{}' passed all Mantle checks", file.display());
+                    }
+                    Err(err) => {
+                        eprint!("{err}");
+                        process::exit(1);
+                    }
+                }
             }
-            Err(err) => {
-                eprint!("{err}");
-                process::exit(1);
-            }
-        },
+        }
         "build" => match build_file(&file, &opts) {
             Ok(out) => {
                 let stack_summary = match &out.audit.stack {

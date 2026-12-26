@@ -58,28 +58,33 @@ mantle run examples/hello_uart.mantle
 
 ## Measured Benchmarks (`cargo bench`)
 
-Reproducible zero-dependency benchmarks live in [benches/bench.rs](benches/bench.rs) (`cargo bench`, or `cargo bench -- --suite compile|size|runtime`). Measured on `riscv64-qemu-virt` & `arm-cortex-m4` (`clang 19.1.7`, `ld.lld 23.1.5`, QEMU `9.2.4` with `-icount shift=0` for exact retired instruction counts):
+Reproducible zero-dependency benchmarks live in [benches/bench.rs](benches/bench.rs) (`cargo bench`, or `cargo bench --bench bench -- --suite compile|size|runtime`). Measured on `riscv64-qemu-virt` & `arm-cortex-m4` (`clang 19.1.7`, `ld.lld 23.1.5`, QEMU `9.2.4` with `-icount shift=0` for exact retired instruction counts):
 
 ### Compiler & Developer Loop
 
 | Metric | Measured |
 | :--- | ---: |
-| `hello_uart` frontend + MIR + `.ll` emit | **0.18 ms** (`66 ms` cold build, **0.25 ms** cached rebuild) |
-| `hello_uart` edit → QEMU boot (`mantle run --opt 2`) | **112 ms** cold / **46.5 ms** cached (`72 B` `.text`, `0 B` stack) |
-| Frontend & editor scaling (`5,514 LOC` synthetic firmware) | **~400–455 kLOC/s** (`4.6 ms` LSP open, **5 µs** cached hover, `5.4 ms` fmt) |
-| `mantle svd` (200 registers, 57 KB XML) | **1.0 ms** (`59 MB/s`) |
+| `hello_uart` frontend + MIR + `.ll` emit | **0.20 ms** (`61 ms` cold build, **0.26 ms** cached rebuild) |
+| `hello_uart` edit → QEMU boot (`mantle run --opt 2`) | **86.6 ms** cold / **30.9 ms** cached (`72 B` `.text`, `0 B` stack) |
+| `timer_scheduler` headless tests (`mantle test`) | **107.0 ms** cold / **31.4 ms** cached |
+| Frontend & editor scaling (`5,514 LOC` synthetic firmware) | **1.3–1.5 MLOC/s** `check` (`3.7–4.3 ms`), **8.0 ms** `FE+IR+dbg`, **1.01 ms** `fmt` (`5.5 MLOC/s`), `3.9 ms` LSP `json+open`, `2.68 ms` `semTok`, `415 µs` inlay hints, **5 µs** cached hover |
+| 500-fn HAL firmware cold build (`5,514 LOC`) | **63.3 ms** (`-O0`) / **69.2 ms** (`-O2`) |
+| `mantle svd` (200 registers, 57 KB XML) | **0.47 ms** (**124 MB/s**) |
 
 ### Mantle vs. Freestanding C (Same `clang -O2`/`-Oz` + `ld.lld` Backend, QEMU `minstret`)
 
 | Benchmark | Mantle `.text` / `minstret` | C `.text` / `minstret` | Ratio / Delta |
 | :--- | ---: | ---: | ---: |
 | `hello_uart` (`riscv64`, `-O2` / `-Oz`) | `72 B` / `74 B` (`0 B` stack) | `72 B` / `74 B` (`0 B` stack) | **+0 B / +0 B** |
-| `crc32` code size (`riscv64`, `-O2`, checked math) | `184 B` (`0 B` stack) | `184 B` (`0 B` stack) | **+0 B** |
+| `crc32` code size (`riscv64 -O2` / `cortex-m4 -Oz`) | `184 B` / `176 B` (`0 B` stack) | `184 B` / `212 B` (`8 B` stack) | **+0 B / -36 B** |
 | CRC32 4 KiB (`minstret`, checked math) | `180,228` | `180,235` | **1.00x** |
 | Ring buffer 1k (`AtomicUsize`, `minstret`) | `19,466` | `19,470` | **1.00x** |
+| Ring buffer 1k (`critical` IRQ mask, `minstret`) | `17,414` | `17,420` | **1.00x** |
 | FSM `match` / `switch` 2 KiB (`minstret`) | `16,389` | `16,394` | **1.00x** |
 | Volatile DMA ring + 1 KiB slice (`minstret`) | `4,108` | `4,112` | **1.00x** |
-| Ring buffer 1k `critical` IRQ mask (`minstret`) | `18,438` | `17,420` | **1.06x** |
+| Stack buffer zero-init `[0; 512]` (16×, `minstret`) | `3,252` | `3,258` | **1.00x** |
+| Array copy `[u8; 256]` (16×, `minstret`) | `2,741` | `2,748` | **1.00x** |
+| Struct embedded `[0; 512]` (16×, `minstret`) | `3,269` | `3,274` | **1.00x** |
 
 ## Prerequisites & Building
 

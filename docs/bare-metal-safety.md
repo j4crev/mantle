@@ -47,7 +47,7 @@ In Mantle, writing a bitfield on a `w1c` register (`Irq.status.tx_done = true;`)
 - **`E0604` (No escaping shared pointers from `critical`):** Pointers or slices to IRQ-shared statics cannot escape a `critical { ... }` block via `return` or assignment to an outer variable.
 - **`E0605` / `E0606` (Atomic hygiene):** `AtomicU64` is rejected on 32-bit targets (`arm-cortex-m4`) to prevent hidden `__atomic_*_8` libcalls, and atomic statics use `static` rather than `static mut`.
 - **`E0091` / `E0092` (Exhaustive `match`):** Missing enum variants or uncovered cases and unreachable/duplicate patterns are compile errors.
-- **`E0302` (`@entry`):** At most one `@entry` per program; must take zero parameters and return `!`. Non-naked `@entry` automatically generates a target-native `__mantle_reset` trampoline in `.text.entry` (setting `sp`, copying `.data` from Flash if present, zeroing `.bss` via byte loops with zero hidden `memcpy`/`memset`, and branching to the entry function); combining `@entry` + `@naked` gives full manual control.
+- **`E0302` (`@entry`):** At most one `@entry` per program; must take zero parameters and return `!`. Non-naked `@entry` automatically generates a target-native `__mantle_reset` trampoline in `.text.entry` (setting `sp`, copying `.data` from Flash if present, zeroing `.bss` via explicit word-width/tail assembly loops with zero hidden `memcpy`/`memset`, and branching to the entry function); combining `@entry` + `@naked` gives full manual control.
 - **`E0303` (Effect propagation):**
   - `@irq` and `@irq_safe` imply `@no_fp` and `@no_alloc`.
   - An `@irq` or `@irq_safe` function may only call `@irq_safe` functions.

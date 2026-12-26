@@ -1065,7 +1065,7 @@ fn kmain() -> ! {
 "#,
     );
     assert!(ir.contains("csrrci $0, mstatus, 8"));
-    assert!(ir.contains("csrs mstatus, $0"));
+    assert!(ir.contains("csrw mstatus, $0"));
 
     // 3. Helper called ONLY from inside `critical` passes
     check_ok(
@@ -3451,4 +3451,828 @@ fn kmain() -> ! {
     ] {
         assert!(repo.get(key).is_some(), "missing TextMate repo '{key}'");
     }
+}
+
+#[test]
+fn perf_static_range_analysis_and_safety_guards() {
+    use mantle::codegen_llvm::emit_llvm_ir;
+    use mantle::diag::FileMap;
+    use mantle::driver::{check_file_with_debug, check_source};
+    use mantle::layout::BoardProfile;
+
+    let rv = BoardProfile::riscv64_qemu_virt();
+
+    // 1. Positive: closed-world bounded AtomicUsize + static mut emit `internal` + `!range`
+    let bounded_src = r#"
+static HEAD: AtomicUsize = 0;
+static mut IDX: usize = 0;
+static mut BUF: [u8; 64] = [0; 64];
+
+@entry
+fn kmain() -> ! {
+    let h: usize = HEAD.load();
+    BUF[h] = 1;
+    HEAD.store((h +% 1) & 63);
+    critical {
+        let i: usize = IDX;
+        BUF[i] = 2;
+        IDX = (i +% 1) % 32;
+    }
+    loop { asm("wfi"); }
+}
+"#;
+    let out = check_source("bounded.mantle", bounded_src, &rv).expect("bounded check");
+    assert!(
+        out.llvm_ir.contains("@HEAD = internal global i64"),
+        "expected internal linkage on HEAD:\n{}",
+        out.llvm_ir
+    );
+    assert!(
+        out.llvm_ir.contains("@IDX = internal global i64"),
+        "expected internal linkage on IDX:\n{}",
+        out.llvm_ir
+    );
+    assert!(
+        out.llvm_ir.contains("!{i64 0, i64 64}"),
+        "expected !range [0, 64) for HEAD:\n{}",
+        out.llvm_ir
+    );
+    assert!(
+        out.llvm_ir.contains("!{i64 0, i64 32}"),
+        "expected !range [0, 32) for IDX:\n{}",
+        out.llvm_ir
+    );
+    assert!(
+        out.llvm_ir
+            .contains("load atomic i64, ptr @HEAD acquire, align 8, !range !"),
+        "expected !range attached to atomic load:\n{}",
+        out.llvm_ir
+    );
+    assert!(
+        out.llvm_ir.contains("load i64, ptr @IDX, !range !"),
+        "expected !range attached to static load:\n{}",
+        out.llvm_ir
+    );
+
+    // 2. Combined `--debug` + `!range`: metadata IDs must not collide!
+    let mut fm = FileMap::new();
+    fm.add_file("bounded.mantle", bounded_src.to_owned());
+    let dbg_ir = emit_llvm_ir(&out.mir, &rv.target_triple, rv.ptr_bits, false, Some(&fm));
+    assert!(dbg_ir.contains("!{i64 0, i64 64}"));
+    assert!(dbg_ir.contains("!dbg !"));
+    assert!(dbg_ir.contains(", !range !"));
+    let mut seen_md_ids = std::collections::HashSet::new();
+    for line in dbg_ir.lines() {
+        if let Some(rest) = line.strip_prefix('!')
+            && let Some((num_str, _)) = rest.split_once(" = ")
+            && let Ok(num) = num_str.parse::<u32>()
+        {
+            assert!(
+                seen_md_ids.insert(num),
+                "duplicate LLVM metadata ID !{num} when combining --debug and !range"
+            );
+        }
+    }
+    let tmp = std::env::temp_dir().join(format!("mantle_dbg_range_{}.mantle", std::process::id()));
+    std::fs::write(&tmp, bounded_src).unwrap();
+    let dbg_out = check_file_with_debug(&tmp, &rv, true).expect("check_file_with_debug");
+    let _ = std::fs::remove_file(&tmp);
+    assert!(dbg_out.llvm_ir.contains("!range !") && dbg_out.llvm_ir.contains("!dbg !"));
+
+    // 3. Negative safety guards: MUST NOT emit `!range` when escaped, unbounded, RMW-added, sectioned, or open-world!
+    let negative_cases = [
+        (
+            "address_taken",
+            r#"
+static mut X: usize = 0;
+@entry
+fn kmain() -> ! {
+    let p: *usize = &mut X;
+    *p = 999;
+    let _ = X;
+    loop { asm("wfi"); }
+}
+"#,
+        ),
+        (
+            "unbounded_store",
+            r#"
+static mut X: usize = 0;
+@entry
+fn kmain() -> ! {
+    X = X +% 1;
+    let _ = X;
+    loop { asm("wfi"); }
+}
+"#,
+        ),
+        (
+            "atomic_add_unbounded",
+            r#"
+static X: AtomicUsize = 0;
+@entry
+fn kmain() -> ! {
+    let _ = X.add(1);
+    let _ = X.load();
+    loop { asm("wfi"); }
+}
+"#,
+        ),
+        (
+            "custom_section",
+            r#"
+@section(".shared")
+static mut X: usize = 0;
+@entry
+fn kmain() -> ! {
+    X = (X +% 1) & 15;
+    let _ = X;
+    loop { asm("wfi"); }
+}
+"#,
+        ),
+        (
+            "open_world_extern_fn",
+            r#"
+extern fn ext_touch();
+static mut X: usize = 0;
+@entry
+fn kmain() -> ! {
+    ext_touch();
+    X = (X +% 1) & 15;
+    let _ = X;
+    loop { asm("wfi"); }
+}
+"#,
+        ),
+    ];
+    for (label, src) in negative_cases {
+        let res = check_source(label, src, &rv).unwrap_or_else(|d| panic!("{label}: {d:?}"));
+        assert!(
+            !res.llvm_ir.contains("!range"),
+            "safety violation: '{label}' must NOT emit !range:\n{}",
+            res.llvm_ir
+        );
+    }
+}
+
+#[test]
+fn perf_safe_riscv_critical_exit_and_conservative_fallbacks() {
+    use mantle::driver::check_source;
+    use mantle::layout::BoardProfile;
+
+    let rv = BoardProfile::riscv64_qemu_virt();
+    let rv_fp = BoardProfile::riscv64_qemu_virt_fp();
+
+    // 1. Pure integer nested critical -> safe `csrw mstatus, $0`
+    let pure_src = r#"
+static mut A: u32 = 0;
+@entry
+fn kmain() -> ! {
+    critical {
+        A +%= 1;
+        critical {
+            A +%= 2;
+        }
+    }
+    loop { asm("wfi"); }
+}
+"#;
+    let out = check_source("pure_crit.mantle", pure_src, &rv).unwrap();
+    assert!(out.llvm_ir.contains("csrw mstatus, $0"));
+    assert!(!out.llvm_ir.contains("csrs mstatus, $0"));
+
+    // 2. Direct `asm` inside critical -> conservative `and` + `csrs`
+    let asm_src = r#"
+@entry
+fn kmain() -> ! {
+    critical {
+        asm("nop");
+    }
+    loop { asm("wfi"); }
+}
+"#;
+    let out = check_source("asm_crit.mantle", asm_src, &rv).unwrap();
+    assert!(out.llvm_ir.contains("csrs mstatus, $0"));
+    assert!(!out.llvm_ir.contains("csrw mstatus, $0"));
+
+    // 3. Transitive `asm` via callee inside critical -> conservative `csrs`
+    let trans_asm_src = r#"
+fn helper() { asm("nop"); }
+@entry
+fn kmain() -> ! {
+    critical { helper(); }
+    loop { asm("wfi"); }
+}
+"#;
+    let out = check_source("trans_asm.mantle", trans_asm_src, &rv).unwrap();
+    assert!(out.llvm_ir.contains("csrs mstatus, $0"));
+    assert!(!out.llvm_ir.contains("csrw mstatus, $0"));
+
+    // 4. `extern fn` inside critical -> conservative `csrs`
+    let ext_src = r#"
+extern fn ext_work();
+@entry
+fn kmain() -> ! {
+    critical { ext_work(); }
+    loop { asm("wfi"); }
+}
+"#;
+    let out = check_source("ext_crit.mantle", ext_src, &rv).unwrap();
+    assert!(out.llvm_ir.contains("csrs mstatus, $0"));
+    assert!(!out.llvm_ir.contains("csrw mstatus, $0"));
+
+    // 5. Hardware FP inside critical on RV64-FP -> conservative `csrs` (protects mstatus.FS!)
+    let fp_src = r#"
+static mut ACC: f64 = 1.0;
+@entry
+fn kmain() -> ! {
+    critical { ACC = ACC + 2.5; }
+    loop { asm("wfi"); }
+}
+"#;
+    let out = check_source("fp_crit.mantle", fp_src, &rv_fp).unwrap();
+    assert!(out.llvm_ir.contains("csrs mstatus, $0"));
+    assert!(!out.llvm_ir.contains("csrw mstatus, $0"));
+
+    // 6. Pure integer critical even on RV64-FP (no FP inside critical) -> safe `csrw`
+    let int_on_fp = r#"
+static mut ACC: u64 = 0;
+@entry
+fn kmain() -> ! {
+    critical { ACC +%= 1; }
+    loop { asm("wfi"); }
+}
+"#;
+    let out = check_source("int_on_fp.mantle", int_on_fp, &rv_fp).unwrap();
+    assert!(out.llvm_ir.contains("csrw mstatus, $0"));
+}
+
+#[test]
+fn perf_word_width_array_ops_oz_minsize_and_dead_test_pruning() {
+    use mantle::codegen_llvm::{emit_llvm_ir_with_opt, emit_test_llvm_ir};
+    use mantle::diag::FileMap;
+    use mantle::driver::check_source;
+    use mantle::layout::BoardProfile;
+
+    let rv = BoardProfile::riscv64_qemu_virt();
+
+    // 1. Word-width `[val; N]` init (zero, non-zero const, dynamic signed i8 zero-extended) + Oz minsize + dead @test pruning
+    let src = r#"
+static mut SRC: [u8; 64] = [0x5A; 64];
+
+fn init_checks(dyn_signed: i8) -> u8 {
+    let z: [u8; 64] = [0; 64];
+    let p: [u8; 20] = [0x5A; 20];
+    let s: [i8; 16] = [dyn_signed; 16];
+    let c: [u8; 64] = SRC;
+    return z[0] +% p[19] +% (s[15] as u8) +% c[63];
+}
+
+fn vol_copy(vp: *volatile [u8; 16]) -> u8 {
+    let local: [u8; 16] = *vp;
+    return local[0];
+}
+
+@test
+fn unit_test_pruned_in_prod() {
+    assert_eq(init_checks(-1), 0);
+}
+
+@entry
+fn kmain() -> ! {
+    let _ = init_checks(-3);
+    let _ = vol_copy(0x1000_0000 as *volatile [u8; 16]);
+    loop { asm("wfi"); }
+}
+"#;
+    let out = check_source("word_ops.mantle", src, &rv).expect("word_ops check");
+    // Word-aligned allocas & word stores
+    assert!(
+        out.llvm_ir.contains("alloca [64 x i8], align 8"),
+        "expected word-aligned [64 x i8] alloca:\n{}",
+        out.llvm_ir
+    );
+    assert!(
+        out.llvm_ir.contains("store i64 0, ptr"),
+        "expected 64-bit word zero store:\n{}",
+        out.llvm_ir
+    );
+    assert!(
+        out.llvm_ir.contains("store i64 6510615555426900570, ptr"),
+        "expected splatted 0x5A5A5A5A5A5A5A5A word store:\n{}",
+        out.llvm_ir
+    );
+    // Dynamic signed i8 splat must zero-extend (zext), never sign-extend (sext)!
+    assert!(
+        out.llvm_ir.contains("mul i64") && out.llvm_ir.contains("72340172838076673"),
+        "expected dynamic 0x0101010101010101 splat multiply:\n{}",
+        out.llvm_ir
+    );
+    assert!(
+        !out.llvm_ir.contains("sext i8"),
+        "signed i8 splat must zero-extend, not sign-extend:\n{}",
+        out.llvm_ir
+    );
+    // Volatile copy must NOT widen!
+    assert!(
+        out.llvm_ir.contains("load volatile i8, ptr"),
+        "volatile array copy must preserve exact byte loads:\n{}",
+        out.llvm_ir
+    );
+    assert!(
+        !out.llvm_ir.contains("load volatile i64"),
+        "volatile byte array must never widen to volatile i64"
+    );
+    // Dead `@test` function pruned in production build, retained in test build!
+    assert!(
+        !out.llvm_ir.contains("@unit_test_pruned_in_prod("),
+        "unused @test function should be pruned in non-test whole-program IR"
+    );
+    let mut fm = FileMap::new();
+    fm.add_file("word_ops.mantle", src.to_owned());
+    let test_ir = emit_test_llvm_ir(&out.mir, &rv.target_triple, rv.ptr_bits, false, None, &fm);
+    assert!(test_ir.contains("@unit_test_pruned_in_prod("));
+
+    // `--opt z` emits `minsize optsize` on `#0` and `#4`
+    let oz_ir = emit_llvm_ir_with_opt(&out.mir, &rv.target_triple, rv.ptr_bits, false, true, None);
+    assert!(oz_ir.contains("attributes #0 = { minsize optsize nounwind nobuiltin"));
+    assert!(oz_ir.contains("attributes #4 = { minsize optsize nounwind nobuiltin"));
+
+    // `x86_64` auto-reset uses word-width `rep stosq` + `rep stosb`
+    let x86 = BoardProfile::x86_64_freestanding();
+    let x86_out = check_source(
+        "x86_reset.mantle",
+        "@entry\nfn kmain() -> ! { loop { asm(\"nop\"); } }\n",
+        &x86,
+    )
+    .unwrap();
+    assert!(x86_out.llvm_ir.contains("rep stosq") && x86_out.llvm_ir.contains("rep stosb"));
+    assert!(!x86_out.llvm_ir.contains("movb %al"));
+}
+
+#[test]
+fn perf_json_parser_utf8_and_filemap_indexed_line_col() {
+    use mantle::diag::{FileMap, Span};
+    use mantle::lsp::{JsonVal, parse_json};
+
+    // 1. JSON string parser: multi-byte UTF-8, escapes, \uXXXX, and large 100 KB payload
+    let payload = "let x = \"héllo 🚀 世界\";\n".repeat(4000);
+    let json = JsonVal::Obj(vec![
+        ("text".into(), JsonVal::Str(payload.clone())),
+        ("esc".into(), JsonVal::Str("a\"b\\c\nd\te\r/f".into())),
+    ])
+    .serialize();
+    let parsed = parse_json(&json).expect("parse_json large UTF-8 payload");
+    assert_eq!(
+        parsed.get("text").and_then(|v| v.as_str()),
+        Some(payload.as_str())
+    );
+    assert_eq!(
+        parsed.get("esc").and_then(|v| v.as_str()),
+        Some("a\"b\\c\nd\te\r/f")
+    );
+    let uni = parse_json(r#"{"u":"\u0041\u00e9"}"#).expect("parse \\uXXXX");
+    assert_eq!(uni.get("u").and_then(|v| v.as_str()), Some("Aé"));
+
+    // 2. FileMap indexed line/col lookups across LF, CRLF, empty, and multi-file spans
+    let mut fm = FileMap::new();
+    let b0 = fm.add_file("a.mantle", "abc\ndef\r\nghi".to_owned());
+    let b1 = fm.add_file("empty.mantle", String::new());
+    let b2 = fm.add_file("b.mantle", "line1\nline2\n".to_owned());
+
+    assert_eq!(
+        fm.resolve_line_col(Span::new(b0, b0 + 1)),
+        Some(("a.mantle", 1, 1))
+    );
+    assert_eq!(
+        fm.resolve_line_col(Span::new(b0 + 3, b0 + 4)),
+        Some(("a.mantle", 1, 4))
+    );
+    assert_eq!(
+        fm.resolve_line_col(Span::new(b0 + 4, b0 + 5)),
+        Some(("a.mantle", 2, 1))
+    );
+    assert_eq!(
+        fm.resolve_line_col(Span::new(b0 + 9, b0 + 12)),
+        Some(("a.mantle", 3, 1))
+    );
+    assert_eq!(
+        fm.resolve_zero_based_range(Span::new(b0 + 4, b0 + 7)),
+        Some(("a.mantle", (1, 0), (1, 3)))
+    );
+    assert_eq!(
+        fm.resolve_line_col(Span::new(b1, b1)),
+        Some(("empty.mantle", 1, 1))
+    );
+    assert_eq!(
+        fm.resolve_line_col(Span::new(b2 + 6, b2 + 11)),
+        Some(("b.mantle", 2, 1))
+    );
+    assert_eq!(
+        fm.resolve_zero_based_range(Span::new(b2 + 6, b2 + 11)),
+        Some(("b.mantle", (1, 0), (1, 5)))
+    );
+}
+
+#[test]
+fn perf_noreturn_compact_reset_and_closed_world_elision() {
+    use mantle::codegen_llvm::{CodegenOptions, emit_llvm_ir_with_options};
+
+    let cm4 = BoardProfile::arm_cortex_m4();
+    let rv = BoardProfile::riscv64_qemu_virt();
+
+    // 1. Non-naked `-> !` functions get LLVM `noreturn` (`#7`), with `minsize optsize` under `Oz`,
+    //    and Cortex-M4 `__mantle_reset` uses compact `ldr rN, =sym` + `ldmia`/`stmia` (no `movw`/`movt`).
+    let src_bss_only = r#"
+static TICKS: AtomicU32 = 0;
+fn halt() -> ! { loop { asm("wfi"); } }
+@entry
+fn kmain() -> ! {
+    let _ = TICKS.load();
+    halt();
+}
+"#;
+    let out_cm4 = check_source("cm4_nr.mantle", src_bss_only, &cm4).unwrap();
+    assert!(
+        out_cm4
+            .llvm_ir
+            .contains("define dso_local void @kmain() #7")
+    );
+    assert!(out_cm4.llvm_ir.contains("define internal void @halt() #7"));
+    assert!(
+        out_cm4
+            .llvm_ir
+            .contains("attributes #7 = { noreturn nounwind nobuiltin \"no-builtins\" }")
+    );
+    assert!(out_cm4.llvm_ir.contains("ldr r0, =__data_load"));
+    assert!(out_cm4.llvm_ir.contains("ldmia r0!, {r3}"));
+    assert!(out_cm4.llvm_ir.contains("stmia r1!, {r3}"));
+    assert!(out_cm4.llvm_ir.contains("stmia r0!, {r2}"));
+    assert!(!out_cm4.llvm_ir.contains("movw r0, #:lower16:__data_load"));
+
+    // With `elide_empty_reset_sections: true` + `opt_for_size: true`, empty `.data` is elided
+    // while non-empty `.bss` (`TICKS`) is preserved, and `#7` carries `minsize optsize noreturn`.
+    let elided_cm4 = emit_llvm_ir_with_options(
+        &out_cm4.mir,
+        &cm4.target_triple,
+        cm4.ptr_bits,
+        true,
+        CodegenOptions {
+            opt_for_size: true,
+            elide_empty_reset_sections: true,
+        },
+        None,
+    );
+    assert!(elided_cm4.contains(
+        "attributes #7 = { minsize optsize noreturn nounwind nobuiltin \"no-builtins\" }"
+    ));
+    assert!(
+        !elided_cm4.contains("__data_load"),
+        "empty .data copy should be elided in closed-world build"
+    );
+    assert!(
+        elided_cm4.contains("__bss_start"),
+        "non-empty .bss (AtomicU32 TICKS) must still be zeroed"
+    );
+
+    // 2. Conservative safety guard: `-0.0` float static has non-zero sign bit -> MUST NOT elide `.data`!
+    let cm4f = BoardProfile::arm_cortex_m4f();
+    let neg_zero_out = check_source(
+        "neg_zero.mantle",
+        "static mut NZ: f32 = -0.0;\n@entry\nfn kmain() -> ! { NZ = NZ; loop { asm(\"wfi\"); } }\n",
+        &cm4f,
+    )
+    .unwrap();
+    let neg_zero_ir = emit_llvm_ir_with_options(
+        &neg_zero_out.mir,
+        &cm4f.target_triple,
+        cm4f.ptr_bits,
+        true,
+        CodegenOptions {
+            opt_for_size: true,
+            elide_empty_reset_sections: true,
+        },
+        None,
+    );
+    assert!(
+        neg_zero_ir.contains("__data_load"),
+        "-0.0 static mut has non-zero bit pattern and must keep .data copy loop"
+    );
+
+    // 3. Conservative safety guard: `extern fn` disables empty-section elision (linked object may own .data/.bss)
+    let ext_out = check_source(
+        "ext_reset.mantle",
+        "extern fn c_init();\n@entry\nfn kmain() -> ! { c_init(); loop { asm(\"wfi\"); } }\n",
+        &cm4,
+    )
+    .unwrap();
+    let ext_ir = emit_llvm_ir_with_options(
+        &ext_out.mir,
+        &cm4.target_triple,
+        cm4.ptr_bits,
+        true,
+        CodegenOptions {
+            opt_for_size: true,
+            elide_empty_reset_sections: true,
+        },
+        None,
+    );
+    assert!(
+        ext_ir.contains("__data_load") && ext_ir.contains("__bss_start"),
+        "extern fn must disable closed-world reset elision"
+    );
+
+    // 4. RISC-V smart 4x-unroll threshold: small `.bss` (< 128 B) emits compact scalar loop (no `bgtu`),
+    //    large `.bss` (>= 128 B) emits 4x-unrolled loop using RVC-compressible `a0`..`a4` registers!
+    let small_bss = check_source(
+        "small_bss.mantle",
+        "static mut X: u64 = 0;\n@entry\nfn kmain() -> ! { X = 1; loop { asm(\"wfi\"); } }\n",
+        &rv,
+    )
+    .unwrap();
+    assert!(small_bss.llvm_ir.contains("sd a2, 0(a0)"));
+    assert!(
+        !small_bss.llvm_ir.contains("bgtu a0, a2"),
+        "small .bss (< 128 B) should not emit 4x-unrolled reset loop"
+    );
+
+    let big_bss = check_source(
+        "big_bss.mantle",
+        "static mut BIG: [u8; 512] = [0; 512];\n@entry\nfn kmain() -> ! { BIG[0] = 1; loop { asm(\"wfi\"); } }\n",
+        &rv,
+    )
+    .unwrap();
+    assert!(
+        big_bss.llvm_ir.contains("bgtu a0, a2") && big_bss.llvm_ir.contains("sd a4, 24(a0)"),
+        "large .bss (>= 128 B) should emit 4x-unrolled RVC reset loop"
+    );
+}
+
+#[test]
+fn perf_pass2_embedded_arrays_dead_fn_pruning_ssa_fmt_svd_and_lsp() {
+    use mantle::fmt::format_source;
+    use mantle::lsp::{JsonVal, LspServer};
+    use mantle::svd::svd_to_mantle;
+
+    let rv = BoardProfile::riscv64_qemu_virt();
+
+    // 1. Embedded array in aligned `@repr(C)` struct lowers `[0; 64]` at word width (store i64)
+    //    AND copies without a runtime alignment branch; `@packed` struct stays byte-safe!
+    let struct_arr_src = r#"
+@repr(C)
+struct Packet {
+    hdr: u64,
+    payload: [u8; 64],
+}
+@packed
+struct PackedPkt {
+    tag: u8,
+    payload: [u8; 16],
+}
+static mut SRC_PKT: Packet = Packet { hdr: 7, payload: [0x22; 64] };
+
+fn init_aligned() -> u8 {
+    let p: Packet = Packet { hdr: 1, payload: [0; 64] };
+    let cp: Packet = SRC_PKT;
+    return p.payload[0] +% cp.payload[63];
+}
+fn init_packed() -> u8 {
+    let pp: PackedPkt = PackedPkt { tag: 1, payload: [0x5A; 16] };
+    return pp.payload[15];
+}
+"#;
+    let struct_out = check_source("struct_arr.mantle", struct_arr_src, &rv).unwrap();
+    let init_aligned_ir = struct_out
+        .llvm_ir
+        .split("define dso_local i8 @init_aligned()")
+        .nth(1)
+        .unwrap()
+        .split("\n}\n")
+        .next()
+        .unwrap();
+    assert!(
+        init_aligned_ir.contains("store i64 0, ptr"),
+        "expected word-width zero-init inside aligned struct:\n{init_aligned_ir}"
+    );
+    assert!(
+        !init_aligned_ir.contains("and i64"),
+        "aligned struct field copy should not emit runtime alignment guard:\n{init_aligned_ir}"
+    );
+    let init_packed_ir = struct_out
+        .llvm_ir
+        .split("define dso_local i8 @init_packed()")
+        .nth(1)
+        .unwrap()
+        .split("\n}\n")
+        .next()
+        .unwrap();
+    assert!(
+        init_packed_ir.contains("store i8 90, ptr")
+            && !init_packed_ir.contains("6510615555426900570"),
+        "@packed struct field must stay byte-safe (no unaligned word store):\n{init_packed_ir}"
+    );
+
+    // 2. Small tagged enum copy (`<= 4` words) unrolls straight-line (no MIR copy loop)
+    //    and safe constant div/rem skips trap check while `x / 0` & signed `x / -1` keep traps!
+    let enum_div_src = r#"
+enum Msg { None, Tick(u64), Pair(u64) }
+fn copy_enum(x: u64) -> u64 {
+    let m: Msg = Msg::Tick(x);
+    let m2: Msg = m;
+    return match m2 {
+        Msg::None => 0,
+        Msg::Tick(v) => v / 10,
+        Msg::Pair(v) => v % 7,
+    };
+}
+fn signed_neg1(x: i64) -> i64 { return x / -1; }
+fn div_zero(x: u64) -> u64 { return x / 0; }
+"#;
+    let ed_out = check_source("enum_div.mantle", enum_div_src, &rv).unwrap();
+    let copy_enum_ir = ed_out
+        .llvm_ir
+        .split("define dso_local i64 @copy_enum(")
+        .nth(1)
+        .unwrap()
+        .split("\n}\n")
+        .next()
+        .unwrap();
+    assert!(
+        !copy_enum_ir.contains("@llvm.trap()"),
+        "unsigned div/rem by non-zero constants 10 and 7 should skip dead trap checks:\n{copy_enum_ir}"
+    );
+    assert!(
+        !copy_enum_ir.contains("%l0 = alloca")
+            && !copy_enum_ir.contains("store i64 %arg.0, ptr %l0"),
+        "immutable scalar param x should be SSA-promoted directly without alloca/store:\n{copy_enum_ir}"
+    );
+    let neg1_ir = ed_out
+        .llvm_ir
+        .split("define dso_local i64 @signed_neg1(")
+        .nth(1)
+        .unwrap()
+        .split("\n}\n")
+        .next()
+        .unwrap();
+    assert!(
+        neg1_ir.contains("@llvm.trap()"),
+        "signed division by -1 must retain INT_MIN/-1 trap check:\n{neg1_ir}"
+    );
+    let div0_ir = ed_out
+        .llvm_ir
+        .split("define dso_local i64 @div_zero(")
+        .nth(1)
+        .unwrap()
+        .split("\n}\n")
+        .next()
+        .unwrap();
+    assert!(
+        div0_ir.contains("@llvm.trap()"),
+        "division by 0 must retain trap check:\n{div0_ir}"
+    );
+
+    // 3. Whole-program dead-function pruning + expanded SSA (`CheckedArith` + `CriticalEnter` + params):
+    //    unreachable internal helpers are pruned from `.ll` (while still typechecked by `sema`!),
+    //    whereas `@no_mangle`, `@irq`, and `asm`-referenced helpers are preserved.
+    let prune_src = r#"
+static mut ACC: u64 = 0;
+fn unused_hal_helper(a: u64, b: u64) -> u64 { return a + b; }
+fn live_helper(a: u64, b: u64) -> u64 { return a + b; }
+@no_mangle
+fn exported_cb(x: u64) -> u64 { return x +% 1; }
+@irq
+fn on_irq() { ACC = ACC +% 1; }
+@entry
+fn kmain() -> ! {
+    let v: u64 = live_helper(3, 4);
+    critical { ACC = v; }
+    loop { asm("wfi"); }
+}
+"#;
+    let prune_out = check_source("prune.mantle", prune_src, &rv).unwrap();
+    assert!(
+        !prune_out.llvm_ir.contains("@unused_hal_helper"),
+        "unreachable internal helper should be pruned in whole-program IR"
+    );
+    assert!(
+        prune_out
+            .llvm_ir
+            .contains("define internal i64 @live_helper")
+    );
+    assert!(
+        prune_out
+            .llvm_ir
+            .contains("define dso_local i64 @exported_cb")
+    );
+    assert!(prune_out.llvm_ir.contains("define dso_local void @on_irq"));
+    let live_ir = prune_out
+        .llvm_ir
+        .split("define internal i64 @live_helper(")
+        .nth(1)
+        .unwrap()
+        .split("\n}\n")
+        .next()
+        .unwrap();
+    assert!(
+        !live_ir.contains("alloca"),
+        "live_helper(a, b) {{ return a + b; }} should need ZERO allocas with expanded SSA:\n{live_ir}"
+    );
+    // Unreachable dead function MUST STILL be typechecked by `sema`!
+    check_err_code(
+        "fn dead_bug() -> u32 { return true; }\n@entry\nfn kmain() -> ! { loop { asm(\"wfi\"); } }\n",
+        "E0073",
+    );
+
+    // 4. Single-pass zero-copy formatter rejects lexical errors identically and formats cleanly
+    assert!(format_source("fn f() { let s = \"unterminated;\n}").is_err());
+    assert!(format_source("/* unterminated comment").is_err());
+    let fmt_ok = format_source("fn f(x:u32)->u32{\nreturn x+1;\n}\n").unwrap();
+    assert_eq!(fmt_ok, "fn f(x: u32) -> u32 {\n    return x + 1;\n}\n");
+    assert_eq!(format_source(&fmt_ok).unwrap(), fmt_ok);
+
+    // 5. Single-pass SVD parser preserves comments, hex/bin/underscore ints, clusters, enums, interrupts
+    let svd_xml = r#"<?xml version="1.0"?>
+<!-- top comment -->
+<device><peripherals>
+  <peripheral>
+    <name>TIM0</name>
+    <baseAddress>0x4000_1000</baseAddress>
+    <interrupt><name>TIM0_IRQ</name><value>5</value></interrupt>
+    <registers>
+      <register>
+        <name>CR</name>
+        <addressOffset>0x00</addressOffset>
+        <size>32</size>
+        <access>read-write</access>
+        <fields>
+          <field>
+            <name>EN</name>
+            <bitOffset>0</bitOffset>
+            <bitWidth>1</bitWidth>
+            <enumeratedValues>
+              <enumeratedValue><name>OFF</name><value>0</value></enumeratedValue>
+              <enumeratedValue><name>ON</name><value>#1</value></enumeratedValue>
+            </enumeratedValues>
+          </field>
+        </fields>
+      </register>
+    </registers>
+  </peripheral>
+</peripherals></device>"#;
+    let svd_out = svd_to_mantle(svd_xml).expect("svd_to_mantle failed");
+    assert!(svd_out.contains("const IRQ_TIM0_IRQ: u32 = 5;"));
+    assert!(svd_out.contains("mmio TIM0 @ 0x40001000"));
+    assert!(svd_out.contains("en: bit 0,"));
+    assert!(svd_out.contains("ON = 0x1,"));
+
+    // 6. Monotonic-cursor LSP semanticTokens handles ASCII + multi-byte UTF-8 + multi-line comments
+    let mut srv = LspServer::default();
+    let uri = "file:///tmp/semtok_utf8.mantle";
+    let src =
+        "// héllo 🚀\n/* line1\n   line2 */\nfn add(x: u32) -> u32 {\n    return x +% 1;\n}\n";
+    let open = JsonVal::Obj(vec![
+        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+        ("method".into(), JsonVal::Str("textDocument/didOpen".into())),
+        (
+            "params".into(),
+            JsonVal::Obj(vec![(
+                "textDocument".into(),
+                JsonVal::Obj(vec![
+                    ("uri".into(), JsonVal::Str(uri.into())),
+                    ("text".into(), JsonVal::Str(src.into())),
+                ]),
+            )]),
+        ),
+    ]);
+    let _ = srv.handle_message(&open);
+    let req = JsonVal::Obj(vec![
+        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+        ("id".into(), JsonVal::Num(99)),
+        (
+            "method".into(),
+            JsonVal::Str("textDocument/semanticTokens/full".into()),
+        ),
+        (
+            "params".into(),
+            JsonVal::Obj(vec![(
+                "textDocument".into(),
+                JsonVal::Obj(vec![("uri".into(), JsonVal::Str(uri.into()))]),
+            )]),
+        ),
+    ]);
+    let (resps, _) = srv.handle_message(&req);
+    let data = resps[0]
+        .get("result")
+        .and_then(|r| r.get("data"))
+        .and_then(|d| match d {
+            JsonVal::Arr(v) => Some(v),
+            _ => None,
+        })
+        .expect("semanticTokens data missing");
+    assert!(!data.is_empty() && data.len() % 5 == 0);
+    // First token is `// héllo 🚀`: UTF-16 length is 11 (9 BMP chars + 2 surrogate pair units for 🚀)
+    assert_eq!(data[0].as_i64(), Some(0)); // line 0
+    assert_eq!(data[1].as_i64(), Some(0)); // col 0
+    assert_eq!(data[2].as_i64(), Some(11)); // UTF-16 len
 }
