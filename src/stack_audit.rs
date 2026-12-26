@@ -19,6 +19,35 @@ const BANNED_RUNTIME_SYMBOLS: &[&str] = &[
     "__adddf3",
     "__mulsf3",
     "__muldf3",
+    "__aeabi_memcpy",
+    "__aeabi_memcpy4",
+    "__aeabi_memcpy8",
+    "__aeabi_memset",
+    "__aeabi_memset4",
+    "__aeabi_memset8",
+    "__aeabi_memclr",
+    "__aeabi_memclr4",
+    "__aeabi_memclr8",
+    "__aeabi_memmove",
+    "__aeabi_memmove4",
+    "__aeabi_memmove8",
+    "__aeabi_idiv",
+    "__aeabi_uidiv",
+    "__aeabi_idivmod",
+    "__aeabi_uidivmod",
+    "__aeabi_ldivmod",
+    "__aeabi_uldivmod",
+    "__aeabi_lmul",
+    "__atomic_load_1",
+    "__atomic_load_2",
+    "__atomic_load_4",
+    "__atomic_load_8",
+    "__atomic_store_1",
+    "__atomic_store_2",
+    "__atomic_store_4",
+    "__atomic_store_8",
+    "__atomic_fetch_add_8",
+    "__atomic_compare_exchange_8",
 ];
 
 #[derive(Debug, Clone)]
@@ -565,45 +594,82 @@ pub fn format_size_report(board: &BoardProfile, audit: &ElfAuditReport) -> Strin
 
     writeln!(out).unwrap();
     writeln!(out, "Memory Regions:").unwrap();
+    let is_std_section =
+        |name: &str| matches!(name, ".text" | ".rodata" | ".data" | ".bss" | ".stack");
     if let (Some(flash_orig), Some(flash_len)) = (board.flash_origin, board.flash_length) {
-        let flash_used = audit.text_bytes + audit.rodata_bytes + audit.data_bytes;
+        let flash_end = flash_orig.saturating_add(flash_len);
+        let mut other_flash = 0u64;
+        let mut other_ram = 0u64;
+        for sec in &audit.sections {
+            if is_std_section(&sec.name) {
+                continue;
+            }
+            if sec.vaddr >= flash_orig && sec.vaddr < flash_end {
+                other_flash = other_flash.saturating_add(sec.size);
+            } else {
+                other_ram = other_ram.saturating_add(sec.size);
+            }
+        }
+        let flash_used = audit.text_bytes + audit.rodata_bytes + audit.data_bytes + other_flash;
         let flash_pct = if flash_len > 0 {
             (flash_used as f64 / flash_len as f64) * 100.0
         } else {
             0.0
         };
-        let ram_used = audit.data_bytes + audit.bss_bytes + board.stack_size;
+        let ram_used = audit.data_bytes + audit.bss_bytes + other_ram + board.stack_size;
         let ram_pct = if board.ram_length > 0 {
             (ram_used as f64 / board.ram_length as f64) * 100.0
         } else {
             0.0
         };
+        let other_f_str = if other_flash > 0 {
+            format!(" + other {other_flash} B")
+        } else {
+            String::new()
+        };
+        let other_r_str = if other_ram > 0 {
+            format!(" + other {other_ram} B")
+        } else {
+            String::new()
+        };
         writeln!(
             out,
-            "  FLASH (0x{flash_orig:08x}): {:>8} / {:>8} B ({flash_pct:.2}%)  [.text {} B + .rodata {} B + .data {} B]",
+            "  FLASH (0x{flash_orig:08x}): {:>8} / {:>8} B ({flash_pct:.2}%)  [.text {} B + .rodata {} B + .data {} B{other_f_str}]",
             flash_used, flash_len, audit.text_bytes, audit.rodata_bytes, audit.data_bytes
         )
         .unwrap();
         writeln!(
             out,
-            "  RAM   (0x{:08x}): {:>8} / {:>8} B ({ram_pct:.2}%)  [.data {} B + .bss {} B + stack {} B]",
+            "  RAM   (0x{:08x}): {:>8} / {:>8} B ({ram_pct:.2}%)  [.data {} B + .bss {} B{other_r_str} + stack {} B]",
             board.ram_origin, ram_used, board.ram_length, audit.data_bytes, audit.bss_bytes, board.stack_size
         )
         .unwrap();
     } else {
+        let other_ram: u64 = audit
+            .sections
+            .iter()
+            .filter(|sec| !is_std_section(&sec.name))
+            .map(|sec| sec.size)
+            .sum();
         let ram_used = audit.text_bytes
             + audit.rodata_bytes
             + audit.data_bytes
             + audit.bss_bytes
+            + other_ram
             + board.stack_size;
         let ram_pct = if board.ram_length > 0 {
             (ram_used as f64 / board.ram_length as f64) * 100.0
         } else {
             0.0
         };
+        let other_r_str = if other_ram > 0 {
+            format!(" + other {other_ram} B")
+        } else {
+            String::new()
+        };
         writeln!(
             out,
-            "  RAM   (0x{:08x}): {:>8} / {:>8} B ({ram_pct:.2}%)  [.text {} B + .rodata {} B + .data {} B + .bss {} B + stack {} B]",
+            "  RAM   (0x{:08x}): {:>8} / {:>8} B ({ram_pct:.2}%)  [.text {} B + .rodata {} B + .data {} B + .bss {} B{other_r_str} + stack {} B]",
             board.ram_origin,
             ram_used,
             board.ram_length,

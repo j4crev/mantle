@@ -4,9 +4,9 @@ use crate::ast::*;
 use crate::diag::Span;
 use crate::intern::{Interner, SymbolId};
 use crate::sema::{
-    AssignTarget, AtomicKind, AtomicMethod, CheckedProgram, ConstValue, ExprResolution, FnEffects,
-    MmioBase, MmioLocation, PlaceBase, PlaceProj, ResolvedAsmOperand, ResolvedMatch,
-    ResolvedPattern, ResolvedPlace, Ty,
+    AssignTarget, AtomicKind, AtomicMethod, BarrierIntrinsicOp, BitIntrinsicOp, CheckedProgram,
+    ConstValue, ExprResolution, FnEffects, MmioBase, MmioLocation, PlaceBase, PlaceProj,
+    ResolvedAsmOperand, ResolvedMatch, ResolvedPattern, ResolvedPlace, RotIntrinsicOp, Ty,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -19,6 +19,8 @@ pub struct BlockId(pub u32);
 pub struct MirStruct {
     pub name: String,
     pub packed: bool,
+    pub align: Option<u64>,
+    pub tail_pad: u64,
     pub fields: Vec<Ty>,
 }
 
@@ -26,12 +28,34 @@ pub struct MirStruct {
 pub struct MirEnum {
     pub name: String,
     pub backing_ty: Ty,
+    pub is_tagged: bool,
+    pub payload_size: u64,
+    pub payload_align: u64,
+}
+
+pub fn tagged_payload_chunk(payload_size: u64, payload_align: u64) -> (Ty, u64) {
+    let unit = match payload_align {
+        a if a >= 8 => 8u64,
+        a if a >= 4 => 4u64,
+        a if a >= 2 => 2u64,
+        _ => 1u64,
+    };
+    let chunk_ty = match unit {
+        8 => Ty::U64,
+        4 => Ty::U32,
+        2 => Ty::U16,
+        _ => Ty::U8,
+    };
+    let size = payload_size.max(1);
+    let count = size.div_ceil(unit);
+    (chunk_ty, count)
 }
 
 #[derive(Debug, Clone)]
 pub enum MirConst {
     Zero,
     Int(u128, Ty),
+    Float(f64, Ty),
     Bool(bool),
     Str {
         id: usize,
@@ -61,6 +85,14 @@ pub struct MirStatic {
     pub ty: Ty,
     pub init: Option<MirConst>,
     pub section: Option<String>,
+    pub align: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MirExternFn {
+    pub name: String,
+    pub params: Vec<Ty>,
+    pub ret_ty: Ty,
 }
 
 #[derive(Debug, Clone)]
@@ -68,9 +100,12 @@ pub struct MirProgram {
     pub structs: Vec<MirStruct>,
     pub enums: Vec<MirEnum>,
     pub statics: Vec<MirStatic>,
+    pub extern_symbols: Vec<String>,
+    pub extern_fns: Vec<MirExternFn>,
     pub rodata: Vec<Vec<u8>>,
     pub functions: Vec<MirFunction>,
     pub entry_fn: Option<String>,
+    pub has_fpu: bool,
 }
 
 impl MirProgram {
@@ -104,13 +139,15 @@ pub enum MirProj {
         len: u64,
         index: Operand,
     },
-    SliceIndex {
-        elem_ty: Ty,
-        index: Operand,
-    },
     PtrIndex {
         elem_ty: Ty,
         index: Operand,
+    },
+    TaggedTag {
+        enum_idx: usize,
+    },
+    TaggedPayload {
+        enum_idx: usize,
     },
 }
 
@@ -176,15 +213,18 @@ pub struct BasicBlock {
 pub enum Operand {
     Local(LocalId, Ty),
     IntConst(u128, Ty),
+    FloatConst(f64, Ty),
     BoolConst(bool),
     StrConst { id: usize, len: usize },
+    ExternSymbolAddr(usize),
 }
 
 impl Operand {
     pub fn ty(&self) -> Ty {
         match self {
-            Operand::Local(_, t) | Operand::IntConst(_, t) => t.clone(),
+            Operand::Local(_, t) | Operand::IntConst(_, t) | Operand::FloatConst(_, t) => t.clone(),
             Operand::BoolConst(_) => Ty::Bool,
+            Operand::ExternSymbolAddr(_) => Ty::Usize,
             Operand::StrConst { .. } => Ty::Slice {
                 mutable: false,
                 volatile: false,
@@ -218,6 +258,21 @@ pub enum Rvalue {
     SignedDivOverflow {
         lhs: Operand,
         rhs: Operand,
+        ty: Ty,
+    },
+    ShiftOutOfBounds {
+        rhs: Operand,
+        ty: Ty,
+    },
+    BitIntrinsic {
+        op: BitIntrinsicOp,
+        operand: Operand,
+        ty: Ty,
+    },
+    RotIntrinsic {
+        op: RotIntrinsicOp,
+        value: Operand,
+        shift: Operand,
         ty: Ty,
     },
     Cast {
@@ -324,6 +379,7 @@ pub enum MirStmt {
     CriticalExit {
         saved: LocalId,
     },
+    Barrier(BarrierIntrinsicOp),
     AtomicStore {
         place: MirPlace,
         kind: AtomicKind,
@@ -359,6 +415,7 @@ fn lower_const_value(cv: &ConstValue, rodata: &mut Vec<Vec<u8>>) -> MirConst {
     }
     match cv {
         ConstValue::Int(v, ty) => MirConst::Int(*v, ty.clone()),
+        ConstValue::Float(v, ty) => MirConst::Float(*v, ty.clone()),
         ConstValue::Bool(b) => MirConst::Bool(*b),
         ConstValue::Str(bytes) => {
             let id = rodata.len();
@@ -392,6 +449,7 @@ fn lower_const_value(cv: &ConstValue, rodata: &mut Vec<Vec<u8>>) -> MirConst {
 pub fn lower(ast: &Ast, checked: &CheckedProgram, interner: &Interner) -> MirProgram {
     let mut rodata = Vec::new();
     let mut functions = Vec::new();
+    let mut extern_fns = Vec::new();
 
     let mut statics: Vec<MirStatic> = checked
         .statics
@@ -404,16 +462,47 @@ pub fn lower(ast: &Ast, checked: &CheckedProgram, interner: &Interner) -> MirPro
             ty: s.ty.clone(),
             init: s.init.as_ref().map(|cv| lower_const_value(cv, &mut rodata)),
             section: s.section.clone(),
+            align: s.align,
         })
         .collect();
 
     for (item_idx, item) in ast.items.iter().enumerate() {
-        if let Item::Fn(f) = item {
-            let fn_id = checked.item_fn_ids[&item_idx];
-            let sig = &checked.fn_sigs[fn_id];
-            let builder = FnBuilder::new(ast, checked, interner, &mut rodata, &mut statics, f, sig);
-            let func = builder.build();
-            functions.push(func);
+        match item {
+            Item::Fn(f) => {
+                let fn_id = checked.item_fn_ids[&item_idx];
+                let sig = &checked.fn_sigs[fn_id];
+                if f.is_extern {
+                    extern_fns.push(MirExternFn {
+                        name: sig.link_name.clone(),
+                        params: sig.params.iter().map(|(_, t)| t.clone()).collect(),
+                        ret_ty: sig.ret_ty.clone(),
+                    });
+                    continue;
+                }
+                let builder =
+                    FnBuilder::new(ast, checked, interner, &mut rodata, &mut statics, f, sig);
+                let func = builder.build();
+                functions.push(func);
+            }
+            Item::Impl(imp) => {
+                for (m_idx, f) in imp.methods.iter().enumerate() {
+                    if let Some(&fn_id) = checked.item_impl_fn_ids.get(&(item_idx, m_idx)) {
+                        let sig = &checked.fn_sigs[fn_id];
+                        let builder = FnBuilder::new(
+                            ast,
+                            checked,
+                            interner,
+                            &mut rodata,
+                            &mut statics,
+                            f,
+                            sig,
+                        );
+                        let func = builder.build();
+                        functions.push(func);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -433,19 +522,40 @@ pub fn lower(ast: &Ast, checked: &CheckedProgram, interner: &Interner) -> MirPro
             MirStruct {
                 name: unique_name,
                 packed: s.packed,
+                align: s.align,
+                tail_pad: s.tail_pad,
                 fields: s.fields.iter().map(|(_, t)| t.clone()).collect(),
             }
         })
         .collect();
+    let mut seen_enum_names: HashMap<String, usize> = HashMap::new();
     let enums: Vec<MirEnum> = checked
         .enums
         .iter()
-        .map(|e| MirEnum {
-            name: interner.resolve(e.name).to_owned(),
-            backing_ty: e.backing_ty.clone(),
+        .map(|e| {
+            let base = interner.resolve(e.name).to_owned();
+            let count = seen_enum_names.entry(base.clone()).or_insert(0);
+            let unique_name = if *count == 0 {
+                base
+            } else {
+                format!("{base}_{count}")
+            };
+            *count += 1;
+            MirEnum {
+                name: unique_name,
+                backing_ty: e.backing_ty.clone(),
+                is_tagged: e.is_tagged,
+                payload_size: e.payload_size,
+                payload_align: e.payload_align,
+            }
         })
         .collect();
 
+    let extern_symbols: Vec<String> = checked
+        .extern_symbols
+        .iter()
+        .map(|es| es.link_name.clone())
+        .collect();
     let entry_fn = checked
         .entry_fn
         .map(|fid| checked.fn_sigs[fid].link_name.clone());
@@ -453,16 +563,25 @@ pub fn lower(ast: &Ast, checked: &CheckedProgram, interner: &Interner) -> MirPro
         structs,
         enums,
         statics,
+        extern_symbols,
+        extern_fns,
         rodata,
         functions,
         entry_fn,
+        has_fpu: checked.has_fpu,
     }
 }
 
 struct LoopCtx {
     break_bb: BlockId,
     continue_bb: BlockId,
-    critical_depth: usize,
+    action_depth: usize,
+}
+
+#[derive(Clone)]
+enum ScopeAction {
+    CriticalExit(LocalId),
+    Defer(Vec<StmtId>),
 }
 
 #[derive(Clone)]
@@ -475,6 +594,7 @@ struct FnBuilder<'a> {
     ast: &'a Ast,
     checked: &'a CheckedProgram,
     interner: &'a Interner,
+    ptr_bits: u8,
     rodata: &'a mut Vec<Vec<u8>>,
     statics: &'a mut Vec<MirStatic>,
     decl: &'a FnDecl,
@@ -488,7 +608,7 @@ struct FnBuilder<'a> {
     cur_terminated: bool,
     scopes: Vec<HashMap<SymbolId, LocalBinding>>,
     loops: Vec<LoopCtx>,
-    critical_stack: Vec<LocalId>,
+    scope_actions: Vec<ScopeAction>,
     cur_span: Span,
 }
 
@@ -506,6 +626,7 @@ impl<'a> FnBuilder<'a> {
             ast,
             checked,
             interner,
+            ptr_bits: checked.ptr_bits,
             rodata,
             statics,
             decl,
@@ -519,7 +640,7 @@ impl<'a> FnBuilder<'a> {
             cur_terminated: false,
             scopes: vec![HashMap::new()],
             loops: Vec::new(),
-            critical_stack: Vec::new(),
+            scope_actions: Vec::new(),
             cur_span: decl.span,
         };
         let entry = builder.new_block();
@@ -592,6 +713,7 @@ impl<'a> FnBuilder<'a> {
         }
         match &self.ast.expr(id).kind {
             ExprKind::IntLit(v) => Some(MirConst::Int(*v, expected_ty.clone())),
+            ExprKind::FloatLit(v) => Some(MirConst::Float(*v, expected_ty.clone())),
             ExprKind::BoolLit(b) => Some(MirConst::Bool(*b)),
             ExprKind::ArrayLit(elems) => {
                 let Ty::Array { elem, .. } = expected_ty else {
@@ -613,6 +735,9 @@ impl<'a> FnBuilder<'a> {
     fn build(mut self) -> MirFunction {
         self.lower_stmts(&self.decl.body);
         if !self.cur_terminated {
+            self.run_scope_actions_from(0);
+        }
+        if !self.cur_terminated {
             if self.ret_ty == Ty::Unit {
                 self.terminate(Terminator::Return(None));
             } else {
@@ -628,6 +753,36 @@ impl<'a> FnBuilder<'a> {
             locals: self.locals,
             blocks: self.blocks,
         }
+    }
+
+    /// Executes active `ScopeAction`s from the top of the stack down to `mark` (LIFO),
+    /// without mutating `self.scope_actions` (safe for early exit in one CFG branch).
+    fn run_scope_actions_from(&mut self, mark: usize) {
+        let actions: Vec<ScopeAction> = self.scope_actions[mark..].iter().rev().cloned().collect();
+        for act in actions {
+            if self.cur_terminated {
+                break;
+            }
+            match act {
+                ScopeAction::CriticalExit(saved) => {
+                    self.push_stmt(MirStmt::CriticalExit { saved });
+                }
+                ScopeAction::Defer(body) => {
+                    self.lower_block_scoped(&body);
+                }
+            }
+        }
+    }
+
+    fn lower_block_scoped(&mut self, stmts: &[StmtId]) {
+        let mark = self.scope_actions.len();
+        self.scopes.push(HashMap::new());
+        self.lower_stmts(stmts);
+        if !self.cur_terminated {
+            self.run_scope_actions_from(mark);
+        }
+        self.scope_actions.truncate(mark);
+        self.scopes.pop();
     }
 
     fn lower_stmts(&mut self, stmts: &[StmtId]) {
@@ -664,6 +819,7 @@ impl<'a> FnBuilder<'a> {
                         ty: init_ty.clone(),
                         init: Some(mc),
                         section: None,
+                        align: None,
                     });
                     self.scopes
                         .last_mut()
@@ -776,6 +932,89 @@ impl<'a> FnBuilder<'a> {
                             MmioAccess::Ro | MmioAccess::Wo => unreachable!(),
                         }
                     }
+                    AssignTarget::StructBitfield {
+                        place,
+                        width,
+                        lo,
+                        hi,
+                        is_single_bit,
+                    } => {
+                        let mp = self.lower_resolved_place(&place);
+                        let reg_ty = Ty::from_reg_width(width);
+                        let raw_val = self.lower_expr(*value);
+                        let val_w = if is_single_bit {
+                            let c = self.alloc_local(reg_ty.clone());
+                            self.push_stmt(MirStmt::Assign(
+                                c,
+                                Rvalue::Cast {
+                                    operand: raw_val,
+                                    from: Ty::Bool,
+                                    to: reg_ty.clone(),
+                                },
+                            ));
+                            Operand::Local(c, reg_ty.clone())
+                        } else {
+                            raw_val
+                        };
+                        let bf_bits = (hi - lo) as u32 + 1;
+                        let fmask: u128 = if bf_bits >= 64 {
+                            u64::MAX as u128
+                        } else {
+                            (1u128 << bf_bits) - 1
+                        };
+                        let wmask: u128 = if width.bits() == 64 {
+                            u64::MAX as u128
+                        } else {
+                            (1u128 << width.bits()) - 1
+                        };
+                        let clear_mask = wmask & !(fmask << lo);
+                        let cur = self.alloc_local(reg_ty.clone());
+                        self.push_stmt(MirStmt::Assign(cur, Rvalue::PlaceRead(mp.clone())));
+                        let cleared = self.alloc_local(reg_ty.clone());
+                        self.push_stmt(MirStmt::Assign(
+                            cleared,
+                            Rvalue::Binary {
+                                op: BinaryOp::BitAnd,
+                                lhs: Operand::Local(cur, reg_ty.clone()),
+                                rhs: Operand::IntConst(clear_mask, reg_ty.clone()),
+                                ty: reg_ty.clone(),
+                            },
+                        ));
+                        let masked = self.alloc_local(reg_ty.clone());
+                        self.push_stmt(MirStmt::Assign(
+                            masked,
+                            Rvalue::Binary {
+                                op: BinaryOp::BitAnd,
+                                lhs: val_w,
+                                rhs: Operand::IntConst(fmask, reg_ty.clone()),
+                                ty: reg_ty.clone(),
+                            },
+                        ));
+                        let shifted = self.alloc_local(reg_ty.clone());
+                        self.push_stmt(MirStmt::Assign(
+                            shifted,
+                            Rvalue::Binary {
+                                op: BinaryOp::Shl,
+                                lhs: Operand::Local(masked, reg_ty.clone()),
+                                rhs: Operand::IntConst(lo as u128, reg_ty.clone()),
+                                ty: reg_ty.clone(),
+                            },
+                        ));
+                        let updated = self.alloc_local(reg_ty.clone());
+                        self.push_stmt(MirStmt::Assign(
+                            updated,
+                            Rvalue::Binary {
+                                op: BinaryOp::BitOr,
+                                lhs: Operand::Local(cleared, reg_ty.clone()),
+                                rhs: Operand::Local(shifted, reg_ty.clone()),
+                                ty: reg_ty.clone(),
+                            },
+                        ));
+                        self.push_stmt(MirStmt::PlaceAssign {
+                            place: mp,
+                            value: Operand::Local(updated, reg_ty),
+                        });
+                    }
                 }
             }
             StmtKind::Expr(e) => {
@@ -784,8 +1023,14 @@ impl<'a> FnBuilder<'a> {
                     ExprResolution::AtomicOp { .. }
                         | ExprResolution::Assert
                         | ExprResolution::AssertEq
-                ) && let ExprKind::Call { args, .. } | ExprKind::NsCall { args, .. } =
-                    &self.ast.expr(*e).kind
+                        | ExprResolution::BitIntrinsic(_)
+                        | ExprResolution::RotIntrinsic(_)
+                        | ExprResolution::Barrier(_)
+                        | ExprResolution::ImplMethodCall { .. }
+                        | ExprResolution::TaggedEnumInit { .. }
+                ) && let ExprKind::Call { args, .. }
+                | ExprKind::NsCall { args, .. }
+                | ExprKind::PathCall { args, .. } = &self.ast.expr(*e).kind
                 {
                     let fn_id = self.checked.call_targets[e];
                     let sig = &self.checked.fn_sigs[fn_id];
@@ -806,13 +1051,12 @@ impl<'a> FnBuilder<'a> {
                 let _ = self.lower_expr(*e);
             }
             StmtKind::Return(opt) => {
-                // Evaluate return expression BEFORE exiting critical sections so shared reads are protected.
+                // Evaluate return expression BEFORE running defers and exiting critical sections.
                 let val = opt.map(|e| self.lower_expr(e));
-                let active: Vec<LocalId> = self.critical_stack.iter().rev().copied().collect();
-                for saved in active {
-                    self.push_stmt(MirStmt::CriticalExit { saved });
+                self.run_scope_actions_from(0);
+                if !self.cur_terminated {
+                    self.terminate(Terminator::Return(val));
                 }
-                self.terminate(Terminator::Return(val));
             }
             StmtKind::Wait { cond, timeout } => {
                 if let Some((limit, on_timeout)) = timeout {
@@ -870,9 +1114,7 @@ impl<'a> FnBuilder<'a> {
                     self.terminate(Terminator::Goto(hdr_bb));
 
                     self.switch_to(timeout_bb);
-                    self.scopes.push(HashMap::new());
-                    self.lower_stmts(on_timeout);
-                    self.scopes.pop();
+                    self.lower_block_scoped(on_timeout);
                     if !self.cur_terminated {
                         self.terminate(Terminator::Goto(done_bb));
                     }
@@ -897,14 +1139,15 @@ impl<'a> FnBuilder<'a> {
             StmtKind::Critical { body } => {
                 let saved = self.alloc_local(Ty::Usize);
                 self.push_stmt(MirStmt::CriticalEnter { saved });
-                self.critical_stack.push(saved);
-                self.scopes.push(HashMap::new());
-                self.lower_stmts(body);
-                self.scopes.pop();
-                self.critical_stack.pop();
+                self.scope_actions.push(ScopeAction::CriticalExit(saved));
+                self.lower_block_scoped(body);
+                self.scope_actions.pop();
                 if !self.cur_terminated {
                     self.push_stmt(MirStmt::CriticalExit { saved });
                 }
+            }
+            StmtKind::Defer { body } => {
+                self.scope_actions.push(ScopeAction::Defer(body.clone()));
             }
             StmtKind::If {
                 cond,
@@ -923,9 +1166,7 @@ impl<'a> FnBuilder<'a> {
                 });
 
                 self.switch_to(then_bb);
-                self.scopes.push(HashMap::new());
-                self.lower_stmts(then_body);
-                self.scopes.pop();
+                self.lower_block_scoped(then_body);
                 let then_live = !self.cur_terminated;
                 if then_live {
                     self.terminate(Terminator::Goto(merge_bb));
@@ -933,9 +1174,7 @@ impl<'a> FnBuilder<'a> {
 
                 self.switch_to(else_bb);
                 if let Some(eb) = else_body {
-                    self.scopes.push(HashMap::new());
-                    self.lower_stmts(eb);
-                    self.scopes.pop();
+                    self.lower_block_scoped(eb);
                 }
                 let else_live = !self.cur_terminated;
                 if else_live {
@@ -971,11 +1210,9 @@ impl<'a> FnBuilder<'a> {
                 self.loops.push(LoopCtx {
                     break_bb: exit_bb,
                     continue_bb: hdr_bb,
-                    critical_depth: self.critical_stack.len(),
+                    action_depth: self.scope_actions.len(),
                 });
-                self.scopes.push(HashMap::new());
-                self.lower_stmts(body);
-                self.scopes.pop();
+                self.lower_block_scoped(body);
                 self.loops.pop();
                 if !self.cur_terminated {
                     self.terminate(Terminator::Goto(hdr_bb));
@@ -992,11 +1229,9 @@ impl<'a> FnBuilder<'a> {
                 self.loops.push(LoopCtx {
                     break_bb: exit_bb,
                     continue_bb: body_bb,
-                    critical_depth: self.critical_stack.len(),
+                    action_depth: self.scope_actions.len(),
                 });
-                self.scopes.push(HashMap::new());
-                self.lower_stmts(body);
-                self.scopes.pop();
+                self.lower_block_scoped(body);
                 self.loops.pop();
                 if !self.cur_terminated {
                     self.terminate(Terminator::Goto(body_bb));
@@ -1120,10 +1355,11 @@ impl<'a> FnBuilder<'a> {
                     }
                 }
 
+                let loop_action_mark = self.scope_actions.len();
                 self.loops.push(LoopCtx {
                     break_bb: exit_bb,
                     continue_bb: latch_bb,
-                    critical_depth: self.critical_stack.len(),
+                    action_depth: loop_action_mark,
                 });
                 self.scopes.push(HashMap::new());
                 self.scopes
@@ -1131,6 +1367,10 @@ impl<'a> FnBuilder<'a> {
                     .unwrap()
                     .insert(*var, LocalBinding::Local(elem_local, elem_ty));
                 self.lower_stmts(body);
+                if !self.cur_terminated {
+                    self.run_scope_actions_from(loop_action_mark);
+                }
+                self.scope_actions.truncate(loop_action_mark);
                 self.scopes.pop();
                 self.loops.pop();
                 if !self.cur_terminated {
@@ -1156,34 +1396,194 @@ impl<'a> FnBuilder<'a> {
 
                 self.switch_to(exit_bb);
             }
+            StmtKind::ForRange {
+                var,
+                start,
+                end,
+                inclusive,
+                body,
+                ..
+            } => {
+                let elem_ty = self.checked.for_range_tys[&stmt_id].clone();
+                let start_op = self.lower_expr(*start);
+                let end_op = self.lower_expr(*end);
+                let cur_local = self.alloc_local(elem_ty.clone());
+                let end_local = self.alloc_local(elem_ty.clone());
+                self.push_stmt(MirStmt::Assign(cur_local, Rvalue::Use(start_op)));
+                self.push_stmt(MirStmt::Assign(end_local, Rvalue::Use(end_op)));
+
+                let body_bb = self.new_block();
+                let latch_bb = self.new_block();
+                let exit_bb = self.new_block();
+
+                if *inclusive {
+                    // Safe inclusive loop: never overflows even when `end == T::MAX`.
+                    let entry_ok = self.alloc_local(Ty::Bool);
+                    self.push_stmt(MirStmt::Assign(
+                        entry_ok,
+                        Rvalue::Binary {
+                            op: BinaryOp::Le,
+                            lhs: Operand::Local(cur_local, elem_ty.clone()),
+                            rhs: Operand::Local(end_local, elem_ty.clone()),
+                            ty: Ty::Bool,
+                        },
+                    ));
+                    self.terminate(Terminator::Branch {
+                        cond: Operand::Local(entry_ok, Ty::Bool),
+                        then_bb: body_bb,
+                        else_bb: exit_bb,
+                    });
+
+                    self.switch_to(body_bb);
+                    let var_local = self.alloc_local(elem_ty.clone());
+                    self.push_stmt(MirStmt::Assign(
+                        var_local,
+                        Rvalue::Use(Operand::Local(cur_local, elem_ty.clone())),
+                    ));
+                    let loop_action_mark = self.scope_actions.len();
+                    self.loops.push(LoopCtx {
+                        break_bb: exit_bb,
+                        continue_bb: latch_bb,
+                        action_depth: loop_action_mark,
+                    });
+                    self.scopes.push(HashMap::new());
+                    self.scopes
+                        .last_mut()
+                        .unwrap()
+                        .insert(*var, LocalBinding::Local(var_local, elem_ty.clone()));
+                    self.lower_stmts(body);
+                    if !self.cur_terminated {
+                        self.run_scope_actions_from(loop_action_mark);
+                    }
+                    self.scope_actions.truncate(loop_action_mark);
+                    self.scopes.pop();
+                    self.loops.pop();
+                    if !self.cur_terminated {
+                        self.terminate(Terminator::Goto(latch_bb));
+                    }
+
+                    self.switch_to(latch_bb);
+                    let at_end = self.alloc_local(Ty::Bool);
+                    self.push_stmt(MirStmt::Assign(
+                        at_end,
+                        Rvalue::Binary {
+                            op: BinaryOp::Eq,
+                            lhs: Operand::Local(cur_local, elem_ty.clone()),
+                            rhs: Operand::Local(end_local, elem_ty.clone()),
+                            ty: Ty::Bool,
+                        },
+                    ));
+                    let inc_bb = self.new_block();
+                    self.terminate(Terminator::Branch {
+                        cond: Operand::Local(at_end, Ty::Bool),
+                        then_bb: exit_bb,
+                        else_bb: inc_bb,
+                    });
+
+                    self.switch_to(inc_bb);
+                    let next_cur = self.alloc_local(elem_ty.clone());
+                    self.push_stmt(MirStmt::Assign(
+                        next_cur,
+                        Rvalue::Binary {
+                            op: BinaryOp::WrapAdd,
+                            lhs: Operand::Local(cur_local, elem_ty.clone()),
+                            rhs: Operand::IntConst(1, elem_ty.clone()),
+                            ty: elem_ty.clone(),
+                        },
+                    ));
+                    self.push_stmt(MirStmt::Assign(
+                        cur_local,
+                        Rvalue::Use(Operand::Local(next_cur, elem_ty)),
+                    ));
+                    self.terminate(Terminator::Goto(body_bb));
+                } else {
+                    let hdr_bb = self.new_block();
+                    self.terminate(Terminator::Goto(hdr_bb));
+
+                    self.switch_to(hdr_bb);
+                    let cmp_local = self.alloc_local(Ty::Bool);
+                    self.push_stmt(MirStmt::Assign(
+                        cmp_local,
+                        Rvalue::Binary {
+                            op: BinaryOp::Lt,
+                            lhs: Operand::Local(cur_local, elem_ty.clone()),
+                            rhs: Operand::Local(end_local, elem_ty.clone()),
+                            ty: Ty::Bool,
+                        },
+                    ));
+                    self.terminate(Terminator::Branch {
+                        cond: Operand::Local(cmp_local, Ty::Bool),
+                        then_bb: body_bb,
+                        else_bb: exit_bb,
+                    });
+
+                    self.switch_to(body_bb);
+                    let var_local = self.alloc_local(elem_ty.clone());
+                    self.push_stmt(MirStmt::Assign(
+                        var_local,
+                        Rvalue::Use(Operand::Local(cur_local, elem_ty.clone())),
+                    ));
+                    let loop_action_mark = self.scope_actions.len();
+                    self.loops.push(LoopCtx {
+                        break_bb: exit_bb,
+                        continue_bb: latch_bb,
+                        action_depth: loop_action_mark,
+                    });
+                    self.scopes.push(HashMap::new());
+                    self.scopes
+                        .last_mut()
+                        .unwrap()
+                        .insert(*var, LocalBinding::Local(var_local, elem_ty.clone()));
+                    self.lower_stmts(body);
+                    if !self.cur_terminated {
+                        self.run_scope_actions_from(loop_action_mark);
+                    }
+                    self.scope_actions.truncate(loop_action_mark);
+                    self.scopes.pop();
+                    self.loops.pop();
+                    if !self.cur_terminated {
+                        self.terminate(Terminator::Goto(latch_bb));
+                    }
+
+                    self.switch_to(latch_bb);
+                    let next_cur = self.alloc_local(elem_ty.clone());
+                    self.push_stmt(MirStmt::Assign(
+                        next_cur,
+                        Rvalue::Binary {
+                            op: BinaryOp::WrapAdd,
+                            lhs: Operand::Local(cur_local, elem_ty.clone()),
+                            rhs: Operand::IntConst(1, elem_ty.clone()),
+                            ty: elem_ty.clone(),
+                        },
+                    ));
+                    self.push_stmt(MirStmt::Assign(
+                        cur_local,
+                        Rvalue::Use(Operand::Local(next_cur, elem_ty)),
+                    ));
+                    self.terminate(Terminator::Goto(hdr_bb));
+                }
+
+                self.switch_to(exit_bb);
+            }
+            StmtKind::StaticAssert { .. } => {}
             StmtKind::Break => {
                 if let Some(ctx) = self.loops.last() {
                     let target = ctx.break_bb;
-                    let cdepth = ctx.critical_depth;
-                    let active: Vec<LocalId> = self.critical_stack[cdepth..]
-                        .iter()
-                        .rev()
-                        .copied()
-                        .collect();
-                    for saved in active {
-                        self.push_stmt(MirStmt::CriticalExit { saved });
+                    let adepth = ctx.action_depth;
+                    self.run_scope_actions_from(adepth);
+                    if !self.cur_terminated {
+                        self.terminate(Terminator::Goto(target));
                     }
-                    self.terminate(Terminator::Goto(target));
                 }
             }
             StmtKind::Continue => {
                 if let Some(ctx) = self.loops.last() {
                     let target = ctx.continue_bb;
-                    let cdepth = ctx.critical_depth;
-                    let active: Vec<LocalId> = self.critical_stack[cdepth..]
-                        .iter()
-                        .rev()
-                        .copied()
-                        .collect();
-                    for saved in active {
-                        self.push_stmt(MirStmt::CriticalExit { saved });
+                    let adepth = ctx.action_depth;
+                    self.run_scope_actions_from(adepth);
+                    if !self.cur_terminated {
+                        self.terminate(Terminator::Goto(target));
                     }
-                    self.terminate(Terminator::Goto(target));
                 }
             }
             StmtKind::Asm { .. } => {
@@ -1242,8 +1642,37 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    fn emit_bounds_check(&mut self, index: &Operand, len: Operand) {
+        if let (Operand::IntConst(iv, _), Operand::IntConst(lv, _)) = (index, &len)
+            && *iv < *lv
+        {
+            return;
+        }
+        let oob = self.alloc_local(Ty::Bool);
+        self.push_stmt(MirStmt::Assign(
+            oob,
+            Rvalue::Binary {
+                op: BinaryOp::Ge,
+                lhs: index.clone(),
+                rhs: len,
+                ty: Ty::Bool,
+            },
+        ));
+        let trap_bb = self.new_block();
+        let ok_bb = self.new_block();
+        self.terminate(Terminator::Branch {
+            cond: Operand::Local(oob, Ty::Bool),
+            then_bb: trap_bb,
+            else_bb: ok_bb,
+        });
+        self.switch_to(trap_bb);
+        self.push_stmt(MirStmt::Trap);
+        self.terminate(Terminator::Unreachable);
+        self.switch_to(ok_bb);
+    }
+
     fn lower_resolved_place(&mut self, rp: &ResolvedPlace) -> MirPlace {
-        let base = match &rp.base {
+        let mut base = match &rp.base {
             PlaceBase::Local(sym) => match self.lookup_binding(*sym) {
                 LocalBinding::Local(lid, _) => MirPlaceBase::Local(lid),
                 LocalBinding::ConstStatic(sid, _) => MirPlaceBase::Static(sid),
@@ -1284,6 +1713,9 @@ impl<'a> FnBuilder<'a> {
             } => {
                 let s = self.lower_expr(*slice);
                 let idx = self.lower_expr(*index);
+                let slen = self.alloc_local(Ty::Usize);
+                self.push_stmt(MirStmt::Assign(slen, Rvalue::SliceLen(s.clone())));
+                self.emit_bounds_check(&idx, Operand::Local(slen, Ty::Usize));
                 let base_ptr_ty = Ty::Ptr {
                     mutable: rp.mutable,
                     volatile: rp.volatile,
@@ -1321,6 +1753,7 @@ impl<'a> FnBuilder<'a> {
                     len,
                 } => {
                     let idx_op = self.lower_expr(*index);
+                    self.emit_bounds_check(&idx_op, Operand::IntConst(*len as u128, Ty::Usize));
                     projs.push(MirProj::ArrayIndex {
                         elem_ty: elem_ty.clone(),
                         len: *len,
@@ -1328,11 +1761,42 @@ impl<'a> FnBuilder<'a> {
                     });
                 }
                 PlaceProj::SliceIndex { index, elem_ty } => {
+                    let slice_ty = Ty::Slice {
+                        mutable: rp.mutable,
+                        volatile: rp.volatile,
+                        elem: Box::new(elem_ty.clone()),
+                    };
+                    let slice_place = MirPlace {
+                        base,
+                        projs,
+                        ty: slice_ty.clone(),
+                        volatile: false,
+                    };
+                    let slice_lid = self.alloc_local(slice_ty.clone());
+                    self.push_stmt(MirStmt::Assign(slice_lid, Rvalue::PlaceRead(slice_place)));
+                    let slice_op = Operand::Local(slice_lid, slice_ty);
                     let idx_op = self.lower_expr(*index);
-                    projs.push(MirProj::SliceIndex {
-                        elem_ty: elem_ty.clone(),
-                        index: idx_op,
-                    });
+                    let slen = self.alloc_local(Ty::Usize);
+                    self.push_stmt(MirStmt::Assign(slen, Rvalue::SliceLen(slice_op.clone())));
+                    self.emit_bounds_check(&idx_op, Operand::Local(slen, Ty::Usize));
+                    let ptr_ty = Ty::Ptr {
+                        mutable: rp.mutable,
+                        volatile: rp.volatile,
+                        elem: Box::new(elem_ty.clone()),
+                    };
+                    let bptr = self.alloc_local(ptr_ty.clone());
+                    self.push_stmt(MirStmt::Assign(bptr, Rvalue::SlicePtr(slice_op)));
+                    let eptr = self.alloc_local(ptr_ty.clone());
+                    self.push_stmt(MirStmt::Assign(
+                        eptr,
+                        Rvalue::PtrAdd {
+                            ptr: Operand::Local(bptr, ptr_ty.clone()),
+                            index: idx_op,
+                            elem_ty: elem_ty.clone(),
+                        },
+                    ));
+                    base = MirPlaceBase::Ptr(Operand::Local(eptr, ptr_ty));
+                    projs = Vec::new();
                 }
                 PlaceProj::PtrIndex { index, elem_ty } => {
                     let idx_op = self.lower_expr(*index);
@@ -1405,11 +1869,19 @@ impl<'a> FnBuilder<'a> {
             | ExprResolution::MmioAtDynamic { .. }
             | ExprResolution::ConstInt(_)
             | ExprResolution::EnumVariant { .. }
+            | ExprResolution::TaggedEnumInit { .. }
+            | ExprResolution::StructBitfieldRead { .. }
+            | ExprResolution::BitfieldLit { .. }
+            | ExprResolution::BitIntrinsic(_)
+            | ExprResolution::RotIntrinsic(_)
+            | ExprResolution::Barrier(_)
+            | ExprResolution::ImplMethodCall { .. }
             | ExprResolution::AddrOf(_)
             | ExprResolution::Slice { .. }
             | ExprResolution::AtomicOp { .. }
             | ExprResolution::Assert
-            | ExprResolution::AssertEq => return None,
+            | ExprResolution::AssertEq
+            | ExprResolution::ExternSymbol(_) => return None,
             ExprResolution::None => {}
         }
 
@@ -1444,10 +1916,11 @@ impl<'a> FnBuilder<'a> {
             }
             ExprKind::Index { base, index } => {
                 let base_ty = self.resolved_expr_ty(*base);
-                let idx_op = self.lower_expr(*index);
                 match base_ty {
                     Ty::Array { elem, len } => {
                         let mut bp = self.try_lower_expr_as_place(*base)?;
+                        let idx_op = self.lower_expr(*index);
+                        self.emit_bounds_check(&idx_op, Operand::IntConst(len as u128, Ty::Usize));
                         bp.projs.push(MirProj::ArrayIndex {
                             elem_ty: *elem,
                             len,
@@ -1462,6 +1935,10 @@ impl<'a> FnBuilder<'a> {
                         volatile,
                     } => {
                         let s = self.lower_expr(*base);
+                        let idx_op = self.lower_expr(*index);
+                        let slen = self.alloc_local(Ty::Usize);
+                        self.push_stmt(MirStmt::Assign(slen, Rvalue::SliceLen(s.clone())));
+                        self.emit_bounds_check(&idx_op, Operand::Local(slen, Ty::Usize));
                         let ptr_ty = Ty::Ptr {
                             mutable,
                             volatile,
@@ -1491,6 +1968,7 @@ impl<'a> FnBuilder<'a> {
                         volatile,
                     } => {
                         let p = self.lower_expr(*base);
+                        let idx_op = self.lower_expr(*index);
                         let ptr_ty = Ty::Ptr {
                             mutable,
                             volatile,
@@ -1609,6 +2087,102 @@ impl<'a> FnBuilder<'a> {
                     self.lower_copy_place_to_place(df, sf, &fty);
                 }
             }
+            Ty::Enum(enum_idx) if self.checked.enums[*enum_idx].is_tagged => {
+                let en = &self.checked.enums[*enum_idx];
+                let tag_ty = en.backing_ty.clone();
+                let (chunk_ty, count) = tagged_payload_chunk(en.payload_size, en.payload_align);
+
+                // Copy tag field
+                let mut d_tag = dst.clone();
+                d_tag.projs.push(MirProj::TaggedTag {
+                    enum_idx: *enum_idx,
+                });
+                d_tag.ty = tag_ty.clone();
+                let mut s_tag = src.clone();
+                s_tag.projs.push(MirProj::TaggedTag {
+                    enum_idx: *enum_idx,
+                });
+                s_tag.ty = tag_ty.clone();
+                let t_tmp = self.alloc_local(tag_ty.clone());
+                self.push_stmt(MirStmt::Assign(t_tmp, Rvalue::PlaceRead(s_tag)));
+                self.push_stmt(MirStmt::PlaceAssign {
+                    place: d_tag,
+                    value: Operand::Local(t_tmp, tag_ty),
+                });
+
+                // Copy payload storage words via explicit loop (zero hidden memcpy)
+                let idx_local = self.alloc_local(Ty::Usize);
+                self.push_stmt(MirStmt::Assign(
+                    idx_local,
+                    Rvalue::Use(Operand::IntConst(0, Ty::Usize)),
+                ));
+                let hdr_bb = self.new_block();
+                let body_bb = self.new_block();
+                let done_bb = self.new_block();
+                self.terminate(Terminator::Goto(hdr_bb));
+
+                self.switch_to(hdr_bb);
+                let cmp = self.alloc_local(Ty::Bool);
+                self.push_stmt(MirStmt::Assign(
+                    cmp,
+                    Rvalue::Binary {
+                        op: BinaryOp::Lt,
+                        lhs: Operand::Local(idx_local, Ty::Usize),
+                        rhs: Operand::IntConst(count as u128, Ty::Usize),
+                        ty: Ty::Bool,
+                    },
+                ));
+                self.terminate(Terminator::Branch {
+                    cond: Operand::Local(cmp, Ty::Bool),
+                    then_bb: body_bb,
+                    else_bb: done_bb,
+                });
+
+                self.switch_to(body_bb);
+                let mut d_p = dst.clone();
+                d_p.projs.push(MirProj::TaggedPayload {
+                    enum_idx: *enum_idx,
+                });
+                d_p.projs.push(MirProj::ArrayIndex {
+                    elem_ty: chunk_ty.clone(),
+                    len: count,
+                    index: Operand::Local(idx_local, Ty::Usize),
+                });
+                d_p.ty = chunk_ty.clone();
+                let mut s_p = src.clone();
+                s_p.projs.push(MirProj::TaggedPayload {
+                    enum_idx: *enum_idx,
+                });
+                s_p.projs.push(MirProj::ArrayIndex {
+                    elem_ty: chunk_ty.clone(),
+                    len: count,
+                    index: Operand::Local(idx_local, Ty::Usize),
+                });
+                s_p.ty = chunk_ty.clone();
+                let w_tmp = self.alloc_local(chunk_ty.clone());
+                self.push_stmt(MirStmt::Assign(w_tmp, Rvalue::PlaceRead(s_p)));
+                self.push_stmt(MirStmt::PlaceAssign {
+                    place: d_p,
+                    value: Operand::Local(w_tmp, chunk_ty),
+                });
+
+                let next_idx = self.alloc_local(Ty::Usize);
+                self.push_stmt(MirStmt::Assign(
+                    next_idx,
+                    Rvalue::Binary {
+                        op: BinaryOp::WrapAdd,
+                        lhs: Operand::Local(idx_local, Ty::Usize),
+                        rhs: Operand::IntConst(1, Ty::Usize),
+                        ty: Ty::Usize,
+                    },
+                ));
+                self.push_stmt(MirStmt::Assign(
+                    idx_local,
+                    Rvalue::Use(Operand::Local(next_idx, Ty::Usize)),
+                ));
+                self.terminate(Terminator::Goto(hdr_bb));
+                self.switch_to(done_bb);
+            }
             _ => {
                 let tmp = self.alloc_local(ty.clone());
                 self.push_stmt(MirStmt::Assign(tmp, Rvalue::PlaceRead(src)));
@@ -1622,14 +2196,56 @@ impl<'a> FnBuilder<'a> {
 
     fn lower_expr_into_place(&mut self, dst: MirPlace, id: ExprId) {
         let ty = self.resolved_expr_ty(id);
+        match self.checked.expr_res[id.0 as usize].clone() {
+            ExprResolution::TaggedEnumInit {
+                enum_idx,
+                tag,
+                payload_ty,
+            } => {
+                let tag_ty = self.checked.enums[enum_idx].backing_ty.clone();
+                let mut tag_place = dst.clone();
+                tag_place.projs.push(MirProj::TaggedTag { enum_idx });
+                tag_place.ty = tag_ty.clone();
+                self.push_stmt(MirStmt::PlaceAssign {
+                    place: tag_place,
+                    value: Operand::IntConst(tag, tag_ty),
+                });
+                if let ExprKind::PathCall { args, .. } = &self.ast.expr(id).kind
+                    && let Some(&arg_id) = args.first()
+                {
+                    let mut p_place = dst;
+                    p_place.projs.push(MirProj::TaggedPayload { enum_idx });
+                    p_place.ty = payload_ty;
+                    self.lower_expr_into_place(p_place, arg_id);
+                }
+                return;
+            }
+            ExprResolution::EnumVariant { enum_idx, value }
+                if self.checked.enums[enum_idx].is_tagged =>
+            {
+                let tag_ty = self.checked.enums[enum_idx].backing_ty.clone();
+                let mut tag_place = dst;
+                tag_place.projs.push(MirProj::TaggedTag { enum_idx });
+                tag_place.ty = tag_ty.clone();
+                self.push_stmt(MirStmt::PlaceAssign {
+                    place: tag_place,
+                    value: Operand::IntConst(value, tag_ty),
+                });
+                return;
+            }
+            _ => {}
+        }
         match &self.ast.expr(id).kind {
+            ExprKind::SizeOf(_) | ExprKind::AlignOf(_) | ExprKind::OffsetOf { .. } => {
+                unreachable!("layout queries handled via ExprResolution::ConstInt")
+            }
             ExprKind::StructLit { .. } | ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat { .. } => {
                 self.lower_aggregate_into_place(dst, id);
             }
             _ => {
-                if matches!(ty, Ty::Array { .. } | Ty::Struct(_))
-                    && let Some(src_place) = self.try_lower_expr_as_place(id)
-                {
+                let is_agg = matches!(ty, Ty::Array { .. } | Ty::Struct(_))
+                    || matches!(ty, Ty::Enum(i) if self.checked.enums[i].is_tagged);
+                if is_agg && let Some(src_place) = self.try_lower_expr_as_place(id) {
                     self.lower_copy_place_to_place(dst, src_place, &ty);
                     return;
                 }
@@ -1655,11 +2271,38 @@ impl<'a> FnBuilder<'a> {
         resolved: &ResolvedMatch,
         result_local: Option<(LocalId, Ty)>,
     ) {
-        let scrut_op = self.lower_expr(scrutinee);
         let scrut_ty = resolved.scrutinee_ty.clone();
-        let scrut_local = self.alloc_local(scrut_ty.clone());
-        self.push_stmt(MirStmt::Assign(scrut_local, Rvalue::Use(scrut_op)));
-        let scrut_val = Operand::Local(scrut_local, scrut_ty.clone());
+        let tagged_enum_idx = match scrut_ty {
+            Ty::Enum(idx) if self.checked.enums[idx].is_tagged => Some(idx),
+            _ => None,
+        };
+        let (scrut_val, tagged_scrut_place) = if let Some(enum_idx) = tagged_enum_idx {
+            let place = if let Some(p) = self.try_lower_expr_as_place(scrutinee) {
+                p
+            } else {
+                let sl = self.alloc_local(scrut_ty.clone());
+                let p = MirPlace {
+                    base: MirPlaceBase::Local(sl),
+                    projs: Vec::new(),
+                    ty: scrut_ty.clone(),
+                    volatile: false,
+                };
+                self.lower_expr_into_place(p.clone(), scrutinee);
+                p
+            };
+            let tag_ty = self.checked.enums[enum_idx].backing_ty.clone();
+            let mut tag_place = place.clone();
+            tag_place.projs.push(MirProj::TaggedTag { enum_idx });
+            tag_place.ty = tag_ty.clone();
+            let tag_lid = self.alloc_local(tag_ty.clone());
+            self.push_stmt(MirStmt::Assign(tag_lid, Rvalue::PlaceRead(tag_place)));
+            (Operand::Local(tag_lid, tag_ty), Some((enum_idx, place)))
+        } else {
+            let scrut_op = self.lower_expr(scrutinee);
+            let scrut_local = self.alloc_local(scrut_ty.clone());
+            self.push_stmt(MirStmt::Assign(scrut_local, Rvalue::Use(scrut_op)));
+            (Operand::Local(scrut_local, scrut_ty.clone()), None)
+        };
 
         let arm_bbs: Vec<BlockId> = (0..arms.len()).map(|_| self.new_block()).collect();
         let merge_bb = self.new_block();
@@ -1683,7 +2326,7 @@ impl<'a> FnBuilder<'a> {
                     ResolvedPattern::Range { lo, hi, signed } => {
                         let span_len = (*hi - *lo) + 1;
                         if span_len <= 16 {
-                            let bits = scrut_ty.int_bits().unwrap_or(64);
+                            let bits = scrut_ty.int_bits_for(self.ptr_bits).unwrap_or(64);
                             let mask = if bits == 64 {
                                 u64::MAX as u128
                             } else {
@@ -1728,7 +2371,7 @@ impl<'a> FnBuilder<'a> {
 
         // Emit compact range-check chain for large ranges (>16 values)
         if !large_ranges.is_empty() {
-            let bits = scrut_ty.int_bits().unwrap_or(64);
+            let bits = scrut_ty.int_bits_for(self.ptr_bits).unwrap_or(64);
             let mask = if bits == 64 {
                 u64::MAX as u128
             } else {
@@ -1784,6 +2427,27 @@ impl<'a> FnBuilder<'a> {
         for (i, arm) in arms.iter().enumerate() {
             self.switch_to(arm_bbs[i]);
             self.scopes.push(HashMap::new());
+            if let (Some((enum_idx, splace)), Some((bsym, bty))) =
+                (&tagged_scrut_place, &resolved.arms[i].binding)
+            {
+                let bind_lid = self.alloc_local(bty.clone());
+                let dst = MirPlace {
+                    base: MirPlaceBase::Local(bind_lid),
+                    projs: Vec::new(),
+                    ty: bty.clone(),
+                    volatile: false,
+                };
+                let mut src = splace.clone();
+                src.projs.push(MirProj::TaggedPayload {
+                    enum_idx: *enum_idx,
+                });
+                src.ty = bty.clone();
+                self.lower_copy_place_to_place(dst, src, bty);
+                self.scopes
+                    .last_mut()
+                    .unwrap()
+                    .insert(*bsym, LocalBinding::Local(bind_lid, bty.clone()));
+            }
             match &arm.body {
                 MatchBody::Expr(e) => {
                     if let Some((res_lid, ref res_ty)) = result_local {
@@ -1799,6 +2463,7 @@ impl<'a> FnBuilder<'a> {
                     }
                 }
                 MatchBody::Block { stmts, tail } => {
+                    let arm_mark = self.scope_actions.len();
                     self.lower_stmts(stmts);
                     if !self.cur_terminated
                         && let Some(t) = *tail
@@ -1815,6 +2480,10 @@ impl<'a> FnBuilder<'a> {
                             let _ = self.lower_expr(t);
                         }
                     }
+                    if !self.cur_terminated {
+                        self.run_scope_actions_from(arm_mark);
+                    }
+                    self.scope_actions.truncate(arm_mark);
                 }
             }
             self.scopes.pop();
@@ -1912,13 +2581,247 @@ impl<'a> FnBuilder<'a> {
                 return Operand::IntConst(val, ty);
             }
             ExprResolution::EnumVariant { enum_idx, value } => {
+                if self.checked.enums[enum_idx].is_tagged {
+                    let lid = self.alloc_local(Ty::Enum(enum_idx));
+                    let tag_ty = self.checked.enums[enum_idx].backing_ty.clone();
+                    let tag_place = MirPlace {
+                        base: MirPlaceBase::Local(lid),
+                        projs: vec![MirProj::TaggedTag { enum_idx }],
+                        ty: tag_ty.clone(),
+                        volatile: false,
+                    };
+                    self.push_stmt(MirStmt::PlaceAssign {
+                        place: tag_place,
+                        value: Operand::IntConst(value, tag_ty),
+                    });
+                    return Operand::Local(lid, Ty::Enum(enum_idx));
+                }
                 return Operand::IntConst(value, Ty::Enum(enum_idx));
+            }
+            ExprResolution::TaggedEnumInit {
+                enum_idx,
+                tag,
+                payload_ty,
+            } => {
+                let lid = self.alloc_local(Ty::Enum(enum_idx));
+                let tag_ty = self.checked.enums[enum_idx].backing_ty.clone();
+                let tag_place = MirPlace {
+                    base: MirPlaceBase::Local(lid),
+                    projs: vec![MirProj::TaggedTag { enum_idx }],
+                    ty: tag_ty.clone(),
+                    volatile: false,
+                };
+                self.push_stmt(MirStmt::PlaceAssign {
+                    place: tag_place,
+                    value: Operand::IntConst(tag, tag_ty),
+                });
+                if let ExprKind::PathCall { args, .. } = &self.ast.expr(id).kind
+                    && let Some(&arg_id) = args.first()
+                {
+                    let p_place = MirPlace {
+                        base: MirPlaceBase::Local(lid),
+                        projs: vec![MirProj::TaggedPayload { enum_idx }],
+                        ty: payload_ty,
+                        volatile: false,
+                    };
+                    self.lower_expr_into_place(p_place, arg_id);
+                }
+                return Operand::Local(lid, Ty::Enum(enum_idx));
+            }
+            ExprResolution::ImplMethodCall {
+                fn_id,
+                receiver_place,
+                take_addr,
+            } => {
+                let sig = &self.checked.fn_sigs[fn_id];
+                let callee_name = sig.link_name.clone();
+                let ret_ty = sig.ret_ty.clone();
+                let self_param_ty = sig.params[0].1.clone();
+                let self_op = if let Some(rp) = receiver_place {
+                    let mp = self.lower_resolved_place(&rp);
+                    if take_addr {
+                        let plid = self.alloc_local(self_param_ty.clone());
+                        self.push_stmt(MirStmt::Assign(plid, Rvalue::AddrOf(mp)));
+                        Operand::Local(plid, self_param_ty)
+                    } else {
+                        let vlid = self.alloc_local(mp.ty.clone());
+                        let dst = MirPlace {
+                            base: MirPlaceBase::Local(vlid),
+                            projs: Vec::new(),
+                            ty: mp.ty.clone(),
+                            volatile: false,
+                        };
+                        let mpty = mp.ty.clone();
+                        self.lower_copy_place_to_place(dst, mp, &mpty);
+                        Operand::Local(vlid, mpty)
+                    }
+                } else {
+                    match &self.ast.expr(id).kind {
+                        ExprKind::MethodCall { receiver, .. } => self.lower_expr(*receiver),
+                        _ => unreachable!(),
+                    }
+                };
+                let explicit_args = match &self.ast.expr(id).kind {
+                    ExprKind::NsCall { args, .. } | ExprKind::MethodCall { args, .. } => args,
+                    _ => unreachable!(),
+                };
+                let mut lowered_args = Vec::with_capacity(1 + explicit_args.len());
+                lowered_args.push(self_op);
+                for &a in explicit_args {
+                    lowered_args.push(self.lower_expr(a));
+                }
+                if ret_ty == Ty::Unit || ret_ty == Ty::Never {
+                    self.push_stmt(MirStmt::CallVoid {
+                        callee: callee_name,
+                        args: lowered_args,
+                    });
+                    if ret_ty == Ty::Never {
+                        self.terminate(Terminator::Unreachable);
+                    }
+                    return Operand::IntConst(0, ret_ty);
+                }
+                let lid = self.alloc_local(ret_ty.clone());
+                self.push_stmt(MirStmt::Assign(
+                    lid,
+                    Rvalue::Call {
+                        callee: callee_name,
+                        args: lowered_args,
+                        ret_ty: ret_ty.clone(),
+                    },
+                ));
+                return Operand::Local(lid, ret_ty);
             }
             ExprResolution::AddrOf(rp) => {
                 let mp = self.lower_resolved_place(&rp);
                 let lid = self.alloc_local(ty.clone());
                 self.push_stmt(MirStmt::Assign(lid, Rvalue::AddrOf(mp)));
                 return Operand::Local(lid, ty);
+            }
+            ExprResolution::StructBitfieldRead {
+                struct_idx,
+                width,
+                lo,
+                hi,
+                is_single_bit,
+                deref,
+            } => {
+                let ExprKind::Field { base, .. } = &self.ast.expr(id).kind else {
+                    unreachable!();
+                };
+                let reg_ty = Ty::from_reg_width(width);
+                let raw_place = if deref {
+                    let volatile =
+                        matches!(self.resolved_expr_ty(*base), Ty::Ptr { volatile: true, .. });
+                    let ptr_op = self.lower_expr(*base);
+                    MirPlace {
+                        base: MirPlaceBase::Ptr(ptr_op),
+                        projs: vec![MirProj::Field {
+                            struct_idx,
+                            field_idx: 0,
+                            field_ty: reg_ty.clone(),
+                        }],
+                        ty: reg_ty.clone(),
+                        volatile,
+                    }
+                } else if let Some(mut bp) = self.try_lower_expr_as_place(*base) {
+                    bp.projs.push(MirProj::Field {
+                        struct_idx,
+                        field_idx: 0,
+                        field_ty: reg_ty.clone(),
+                    });
+                    bp.ty = reg_ty.clone();
+                    bp
+                } else {
+                    let sl = self.lower_expr_to_local(*base);
+                    MirPlace {
+                        base: MirPlaceBase::Local(sl),
+                        projs: vec![MirProj::Field {
+                            struct_idx,
+                            field_idx: 0,
+                            field_ty: reg_ty.clone(),
+                        }],
+                        ty: reg_ty.clone(),
+                        volatile: false,
+                    }
+                };
+                let raw_lid = self.alloc_local(reg_ty.clone());
+                self.push_stmt(MirStmt::Assign(raw_lid, Rvalue::PlaceRead(raw_place)));
+                let shifted = self.alloc_local(reg_ty.clone());
+                self.push_stmt(MirStmt::Assign(
+                    shifted,
+                    Rvalue::Binary {
+                        op: BinaryOp::Shr,
+                        lhs: Operand::Local(raw_lid, reg_ty.clone()),
+                        rhs: Operand::IntConst(lo as u128, reg_ty.clone()),
+                        ty: reg_ty.clone(),
+                    },
+                ));
+                let bf_bits = (hi - lo) as u32 + 1;
+                let fmask: u128 = if bf_bits >= 64 {
+                    u64::MAX as u128
+                } else {
+                    (1u128 << bf_bits) - 1
+                };
+                let masked = self.alloc_local(reg_ty.clone());
+                self.push_stmt(MirStmt::Assign(
+                    masked,
+                    Rvalue::Binary {
+                        op: BinaryOp::BitAnd,
+                        lhs: Operand::Local(shifted, reg_ty.clone()),
+                        rhs: Operand::IntConst(fmask, reg_ty.clone()),
+                        ty: reg_ty.clone(),
+                    },
+                ));
+                if is_single_bit {
+                    let b = self.alloc_local(Ty::Bool);
+                    self.push_stmt(MirStmt::Assign(
+                        b,
+                        Rvalue::Binary {
+                            op: BinaryOp::Ne,
+                            lhs: Operand::Local(masked, reg_ty.clone()),
+                            rhs: Operand::IntConst(0, reg_ty),
+                            ty: Ty::Bool,
+                        },
+                    ));
+                    return Operand::Local(b, Ty::Bool);
+                }
+                return Operand::Local(masked, reg_ty);
+            }
+            ExprResolution::BitIntrinsic(op) => {
+                if let ExprKind::Call { args, .. } = &self.ast.expr(id).kind {
+                    let operand = self.lower_expr(args[0]);
+                    let lid = self.alloc_local(ty.clone());
+                    self.push_stmt(MirStmt::Assign(
+                        lid,
+                        Rvalue::BitIntrinsic {
+                            op,
+                            operand,
+                            ty: ty.clone(),
+                        },
+                    ));
+                    return Operand::Local(lid, ty);
+                }
+            }
+            ExprResolution::RotIntrinsic(op) => {
+                if let ExprKind::Call { args, .. } = &self.ast.expr(id).kind {
+                    let value = self.lower_expr(args[0]);
+                    let shift = self.lower_expr(args[1]);
+                    let lid = self.alloc_local(ty.clone());
+                    self.push_stmt(MirStmt::Assign(
+                        lid,
+                        Rvalue::RotIntrinsic {
+                            op,
+                            value,
+                            shift,
+                            ty: ty.clone(),
+                        },
+                    ));
+                    return Operand::Local(lid, ty);
+                }
+            }
+            ExprResolution::Barrier(op) => {
+                self.push_stmt(MirStmt::Barrier(op));
+                return Operand::IntConst(0, Ty::Unit);
             }
             ExprResolution::Assert => {
                 let span = self.ast.expr(id).span;
@@ -1966,6 +2869,9 @@ impl<'a> FnBuilder<'a> {
                     self.switch_to(ok_bb);
                 }
                 return Operand::IntConst(0, Ty::Unit);
+            }
+            ExprResolution::ExternSymbol(esid) => {
+                return Operand::ExternSymbolAddr(esid);
             }
             ExprResolution::AtomicOp {
                 place,
@@ -2231,11 +3137,23 @@ impl<'a> FnBuilder<'a> {
                     return Operand::Local(lid, ty);
                 }
             }
-            ExprResolution::None => {}
+            ExprResolution::None | ExprResolution::BitfieldLit { .. } => {}
         }
 
         match &self.ast.expr(id).kind {
             ExprKind::IntLit(v) => Operand::IntConst(*v, ty),
+            ExprKind::FloatLit(v) => {
+                let fty = if ty == Ty::FloatLit {
+                    if self.checked.ptr_bits < 64 {
+                        Ty::F32
+                    } else {
+                        Ty::F64
+                    }
+                } else {
+                    ty
+                };
+                Operand::FloatConst(*v, fty)
+            }
             ExprKind::BoolLit(b) => Operand::BoolConst(*b),
             ExprKind::StrLit(bytes) => {
                 let str_id = self.rodata.len();
@@ -2293,6 +3211,9 @@ impl<'a> FnBuilder<'a> {
                 match base_ty {
                     Ty::Slice { volatile, .. } => {
                         let slice_op = self.lower_expr(*base);
+                        let slen = self.alloc_local(Ty::Usize);
+                        self.push_stmt(MirStmt::Assign(slen, Rvalue::SliceLen(slice_op.clone())));
+                        self.emit_bounds_check(&idx_op, Operand::Local(slen, Ty::Usize));
                         self.push_stmt(MirStmt::Assign(
                             lid,
                             Rvalue::SliceIndex {
@@ -2305,6 +3226,7 @@ impl<'a> FnBuilder<'a> {
                     }
                     Ty::Array { len, .. } => {
                         let arr_local = self.lower_expr_to_local(*base);
+                        self.emit_bounds_check(&idx_op, Operand::IntConst(len as u128, Ty::Usize));
                         let place = MirPlace {
                             base: MirPlaceBase::Local(arr_local),
                             projs: vec![MirProj::ArrayIndex {
@@ -2334,8 +3256,117 @@ impl<'a> FnBuilder<'a> {
                     Operand::Local(res_lid, ty)
                 }
             }
+            ExprKind::If {
+                cond,
+                then_stmts,
+                then_tail,
+                else_branch,
+            } => {
+                let c = self.lower_expr(*cond);
+                let then_bb = self.new_block();
+                let else_bb = self.new_block();
+                let merge_bb = self.new_block();
+                let res_lid = if ty != Ty::Unit && ty != Ty::Never {
+                    Some(self.alloc_local(ty.clone()))
+                } else {
+                    None
+                };
+
+                self.terminate(Terminator::Branch {
+                    cond: c,
+                    then_bb,
+                    else_bb,
+                });
+
+                self.switch_to(then_bb);
+                let then_mark = self.scope_actions.len();
+                self.scopes.push(HashMap::new());
+                self.lower_stmts(then_stmts);
+                if !self.cur_terminated
+                    && let Some(t) = then_tail
+                {
+                    if let Some(rl) = res_lid {
+                        let dst = MirPlace {
+                            base: MirPlaceBase::Local(rl),
+                            projs: Vec::new(),
+                            ty: ty.clone(),
+                            volatile: false,
+                        };
+                        self.lower_expr_into_place(dst, *t);
+                    } else {
+                        let _ = self.lower_expr(*t);
+                    }
+                }
+                if !self.cur_terminated {
+                    self.run_scope_actions_from(then_mark);
+                }
+                self.scope_actions.truncate(then_mark);
+                self.scopes.pop();
+                let then_live = !self.cur_terminated;
+                if then_live {
+                    self.terminate(Terminator::Goto(merge_bb));
+                }
+
+                self.switch_to(else_bb);
+                match else_branch {
+                    Some(IfElseExpr::Block { stmts, tail }) => {
+                        let else_mark = self.scope_actions.len();
+                        self.scopes.push(HashMap::new());
+                        self.lower_stmts(stmts);
+                        if !self.cur_terminated
+                            && let Some(t) = tail
+                        {
+                            if let Some(rl) = res_lid {
+                                let dst = MirPlace {
+                                    base: MirPlaceBase::Local(rl),
+                                    projs: Vec::new(),
+                                    ty: ty.clone(),
+                                    volatile: false,
+                                };
+                                self.lower_expr_into_place(dst, *t);
+                            } else {
+                                let _ = self.lower_expr(*t);
+                            }
+                        }
+                        if !self.cur_terminated {
+                            self.run_scope_actions_from(else_mark);
+                        }
+                        self.scope_actions.truncate(else_mark);
+                        self.scopes.pop();
+                    }
+                    Some(IfElseExpr::If(nested_id)) => {
+                        if let Some(rl) = res_lid {
+                            let dst = MirPlace {
+                                base: MirPlaceBase::Local(rl),
+                                projs: Vec::new(),
+                                ty: ty.clone(),
+                                volatile: false,
+                            };
+                            self.lower_expr_into_place(dst, *nested_id);
+                        } else {
+                            let _ = self.lower_expr(*nested_id);
+                        }
+                    }
+                    None => {}
+                }
+                let else_live = !self.cur_terminated;
+                if else_live {
+                    self.terminate(Terminator::Goto(merge_bb));
+                }
+
+                self.switch_to(merge_bb);
+                if !then_live && !else_live {
+                    self.terminate(Terminator::Unreachable);
+                }
+                match res_lid {
+                    Some(rl) => Operand::Local(rl, ty),
+                    None => Operand::IntConst(0, ty),
+                }
+            }
             ExprKind::MethodCall { .. } => unreachable!("method calls handled via ExprResolution"),
-            ExprKind::Call { args, .. } | ExprKind::NsCall { args, .. } => {
+            ExprKind::Call { args, .. }
+            | ExprKind::NsCall { args, .. }
+            | ExprKind::PathCall { args, .. } => {
                 let fn_id = self.checked.call_targets[&id];
                 let callee_name = self.checked.fn_sigs[fn_id].link_name.clone();
                 let lowered_args: Vec<Operand> = args.iter().map(|&a| self.lower_expr(a)).collect();
@@ -2390,6 +3421,31 @@ impl<'a> FnBuilder<'a> {
                     unreachable!("handled via ExprResolution::AddrOf")
                 }
                 UnaryOp::Neg => {
+                    if ty.is_float() {
+                        let fty = if ty == Ty::FloatLit {
+                            if self.checked.ptr_bits < 64 {
+                                Ty::F32
+                            } else {
+                                Ty::F64
+                            }
+                        } else {
+                            ty
+                        };
+                        if let ExprKind::FloatLit(val) = self.ast.expr(*expr).kind {
+                            return Operand::FloatConst(-val, fty);
+                        }
+                        let inner = self.lower_expr(*expr);
+                        let lid = self.alloc_local(fty.clone());
+                        self.push_stmt(MirStmt::Assign(
+                            lid,
+                            Rvalue::Unary {
+                                op: UnaryOp::Neg,
+                                operand: inner,
+                                ty: fty.clone(),
+                            },
+                        ));
+                        return Operand::Local(lid, fty);
+                    }
                     if let ExprKind::IntLit(val) = self.ast.expr(*expr).kind
                         && ty.is_signed()
                     {
@@ -2469,6 +3525,9 @@ impl<'a> FnBuilder<'a> {
                 Operand::Local(lid, ty)
             }
             ExprKind::Path { .. } => unreachable!("enum variant handled via ExprResolution"),
+            ExprKind::SizeOf(_) | ExprKind::AlignOf(_) | ExprKind::OffsetOf { .. } => {
+                unreachable!("layout queries handled via ExprResolution::ConstInt")
+            }
             ExprKind::StructLit { .. } | ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat { .. } => {
                 let lid = self.alloc_local(ty.clone());
                 let dst = MirPlace {
@@ -2580,6 +3639,20 @@ impl<'a> FnBuilder<'a> {
     }
 
     fn lower_binary_op(&mut self, op: BinaryOp, lhs: Operand, rhs: Operand, ty: Ty) -> Operand {
+        if lhs.ty().is_float() || ty.is_float() {
+            let res_ty = if ty == Ty::FloatLit { lhs.ty() } else { ty };
+            let lid = self.alloc_local(res_ty.clone());
+            self.push_stmt(MirStmt::Assign(
+                lid,
+                Rvalue::Binary {
+                    op,
+                    lhs,
+                    rhs,
+                    ty: res_ty.clone(),
+                },
+            ));
+            return Operand::Local(lid, res_ty);
+        }
         match op {
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => {
                 let ov_op = match op {
@@ -2672,6 +3745,44 @@ impl<'a> FnBuilder<'a> {
                 ));
                 Operand::Local(lid, ty)
             }
+            BinaryOp::Shl | BinaryOp::Shr => {
+                // Guard against shift amount >= bitwidth (or negative signed shift) via `@llvm.trap()`.
+                let op_ty = lhs.ty();
+                let bits = op_ty.int_bits_for(self.ptr_bits).unwrap_or(64) as u128;
+                let statically_ok = matches!(&rhs, Operand::IntConst(v, _) if *v < bits);
+                if !statically_ok {
+                    let oob = self.alloc_local(Ty::Bool);
+                    self.push_stmt(MirStmt::Assign(
+                        oob,
+                        Rvalue::ShiftOutOfBounds {
+                            rhs: rhs.clone(),
+                            ty: op_ty,
+                        },
+                    ));
+                    let trap_bb = self.new_block();
+                    let ok_bb = self.new_block();
+                    self.terminate(Terminator::Branch {
+                        cond: Operand::Local(oob, Ty::Bool),
+                        then_bb: trap_bb,
+                        else_bb: ok_bb,
+                    });
+                    self.switch_to(trap_bb);
+                    self.push_stmt(MirStmt::Trap);
+                    self.terminate(Terminator::Unreachable);
+                    self.switch_to(ok_bb);
+                }
+                let lid = self.alloc_local(ty.clone());
+                self.push_stmt(MirStmt::Assign(
+                    lid,
+                    Rvalue::Binary {
+                        op,
+                        lhs,
+                        rhs,
+                        ty: ty.clone(),
+                    },
+                ));
+                Operand::Local(lid, ty)
+            }
             _ => {
                 let lid = self.alloc_local(ty.clone());
                 self.push_stmt(MirStmt::Assign(
@@ -2718,6 +3829,95 @@ impl<'a> FnBuilder<'a> {
         let ty = self.resolved_expr_ty(id);
         match &self.ast.expr(id).kind {
             ExprKind::StructLit { fields, .. } => {
+                if let ExprResolution::BitfieldLit {
+                    struct_idx,
+                    width,
+                    is_raw,
+                } = self.checked.expr_res[id.0 as usize]
+                {
+                    let reg_ty = Ty::from_reg_width(width);
+                    let packed_op = if is_raw {
+                        self.lower_expr(fields[0].2)
+                    } else {
+                        let acc = self.alloc_local(reg_ty.clone());
+                        self.push_stmt(MirStmt::Assign(
+                            acc,
+                            Rvalue::Use(Operand::IntConst(0, reg_ty.clone())),
+                        ));
+                        let bfs = self.checked.structs[struct_idx].bitfields.clone();
+                        for &(f_sym, _, f_expr) in fields {
+                            let bf = bfs[&f_sym];
+                            let fv = self.lower_expr(f_expr);
+                            let fv_w = if bf.is_single_bit {
+                                let c = self.alloc_local(reg_ty.clone());
+                                self.push_stmt(MirStmt::Assign(
+                                    c,
+                                    Rvalue::Cast {
+                                        operand: fv,
+                                        from: Ty::Bool,
+                                        to: reg_ty.clone(),
+                                    },
+                                ));
+                                Operand::Local(c, reg_ty.clone())
+                            } else {
+                                fv
+                            };
+                            let bf_bits = (bf.hi - bf.lo) as u32 + 1;
+                            let fmask: u128 = if bf_bits >= 64 {
+                                u64::MAX as u128
+                            } else {
+                                (1u128 << bf_bits) - 1
+                            };
+                            let m = self.alloc_local(reg_ty.clone());
+                            self.push_stmt(MirStmt::Assign(
+                                m,
+                                Rvalue::Binary {
+                                    op: BinaryOp::BitAnd,
+                                    lhs: fv_w,
+                                    rhs: Operand::IntConst(fmask, reg_ty.clone()),
+                                    ty: reg_ty.clone(),
+                                },
+                            ));
+                            let sh = self.alloc_local(reg_ty.clone());
+                            self.push_stmt(MirStmt::Assign(
+                                sh,
+                                Rvalue::Binary {
+                                    op: BinaryOp::Shl,
+                                    lhs: Operand::Local(m, reg_ty.clone()),
+                                    rhs: Operand::IntConst(bf.lo as u128, reg_ty.clone()),
+                                    ty: reg_ty.clone(),
+                                },
+                            ));
+                            let next = self.alloc_local(reg_ty.clone());
+                            self.push_stmt(MirStmt::Assign(
+                                next,
+                                Rvalue::Binary {
+                                    op: BinaryOp::BitOr,
+                                    lhs: Operand::Local(acc, reg_ty.clone()),
+                                    rhs: Operand::Local(sh, reg_ty.clone()),
+                                    ty: reg_ty.clone(),
+                                },
+                            ));
+                            self.push_stmt(MirStmt::Assign(
+                                acc,
+                                Rvalue::Use(Operand::Local(next, reg_ty.clone())),
+                            ));
+                        }
+                        Operand::Local(acc, reg_ty.clone())
+                    };
+                    let mut raw_dst = dst;
+                    raw_dst.projs.push(MirProj::Field {
+                        struct_idx,
+                        field_idx: 0,
+                        field_ty: reg_ty.clone(),
+                    });
+                    raw_dst.ty = reg_ty;
+                    self.push_stmt(MirStmt::PlaceAssign {
+                        place: raw_dst,
+                        value: packed_op,
+                    });
+                    return;
+                }
                 let Ty::Struct(struct_idx) = ty else {
                     unreachable!();
                 };
@@ -2750,8 +3950,8 @@ impl<'a> FnBuilder<'a> {
                     self.lower_expr_into_place(elem_place, e);
                 }
             }
-            ExprKind::ArrayRepeat { value, len } => {
-                let Ty::Array { elem, .. } = ty else {
+            ExprKind::ArrayRepeat { value, .. } => {
+                let Ty::Array { elem, len } = ty else {
                     unreachable!();
                 };
                 let val_op = self.lower_expr(*value);
@@ -2773,7 +3973,7 @@ impl<'a> FnBuilder<'a> {
                     Rvalue::Binary {
                         op: BinaryOp::Lt,
                         lhs: Operand::Local(idx_local, Ty::Usize),
-                        rhs: Operand::IntConst(*len as u128, Ty::Usize),
+                        rhs: Operand::IntConst(len as u128, Ty::Usize),
                         ty: Ty::Bool,
                     },
                 ));
@@ -2787,7 +3987,7 @@ impl<'a> FnBuilder<'a> {
                 let mut elem_place = dst.clone();
                 elem_place.projs.push(MirProj::ArrayIndex {
                     elem_ty: (*elem).clone(),
-                    len: *len,
+                    len,
                     index: Operand::Local(idx_local, Ty::Usize),
                 });
                 elem_place.ty = (*elem).clone();

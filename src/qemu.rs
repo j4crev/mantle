@@ -63,14 +63,43 @@ pub fn run_interactive_gdb(board: &BoardProfile, elf: &Path, gdb: bool) -> Resul
     Ok(status.code().unwrap_or(1))
 }
 
+/// Builds QEMU arguments for `mantle test`, enabling ARM semihosting on Cortex-M so `SYS_EXIT`
+/// shuts QEMU down cleanly once the test suite completes.
+pub fn qemu_args_for_test(board: &BoardProfile, elf: &Path) -> Vec<String> {
+    let mut args = qemu_args_with_gdb(board, elf, false);
+    if board.output_arch == "arm" {
+        args.push("-semihosting-config".to_owned());
+        args.push("enable=on,target=native".to_owned());
+    }
+    args
+}
+
 /// Runs the compiled ELF in QEMU and captures UART output with a timeout (for automated tests).
 pub fn run_captured(
     board: &BoardProfile,
     elf: &Path,
     timeout: Duration,
 ) -> Result<QemuResult, String> {
+    run_captured_with_args(board, qemu_args(board, elf), elf, timeout)
+}
+
+/// Runs a compiled `@test` runner ELF in QEMU and captures UART output with a timeout.
+pub fn run_captured_test(
+    board: &BoardProfile,
+    elf: &Path,
+    timeout: Duration,
+) -> Result<QemuResult, String> {
+    run_captured_with_args(board, qemu_args_for_test(board, elf), elf, timeout)
+}
+
+fn run_captured_with_args(
+    board: &BoardProfile,
+    args: Vec<String>,
+    elf: &Path,
+    timeout: Duration,
+) -> Result<QemuResult, String> {
     let mut child = Command::new(board.qemu_bin)
-        .args(qemu_args(board, elf))
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

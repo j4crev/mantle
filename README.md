@@ -112,9 +112,11 @@ mantle svd   <chip.svd> [-o out.mantle] # Generate `mmio` blocks from CMSIS-SVD 
 `[target]` can be a single `.mantle` file, a project directory, a `mantle.toml` path, or omitted (auto-loads `./mantle.toml`).
 
 Common options:
-- `--board <name>` — target board profile (`riscv64-qemu-virt`, `aarch64-qemu-virt`, `arm-cortex-m4`, `arm-cortex-m4-qemu`; default: `riscv64-qemu-virt`)
+- `--board <name>` — target board profile (`riscv64-qemu-virt`, `riscv64-qemu-virt-fp`, `aarch64-qemu-virt`, `arm-cortex-m4`, `arm-cortex-m4f`, `arm-cortex-m4-qemu`; default: `riscv64-qemu-virt`)
 - `--opt <0|2|z>` — optimization level (default: `2`)
 - `--format <elf|bin|hex>` — output image format for `build` (`elf`, flat binary `bin`, or Intel HEX `hex`; default: `elf`)
+- `--link-obj <path>` — link an additional external `.o`/`.a` object or archive (repeatable; also configurable via `extra_objects` / `libs` in `mantle.toml`)
+- `--filter <substr>` — for `test`, run only `@test` / `@test(should_trap)` functions matching substring
 - `-g`, `--debug` — emit DWARF debug info (`.debug_info` / `.debug_line`)
 - `--gdb` — for `run`, enable DWARF debug info and pause QEMU with `-s -S` on `tcp::1234`
 - `--emit-ll` — print generated LLVM IR (`.ll`)
@@ -160,4 +162,5 @@ Point your coding agent at [`skills/mantle/SKILL.md`](skills/mantle/SKILL.md) (s
 - [Language Guide](docs/language-guide.md) — types, `mmio` blocks, `wait`, structs, enums, fixed arrays, inline `asm`, imports, and `mantle.toml`
 - [Bare-Metal Safety & Audits](docs/bare-metal-safety.md) — MMIO rules, volatile polling, effect tracking, `@allow(...)`, `.stack_sizes` budget enforcement, and zero-hidden-runtime-call auditing
 - [Architecture & Design](DESIGN.md) — compiler pipeline, MIR/LLVM IR lowering, linker generation, and roadmap
+- [Roadmap & Gap Tracker](docs/roadmap.md) — Tier 1/2/3 safety hardening, language expansions, and tooling progress
 - [Examples](examples/README.md) — flagship programs and inspection recipes

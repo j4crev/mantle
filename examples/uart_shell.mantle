@@ -2,14 +2,14 @@
 //
 // Bare-metal UART command shell with lock-free ring buffer and linker-symbol inspection.
 // Demonstrates:
-// - `extern static` linker symbols (`__text_start`, `__stack_bottom`, `__stack_top`)
+// - `extern symbol` linker addresses (`__text_start`, `__stack_bottom`, `__stack_top`)
 // - Lock-free ring buffer using `AtomicUsize` + wrapping mask arithmetic
 // - Exhaustive `match` byte command dispatcher (`h` = help, `i` = info, `q` = quit)
 // - Built-in `@test` unit tests runnable via `mantle test examples/uart_shell.mantle`
 
-extern static __text_start: u8;
-extern static __stack_bottom: u8;
-extern static __stack_top: u8;
+extern symbol __text_start;
+extern symbol __stack_bottom;
+extern symbol __stack_top;
 
 mmio Uart0 @ 0x1000_0000 {
     rbr: ro u8 @ 0x00,
@@ -90,11 +90,11 @@ fn dispatch_cmd(cmd: u8) -> ShellAction {
         }
         'i' => {
             puts("  .text  = ");
-            put_hex_u64(&__text_start as u64);
+            put_hex_u64(__text_start as u64);
             puts("\n  stack  = ");
-            put_hex_u64(&__stack_bottom as u64);
+            put_hex_u64(__stack_bottom as u64);
             puts("..");
-            put_hex_u64(&__stack_top as u64);
+            put_hex_u64(__stack_top as u64);
             puts("\n");
             ShellAction::Continue
         }

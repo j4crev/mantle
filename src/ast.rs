@@ -88,9 +88,35 @@ pub enum Item {
     Fn(FnDecl),
     Const(ConstDecl),
     Static(StaticDecl),
+    ExternSymbol(ExternSymbolDecl),
     Struct(StructDecl),
     Enum(EnumDecl),
+    Impl(ImplDecl),
+    TypeAlias(TypeAliasDecl),
+    StaticAssert(StaticAssertDecl),
     Import(ImportDecl),
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternSymbolDecl {
+    pub name: SymbolId,
+    pub name_span: Span,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct TypeAliasDecl {
+    pub name: SymbolId,
+    pub name_span: Span,
+    pub ty: TypeId,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct StaticAssertDecl {
+    pub cond: ExprId,
+    pub message: Option<String>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -127,6 +153,7 @@ pub struct StructDecl {
     pub name: SymbolId,
     pub name_span: Span,
     pub fields: Vec<StructField>,
+    pub bitfields: Vec<MmioBitfield>,
     pub span: Span,
 }
 
@@ -134,6 +161,7 @@ pub struct StructDecl {
 pub struct EnumVariant {
     pub name: SymbolId,
     pub name_span: Span,
+    pub payload: Option<TypeId>,
     pub value: Option<u128>,
     pub span: Span,
 }
@@ -142,8 +170,16 @@ pub struct EnumVariant {
 pub struct EnumDecl {
     pub name: SymbolId,
     pub name_span: Span,
-    pub backing_ty: TypeId,
+    pub backing_ty: Option<TypeId>,
     pub variants: Vec<EnumVariant>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImplDecl {
+    pub target: SymbolId,
+    pub target_span: Span,
+    pub methods: Vec<FnDecl>,
     pub span: Span,
 }
 
@@ -202,7 +238,7 @@ impl RegWidth {
 pub struct MmioDecl {
     pub name: SymbolId,
     pub name_span: Span,
-    pub base_addr: Option<u64>,
+    pub base_addr: Option<ExprId>,
     pub regs: Vec<MmioReg>,
     pub span: Span,
 }
@@ -213,14 +249,20 @@ pub struct MmioArraySpec {
     pub stride: u64,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct MmioArrayExprSpec {
+    pub len: ExprId,
+    pub stride: Option<ExprId>,
+}
+
 #[derive(Debug, Clone)]
 pub struct MmioReg {
     pub name: SymbolId,
     pub name_span: Span,
     pub access: MmioAccess,
     pub width: RegWidth,
-    pub array: Option<MmioArraySpec>,
-    pub offset: u64,
+    pub array: Option<MmioArrayExprSpec>,
+    pub offset: ExprId,
     pub bitfields: Vec<MmioBitfield>,
     pub span: Span,
 }
@@ -245,7 +287,7 @@ pub enum AllowRule {
 pub enum AttrKind {
     Entry,
     Naked,
-    Test,
+    Test { should_trap: bool },
     Irq { priority: u32, vector: Option<u32> },
     NoFp,
     IrqSafe,
@@ -253,6 +295,8 @@ pub enum AttrKind {
     NoMangle,
     Allow(AllowRule),
     Section(String),
+    Align(u64),
+    Bitfield(RegWidth),
     Packed,
     ReprC,
 }
@@ -274,6 +318,7 @@ pub struct Param {
 #[derive(Debug, Clone)]
 pub struct FnDecl {
     pub attrs: Vec<Attr>,
+    pub is_extern: bool,
     pub name: SymbolId,
     pub name_span: Span,
     pub params: Vec<Param>,
@@ -315,12 +360,16 @@ pub enum TypeKind {
     },
     Array {
         elem: TypeId,
-        len: u64,
+        len: ExprId,
     },
     Ptr {
         mutable: bool,
         volatile: bool,
         elem: TypeId,
+    },
+    SelfVal,
+    SelfRef {
+        mutable: bool,
     },
 }
 
@@ -381,6 +430,7 @@ pub enum Pattern {
         base_span: Span,
         member: SymbolId,
         member_span: Span,
+        binding: Option<(SymbolId, Span)>,
         span: Span,
     },
     Range {
@@ -451,8 +501,23 @@ pub enum StmtKind {
         iter: ExprId,
         body: Vec<StmtId>,
     },
+    ForRange {
+        var: SymbolId,
+        var_span: Span,
+        start: ExprId,
+        end: ExprId,
+        inclusive: bool,
+        body: Vec<StmtId>,
+    },
+    Defer {
+        body: Vec<StmtId>,
+    },
     Break,
     Continue,
+    StaticAssert {
+        cond: ExprId,
+        message: Option<String>,
+    },
     Asm {
         template: String,
         operands: Vec<AsmOperand>,
@@ -506,8 +571,18 @@ pub enum BinaryOp {
 }
 
 #[derive(Debug, Clone)]
+pub enum IfElseExpr {
+    Block {
+        stmts: Vec<StmtId>,
+        tail: Option<ExprId>,
+    },
+    If(ExprId),
+}
+
+#[derive(Debug, Clone)]
 pub enum ExprKind {
     IntLit(u128),
+    FloatLit(f64),
     BoolLit(bool),
     StrLit(Vec<u8>),
     Ident(SymbolId),
@@ -534,6 +609,12 @@ pub enum ExprKind {
     Match {
         scrutinee: ExprId,
         arms: Vec<MatchArm>,
+    },
+    If {
+        cond: ExprId,
+        then_stmts: Vec<StmtId>,
+        then_tail: Option<ExprId>,
+        else_branch: Option<IfElseExpr>,
     },
     Call {
         callee: SymbolId,
@@ -573,6 +654,14 @@ pub enum ExprKind {
         member: SymbolId,
         member_span: Span,
     },
+    PathCall {
+        ns: Option<(SymbolId, Span)>,
+        base: SymbolId,
+        base_span: Span,
+        member: SymbolId,
+        member_span: Span,
+        args: Vec<ExprId>,
+    },
     StructLit {
         ns: Option<(SymbolId, Span)>,
         name: SymbolId,
@@ -582,6 +671,13 @@ pub enum ExprKind {
     ArrayLit(Vec<ExprId>),
     ArrayRepeat {
         value: ExprId,
-        len: u64,
+        len: ExprId,
+    },
+    SizeOf(TypeId),
+    AlignOf(TypeId),
+    OffsetOf {
+        ty: TypeId,
+        field: SymbolId,
+        field_span: Span,
     },
 }

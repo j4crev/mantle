@@ -92,15 +92,16 @@ Source files use the `.mantle` extension.
 ### 3.1 Primitive & Compound Types
 | Category | Types | Notes |
 |---|---|---|
-| Unsigned ints | `u8`, `u16`, `u32`, `u64`, `usize` | Fixed width; `+`/`-`/`*`/`/`/`%` trap via `@llvm.trap()` on overflow/div-by-zero; explicit `+%`/`-%`/`*%` wrap and `+|`/`-|`/`*|` saturate |
-| Signed ints | `i8`, `i16`, `i32`, `i64`, `isize` | Explicit `as` casts only (no implicit widening/narrowing) |
+| Unsigned ints | `u8`, `u16`, `u32`, `u64`, `usize` | Fixed width; `+`/`-`/`*`/`/`/`%`/`<<`/`>>` trap via `@llvm.trap()` on overflow/div-by-zero/OOB shift; explicit `+%`/`-%`/`*%` wrap and `+|`/`-|`/`*|` saturate |
+| Signed ints | `i8`, `i16`, `i32`, `i64`, `isize` | Explicit `as` casts only (no implicit widening/narrowing); 64-bit div/rem rejected on 32-bit targets (`E0608`) |
+| Hardware floats | `f32`, `f64` | Optional; enabled only on hardware-FPU board profiles (`riscv64-qemu-virt-fp`, `aarch64-qemu-virt`, `arm-cortex-m4f` for `f32`) and forbidden inside `@no_fp`/`@irq`/`@irq_safe` (`E0304`) |
 | Core scalars | `bool`, `()`, `!` | `!` is the diverging (never) type |
-| Slices | `[]const T`, `[]T` | Fat pointer `{ ptr: *const T, len: usize }`; string literals have type `[]const u8` in `.rodata` |
-| Arrays | `[T; N]` | Stack/static fixed-length arrays (zero-cost, no hidden `memcpy` libcalls) |
-| Pointers | `*const T`, `*T` | Raw typed pointers for low-level memory manipulation |
-| Aggregates | `struct`, `enum Name: u8` | Explicit integer backing type on enums; optional `@repr(C)` / `@packed` on structs |
+| Slices | `[]const T`, `[]T`, `[]volatile T`, `[]const volatile T` | Fat pointer `{ ptr, len: usize }`; bounds-checked indexing/sub-slicing (`@llvm.trap()`) |
+| Arrays | `[T; N]` | Compile-time constant expression length `N >= 1`; bounds-checked indexing, zero-`memset` repeat loops |
+| Pointers | `*const T`, `*T`, `*volatile T`, `*const volatile T` | Raw typed pointers; volatile pointers preserve `volatile` across `&p.field` and satisfy `wait` |
+| Aggregates & Aliases | `struct`, `impl`, `@bitfield(T)`, `@align(N)`, `enum`, `type` | Supports unit integer-backed enums, lightweight tagged enums (`{ tag, payload }`), inherent `impl` methods, in-memory `@bitfield(T)` structs, `size_of`/`align_of`/`offset_of`/`static_assert`, and `type` aliases |
 
-Floating-point types (`f32`/`f64`) are omitted from v1 core and gated behind target FP availability + absence of `@no_fp` when added later.
+Floating-point types (`f32`/`f64`) require a hardware FPU target profile and are rejected inside `@no_fp` / `@irq` / `@irq_safe` functions (`E0304`) so Mantle never links software-float helpers.
 
 ### 3.2 First-Class `mmio` Blocks
 
@@ -140,9 +141,9 @@ mmio Uart0 @ 0x1000_0000 {
   - `bits lo..=hi` requires `lo <= hi < width_bits`; its value has the smallest enclosing integer or explicit cast.
   - Overlapping offsets with *different* access modes (e.g. `rbr: ro u8 @ 0x00` and `thr: wo u8 @ 0x00`, standard on 16550 UARTs) are permitted; duplicate same-direction definitions at the same offset are rejected.
 
-### 3.3 Control Flow & `wait`
+### 3.3 Control Flow, `defer`, `wait`, & Hardware Intrinsics
 
-Standard statements: `let` / `let mut`, `if` / `else`, `while`, `for x in slice`, `loop`, `break`, `continue`, `return`.
+Standard statements: `let` / `let mut`, `if` / `else if` / `else` (statement or value expression), `match` (exhaustive, supporting tagged enum destructuring), `while`, `for x in slice_or_array`, `for i in lo..hi` / `for i in lo..=hi`, `loop`, `break`, `continue`, `return`, lexical `defer { ... }` / `defer stmt;` (LIFO cleanup on all exits), built-in bit/barrier intrinsics (`clz`, `ctz`, `popcnt`, `bswap`, `bitrev`, `rotl`, `rotr`, `fence`, `dmb`, `dsb`, `isb`), and `extern ["C"] fn` FFI declarations.
 
 #### Hardware Spin-Poll: `wait <cond>;`
 `wait <expr>;` repeatedly evaluates a boolean condition until it becomes `true`:
@@ -255,10 +256,10 @@ From the active board/memory config, Mantle generates `.mantle/build/link.ld`:
 - `ENTRY(_start)`
 - Places `KEEP(*(.text.entry))` first at RAM `origin` (`0x8000_0000`) so `-bios none` jumps straight into `_start`.
 - Orders `.text`, `.rodata`, `.data`, `.bss`, then stack reservation.
-- Exports linker symbols usable from Mantle / `asm`:
+- Exports linker symbols usable from Mantle (`extern symbol __bss_start;` -> `usize`, validated against `link.ld` with `W0003`) or inline `asm`:
   - `__text_start`, `__text_end`
   - `__rodata_start`, `__rodata_end`
-  - `__data_start`, `__data_end`
+  - `__data_start`, `__data_end`, `__data_load` (on Flash targets)
   - `__bss_start`, `__bss_end`
   - `__stack_bottom`, `__stack_top` (16-byte aligned)
 
@@ -360,7 +361,7 @@ Diagnostics include file, line/column, underlined source snippet, and concrete f
 
 All planned milestones for Mantle v1 are implemented:
 - **Core Compiler & Static Safety:** Zero-dependency pure-Rust compiler (MIR → textual LLVM IR → `clang` + `ld.lld`), strict MMIO (`ro`/`wo`/`rw`/`w1c`), `wait` volatile polling + bounded timeouts, effect propagation (`@irq_safe`, `@no_fp`, `@no_alloc`), `@naked` zero-alloca verification, call-graph recursion checking with stackable `@allow(...)`, and zero-hidden-runtime-call ELF32/ELF64 audit.
-- **Core Firmware Primitives & Checked Math:** `static`/`static mut` globals, raw pointers + sub-slicing with `@llvm.trap()`, exhaustive `match` → LLVM `switch`, named `asm(...)` operands, and always-on overflow/div-by-zero trapping with explicit wrapping (`+%`/`-%`/`*%`) and saturating (`+|`/`-|`/`*|`) operators.
+- **Core Firmware Primitives & Checked Math:** `static`/`static mut` globals, raw pointers + bounds-checked array/slice indexing & sub-slicing (`E0502` / `@llvm.trap()`), exhaustive `match` → LLVM `switch`, named `asm(...)` operands, and always-on overflow/div-by-zero/shift-range (`E0503`) trapping with explicit wrapping (`+%`/`-%`/`*%`) and saturating (`+|`/`-|`/`*|`) operators.
 - **Main-vs-IRQ Shared State Safety:** Built-in atomics (`AtomicBool`, `AtomicU8`–`AtomicU64`, `AtomicUsize`), arch-native `critical { ... }` sections, and Policy 2 cross-context race analysis (`E0601`–`E0607`).
 - **Reusable Drivers & Preemptive Stack Accounting:** Parameterized `mmio` types with uniform `@` binding, indexed register arrays with optional `stride` + `@llvm.trap()` bounds, upgraded `mantle svd` (`derivedFrom` + `<dim>`), and preemptive `@irq(priority = N)` `.stack_sizes` accounting (including Cortex-M4 36 B HW frames).
 - **Turnkey Multi-Arch Boot & Vector Tables:** Non-naked `@entry` auto-startup (`__mantle_reset` for RISC-V, AArch64, and Cortex-M4 with `.data`/`.bss` init), declarative Cortex-M `.vectors` via `@irq(vector = ...)`, `[memory].flash` manifest overrides, `arm-cortex-m4-qemu`, and per-board QEMU args.

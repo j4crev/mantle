@@ -5,7 +5,7 @@
 //   mantle build examples/aarch64_uart.mantle --board aarch64-qemu-virt
 //   mantle size  examples/aarch64_uart.mantle --board aarch64-qemu-virt
 
-extern static __stack_top: u8;
+extern symbol __stack_top;
 
 mmio Pl011 @ 0x0900_0000 {
     dr: wo u32 @ 0x00,
@@ -27,7 +27,7 @@ fn puts(s: []const u8) {
 
 @entry
 fn kmain() -> ! {
-    let _ = &__stack_top as usize;
+    let _ = __stack_top;
     puts("hello from mantle on aarch64\n");
     loop {
         asm("wfi");

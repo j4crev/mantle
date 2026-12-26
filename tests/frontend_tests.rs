@@ -1400,7 +1400,7 @@ fn kmain() -> ! {
     assert!(cm4_ir.contains("__data_load"));
     assert!(cm4_ir.contains("__bss_start"));
     assert!(cm4_ir.contains("bl kmain"));
-    assert!(cm4_ir.contains("@__stack_top = external global i8"));
+    assert!(cm4_ir.contains("@__stack_top = external global [0 x i8]"));
     assert!(
         cm4_ir.contains("define dso_local void @__mantle_default_irq() #0 section \".text.irq\"")
     );
@@ -1827,4 +1827,918 @@ fn formatter_idempotency_and_lsp_diagnostics_hover_definition_format() {
     ]);
     let (fmt_resps, _) = server.handle_message(&fmt_req);
     assert!(fmt_resps[0].serialize().contains("newText"));
+}
+
+#[test]
+fn tier1_bounds_checked_indexing_and_checked_shifts() {
+    // Dynamic array/slice indexing emits @llvm.trap()
+    let dyn_idx_ir = check_ok(
+        r#"
+fn dyn_read_write(s: []u8, i: usize, j: usize) -> u8 {
+    let mut arr: [u8; 4] = [1, 2, 3, 4];
+    arr[i] = s[j];
+    s[j] = arr[i];
+    return arr[i];
+}
+"#,
+    );
+    assert!(dyn_idx_ir.contains("call void @llvm.trap()"));
+
+    // Statically in-bounds literal array index emits ZERO traps
+    let static_ok_ir = check_ok(
+        r#"
+fn const_idx() -> u8 {
+    let mut arr: [u8; 4] = [10, 20, 30, 40];
+    arr[3] = arr[0];
+    return arr[3];
+}
+"#,
+    );
+    assert!(!static_ok_ir.contains("@llvm.trap()"));
+
+    // Raw pointer indexing remains unchecked (no length)
+    let ptr_idx_ir = check_ok(
+        r#"
+fn raw_ptr(p: *u8, i: usize) -> u8 {
+    p[i] = 7;
+    return p[i];
+}
+"#,
+    );
+    assert!(!ptr_idx_ir.contains("@llvm.trap()"));
+
+    // Compile-time out-of-bounds array index (read & write) rejected with E0502
+    check_err_code(
+        r#"
+fn bad_read() -> u8 {
+    let arr: [u8; 4] = [0; 4];
+    return arr[4];
+}
+"#,
+        "E0502",
+    );
+    check_err_code(
+        r#"
+fn bad_write() {
+    let mut arr: [u8; 4] = [0; 4];
+    arr[4] = 1;
+}
+"#,
+        "E0502",
+    );
+
+    // Dynamic shifts emit unsigned-ge guard + @llvm.trap()
+    let dyn_shift_ir = check_ok(
+        r#"
+fn dyn_shift(a: u32, sh: u32, s: i16, ssh: i16) -> u32 {
+    let x: u32 = a << sh;
+    let y: i16 = s >> ssh;
+    return x ^ (y as u32);
+}
+"#,
+    );
+    assert!(dyn_shift_ir.contains("icmp uge i32"));
+    assert!(dyn_shift_ir.contains("icmp uge i16"));
+    assert!(dyn_shift_ir.contains("call void @llvm.trap()"));
+
+    // Valid constant shifts emit zero traps
+    let const_shift_ir = check_ok(
+        r#"
+fn const_shift(a: u32, s: i32) -> u32 {
+    let x: u32 = a << 31;
+    let y: i32 = s >> 31;
+    return x ^ (y as u32);
+}
+"#,
+    );
+    assert!(!const_shift_ir.contains("@llvm.trap()"));
+
+    // Out-of-bounds constant shifts rejected with E0503
+    check_err_code("fn bad_shl(x: u32) -> u32 { return x << 32; }\n", "E0503");
+    check_err_code("fn bad_shr(x: u8) -> u8 { return x >> 8; }\n", "E0503");
+    check_err_code("fn bad_neg(x: i32) -> i32 { return x >> -1; }\n", "E0503");
+}
+
+#[test]
+fn tier1_32bit_and_signed_const_eval() {
+    let cm4 = BoardProfile::arm_cortex_m4();
+
+    // 32-bit usize range enforced on Cortex-M4
+    let ok = check_source(
+        "ok32.mantle",
+        r#"
+const MAX32: usize = 0xFFFF_FFFF;
+const NEG_DIV: i32 = -10 / 3;
+const NEG_REM: i32 = -10 % 3;
+const NEG_SHR: i32 = -8 >> 1;
+const NEG_SAT: i8 = -100 -| 50;
+fn f() -> i32 {
+    let _ = MAX32;
+    let _ = NEG_SAT;
+    return NEG_DIV +% NEG_REM +% NEG_SHR;
+}
+"#,
+        &cm4,
+    )
+    .expect("32-bit and signed const eval should succeed");
+    // -10/3 == -3, -10%3 == -1, -8>>1 == -4
+    assert!(ok.llvm_ir.contains("-3") || ok.llvm_ir.contains("4294967293"));
+    assert!(ok.llvm_ir.contains("-4") || ok.llvm_ir.contains("4294967292"));
+
+    // 64-bit value does NOT fit in 32-bit usize on Cortex-M4
+    let err = check_source(
+        "bad32.mantle",
+        "const TOO_BIG: usize = 0x1_0000_0000;\n",
+        &cm4,
+    )
+    .expect_err("expected E0041 for 64-bit usize on 32-bit target");
+    assert!(err.items().iter().any(|d| d.code == "E0041"));
+
+    // Out-of-bounds const shift rejected with E0042
+    check_err_code("const BAD_SH: u32 = 1 << 32;\n", "E0042");
+
+    // 32-bit usize match pattern bounds enforced on Cortex-M4
+    let err_match = check_source(
+        "bad_match32.mantle",
+        r#"
+fn m(x: usize) -> u32 {
+    return match x {
+        0x1_0000_0000 => 1,
+        _ => 0,
+    };
+}
+"#,
+        &cm4,
+    )
+    .expect_err("expected E0041 for >u32::MAX match pattern on 32-bit usize");
+    assert!(err_match.items().iter().any(|d| d.code == "E0041"));
+}
+
+#[test]
+fn tier1_linker_stack_section_and_multiarch_test_harness_ir() {
+    use mantle::ast::Ast;
+    use mantle::codegen_llvm::emit_test_llvm_ir;
+    use mantle::diag::{Diagnostics, FileMap};
+    use mantle::intern::Interner;
+    use mantle::lexer::lex_with_offset;
+    use mantle::mir::lower;
+    use mantle::parser::parse_into;
+    use mantle::qemu::qemu_args_for_test;
+    use mantle::sema::check;
+
+    // Generated linker scripts bind .stack (NOLOAD) to > RAM
+    let rv_ld = BoardProfile::riscv64_qemu_virt().generate_linker_script("__mantle_reset");
+    assert!(rv_ld.contains(".stack (NOLOAD) : ALIGN(16)"));
+    assert!(rv_ld.contains("} > RAM"));
+    let cm4_ld = BoardProfile::arm_cortex_m4().generate_linker_script("__mantle_reset");
+    assert!(cm4_ld.contains(".stack (NOLOAD) : ALIGN(16)"));
+
+    // Cortex-M test QEMU args enable semihosting; RISC-V/AArch64 do not require it
+    let cm4_q = qemu_args_for_test(
+        &BoardProfile::arm_cortex_m4_qemu(),
+        std::path::Path::new("t.elf"),
+    );
+    assert!(cm4_q.iter().any(|a| a == "-semihosting-config"));
+    let aa64_q = qemu_args_for_test(
+        &BoardProfile::aarch64_qemu_virt(),
+        std::path::Path::new("t.elf"),
+    );
+    assert!(!aa64_q.iter().any(|a| a == "-semihosting-config"));
+
+    // Multi-arch test IR verification
+    let src = "@test\nfn t() { let x: u32 = 1; assert_eq(x + 1, 2); }\n";
+    for (board, expected_snippets) in [
+        (
+            BoardProfile::riscv64_qemu_virt(),
+            &["csrw mepc", "mret", "__mantle_test_trap_resume"][..],
+        ),
+        (
+            BoardProfile::aarch64_qemu_virt(),
+            &["__mantle_test_vectors", "msr vbar_el1", "eret", "hvc #0"][..],
+        ),
+        (
+            BoardProfile::arm_cortex_m4_qemu(),
+            &[
+                "__mantle_test_trap",
+                "str r0, [sp, #24]",
+                "bkpt #0xAB",
+                "ptr @__mantle_test_trap",
+            ][..],
+        ),
+    ] {
+        let mut files = FileMap::new();
+        let mut diags = Diagnostics::new();
+        let mut interner = Interner::new();
+        let mut ast = Ast::new();
+        let base = files.add_file("t.mantle", src.to_owned());
+        let toks = lex_with_offset(src, base, &mut diags);
+        parse_into(
+            src,
+            base,
+            mantle::ast::ModuleId(0),
+            &toks,
+            &mut interner,
+            &mut ast,
+            &mut diags,
+        );
+        let checked = check(&ast, &interner, board.ptr_bits, &mut diags);
+        assert!(!diags.has_errors());
+        let mir = lower(&ast, &checked, &interner);
+        let ir = emit_test_llvm_ir(
+            &mir,
+            board.target_triple,
+            board.ptr_bits,
+            board.flash_origin.is_some(),
+            None,
+            &files,
+        );
+        for snippet in expected_snippets {
+            assert!(
+                ir.contains(snippet),
+                "expected '{}' in {} test IR",
+                snippet,
+                board.name
+            );
+        }
+    }
+}
+
+#[test]
+fn tier2_const_exprs_type_aliases_layout_align_and_static_assert() {
+    let ir = check_ok(
+        r#"
+const BUF_WORDS: usize = 4 * 2;
+const UART_BASE: u64 = 0x1000_0000;
+const LSR_OFF: u64 = 0x04 + 1;
+const REG_STRIDE: u64 = 4;
+
+type Byte = u8;
+type WordBuf = [u32; BUF_WORDS];
+
+mmio Uart @ UART_BASE {
+    thr: wo u8 @ 0x00,
+    lsr: ro u8 @ LSR_OFF { tx_empty: bit 5 },
+    slots: rw [u32; BUF_WORDS] @ 0x10 stride REG_STRIDE,
+}
+
+@align(64)
+struct CacheLine {
+    tag: u32,
+    data: [Byte; 16],
+}
+
+@align(32)
+static mut ALIGNED_BUF: WordBuf = [7; BUF_WORDS];
+
+static_assert(size_of(CacheLine) == 64);
+static_assert(align_of(CacheLine) == 64);
+static_assert(offset_of(CacheLine, tag) == 0);
+static_assert(offset_of(CacheLine, data) == 4);
+static_assert(size_of(WordBuf) == 32, "8 u32 words = 32 bytes");
+
+fn f() -> usize {
+    static_assert(size_of(u64) == 8);
+    let _arr: [u8; BUF_WORDS + 4] = [0; BUF_WORDS + 4];
+    let _c = CacheLine { tag: 1, data: [0; 16] };
+    Uart.slots[0] = ALIGNED_BUF[0];
+    return offset_of(CacheLine, data) + size_of(CacheLine);
+}
+"#,
+    );
+    assert!(ir.contains("align 32"), "missing static @align(32):\n{ir}");
+    assert!(ir.contains("align 64"), "missing struct @align(64):\n{ir}");
+
+    // Failing static_assert -> E0504
+    check_err_code("static_assert(1 + 1 == 3, \"math broken\");\n", "E0504");
+    check_err_code("fn f() { static_assert(size_of(u8) == 2); }\n", "E0504");
+
+    // Non-power-of-two @align -> E0027
+    check_err_code("@align(3)\nstruct Bad { x: u32 }\n", "E0027");
+    check_err_code("@align(0)\nstatic X: u32 = 0;\n", "E0027");
+
+    // Cyclic type alias -> E0038
+    check_err_code("type A = B;\ntype B = A;\nfn f(x: A) {}\n", "E0038");
+
+    // Cyclic const -> E0042
+    check_err_code("const A: usize = B;\nconst B: usize = A;\n", "E0042");
+}
+
+#[test]
+fn tier2_range_for_if_expr_and_defer() {
+    let ir = check_ok(
+        r#"
+static mut LOG: u32 = 0;
+
+fn demo(n: u32) -> u32 {
+    let mut sum: u32 = 0;
+    for i in 0..n {
+        sum +%= i;
+    }
+    for j in 0..=4 {
+        sum +%= j as u32;
+    }
+    let tag: u32 = if sum > 10 {
+        100
+    } else if sum > 5 {
+        50
+    } else {
+        10
+    };
+    defer {
+        LOG +%= 1;
+    }
+    defer LOG +%= 2;
+    if tag == 50 {
+        return tag + 1;
+    }
+    return tag + sum;
+}
+"#,
+    );
+    assert!(ir.contains("define dso_local i32 @demo"));
+
+    // `return` inside `defer` forbidden (E0057)
+    check_err_code(
+        "fn bad() -> u32 { defer { return 1; } return 0; }\n",
+        "E0057",
+    );
+
+    // `if` expression without `else` rejected in value position (E0073 / parse)
+    check_err_code(
+        "fn bad(c: bool) -> u32 { let x: u32 = if c { 1 } else { true }; return x; }\n",
+        "E0073",
+    );
+}
+
+#[test]
+fn tier2_tagged_enums_and_impl_methods() {
+    let ir = check_ok(
+        r#"
+struct Pair {
+    a: u16,
+    b: u16,
+}
+
+enum Event {
+    Empty,
+    Byte(u8),
+    Pair(Pair),
+}
+
+struct Counter {
+    val: u32,
+}
+
+impl Counter {
+    fn new(start: u32) -> Self {
+        return Counter { val: start };
+    }
+
+    fn get(&self) -> u32 {
+        return self.val;
+    }
+
+    fn inc(&mut self, delta: u32) {
+        self.val +%= delta;
+    }
+
+    fn consume(self) -> u32 {
+        return self.val;
+    }
+}
+
+fn handle(ev: Event) -> u32 {
+    let mut c = Counter::new(10);
+    c.inc(5);
+    let base = c.get();
+    let extra = match ev {
+        Event::Empty => 0,
+        Event::Byte(b) => b as u32,
+        Event::Pair(p) => (p.a as u32) + (p.b as u32),
+    };
+    return base + extra + c.consume();
+}
+"#,
+    );
+    assert!(ir.contains("%enum.Event = type"));
+    assert!(ir.contains("define dso_local %struct.Counter @Counter__new"));
+    assert!(ir.contains("define dso_local i32 @Counter__get"));
+    assert!(ir.contains("define dso_local void @Counter__inc"));
+
+    // Non-exhaustive match on tagged enum -> E0091
+    check_err_code(
+        r#"
+enum E { A, B(u8) }
+fn bad(e: E) -> u8 {
+    return match e {
+        E::A => 0,
+    };
+}
+"#,
+        "E0091",
+    );
+
+    // Calling `&mut self` method on immutable local -> E0061
+    check_err_code(
+        r#"
+struct S { x: u32 }
+impl S { fn bump(&mut self) { self.x +%= 1; } }
+fn bad() {
+    let s = S { x: 0 };
+    s.bump();
+}
+"#,
+        "E0061",
+    );
+}
+
+#[test]
+fn tier2_bitfield_structs_and_hw_intrinsics() {
+    let ir = check_ok(
+        r#"
+@bitfield(u32)
+struct DmaCtrl {
+    enable: bit 0,
+    irq_en: bit 1,
+    burst: bits 4..=7,
+    len: bits 16..=31,
+}
+
+static INIT_CTRL: DmaCtrl = DmaCtrl { enable: true, burst: 5, len: 128 };
+
+fn demo(p: *volatile DmaCtrl, x: u32, y: u64) -> u64 {
+    let mut c = INIT_CTRL;
+    c.irq_en = true;
+    c.burst = 9;
+    *p = c;
+    let r = p.len;
+    let a = clz(x) + ctz(x) + popcnt(x) + bswap(x) + bitrev(x) + rotl(x, 3) + rotr(x, 5);
+    fence();
+    dmb();
+    dsb();
+    isb();
+    return (r as u64) + (a as u64) + clz(y);
+}
+"#,
+    );
+    assert!(ir.contains("@llvm.ctlz.i32"));
+    assert!(ir.contains("@llvm.cttz.i32"));
+    assert!(ir.contains("@llvm.ctpop.i32"));
+    assert!(ir.contains("@llvm.bswap.i32"));
+    assert!(ir.contains("@llvm.bitreverse.i32"));
+    assert!(ir.contains("@llvm.fshl.i32"));
+    assert!(ir.contains("@llvm.fshr.i32"));
+    assert!(ir.contains("fence seq_cst"));
+
+    // bswap on u8 rejected (needs >= 16-bit integer)
+    check_err_code("fn bad(x: u8) -> u8 { return bswap(x); }\n", "E0071");
+    // Out-of-range bitfield on @bitfield(u16) rejected
+    check_err_code("@bitfield(u16)\nstruct Bad { hi: bit 16 }\n", "E0109");
+}
+
+#[test]
+fn tier2_extern_fn_should_trap_and_manifest_extra_objects() {
+    use mantle::ast::Ast;
+    use mantle::codegen_llvm::emit_test_llvm_ir_filtered;
+    use mantle::diag::{Diagnostics, FileMap};
+    use mantle::intern::Interner;
+    use mantle::lexer::lex_with_offset;
+    use mantle::mir::lower;
+    use mantle::parser::parse_into;
+    use mantle::project::load_manifest;
+    use mantle::sema::check;
+
+    let ir = check_ok(
+        r#"
+extern "C" fn c_crc32(ptr: *const u8, len: usize) -> u32;
+extern fn asm_delay(cycles: u32);
+
+fn run(buf: []const u8) -> u32 {
+    asm_delay(100);
+    return c_crc32(&buf[0], buf.len);
+}
+"#,
+    );
+    assert!(ir.contains("declare dso_local i32 @c_crc32(ptr, i64)"));
+    assert!(ir.contains("declare dso_local void @asm_delay(i32)"));
+
+    // `@test(should_trap)` and filter codegen
+    let test_src = r#"
+@test
+fn t_alpha() { assert(true); }
+
+@test(should_trap)
+fn t_beta_trap() {
+    let x: u8 = 255;
+    let _y = x + 1;
+}
+"#;
+    let mut files = FileMap::new();
+    let mut diags = Diagnostics::new();
+    let mut interner = Interner::new();
+    let mut ast = Ast::new();
+    let base = files.add_file("t.mantle", test_src.to_owned());
+    let toks = lex_with_offset(test_src, base, &mut diags);
+    parse_into(
+        test_src,
+        base,
+        mantle::ast::ModuleId(0),
+        &toks,
+        &mut interner,
+        &mut ast,
+        &mut diags,
+    );
+    let checked = check(&ast, &interner, 64, &mut diags);
+    assert!(!diags.has_errors());
+    let mir = lower(&ast, &checked, &interner);
+    let filtered_ir = emit_test_llvm_ir_filtered(
+        &mir,
+        "riscv64-unknown-none-elf",
+        64,
+        false,
+        None,
+        &files,
+        Some("beta"),
+    );
+    assert!(filtered_ir.contains("ptr @t_beta_trap"));
+    assert!(!filtered_ir.contains("ptr @t_alpha"));
+    assert!(filtered_ir.contains("NO_TRAP"));
+
+    // Manifest `extra_objects` / `libs` parsing
+    let dir = std::env::temp_dir().join("mantle_test_extra_objs_manifest");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest_path = dir.join("mantle.toml");
+    std::fs::write(
+        &manifest_path,
+        r#"
+[package]
+name = "ffi_app"
+entry = "main.mantle"
+
+[target]
+board = "riscv64-qemu-virt-fp"
+
+[build]
+extra_objects = ["vendor/crc.o"]
+libs = ["vendor/libmath.a"]
+"#,
+    )
+    .unwrap();
+    let m = load_manifest(&manifest_path).expect("manifest parse failed");
+    assert_eq!(m.board.name, "riscv64-qemu-virt-fp");
+    assert!(m.board.has_fpu);
+    assert_eq!(m.extra_objects.len(), 2);
+    assert!(m.extra_objects[0].ends_with("vendor/crc.o"));
+    assert!(m.extra_objects[1].ends_with("vendor/libmath.a"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tier2_hardware_fp_no_fp_warnings_32bit_div_and_fmt_lsp() {
+    use mantle::fmt::format_source;
+    use mantle::lsp::{JsonVal, LspServer};
+
+    let rv_fp = BoardProfile::riscv64_qemu_virt_fp();
+    let rv_nofp = BoardProfile::riscv64_qemu_virt();
+    let cm4 = BoardProfile::arm_cortex_m4();
+    let cm4f = BoardProfile::arm_cortex_m4f();
+
+    // 1. Hardware FP succeeds on riscv64-qemu-virt-fp and generates fadd/fmul/fcmp/sitofp
+    let fp_src = r#"
+static GAIN: f32 = 1.5;
+
+fn mix(a: f32, b: f64) -> f64 {
+    let x: f32 = -a * GAIN + 0.25;
+    let y: f64 = (x as f64) / b;
+    if y > 0.0 {
+        return y;
+    }
+    return 0.0;
+}
+"#;
+    let fp_ok = check_source("fp.mantle", fp_src, &rv_fp).expect("rv64-fp should accept f32/f64");
+    assert!(fp_ok.llvm_ir.contains("fmul float"));
+    assert!(fp_ok.llvm_ir.contains("fdiv double"));
+    assert!(fp_ok.llvm_ir.contains("fcmp ogt double"));
+
+    // 2. FP rejected on non-FPU riscv64-qemu-virt (E0304)
+    let nofp_err =
+        check_source("fp.mantle", fp_src, &rv_nofp).expect_err("non-FPU board must reject f32/f64");
+    assert!(nofp_err.items().iter().any(|d| d.code == "E0304"));
+
+    // 3. On 32-bit arm-cortex-m4f: f32 succeeds, f64 is rejected (E0304) to prevent soft-float libcalls
+    let f32_only = "fn scale(x: f32) -> f32 { return x * 2.5 + 1.0; }\n";
+    let cm4f_ok =
+        check_source("cm4f.mantle", f32_only, &cm4f).expect("arm-cortex-m4f should accept f32");
+    assert!(cm4f_ok.llvm_ir.contains("fmul float"));
+    let cm4f_f64_err = check_source(
+        "cm4f64.mantle",
+        "fn bad(x: f64) -> f64 { return x; }\n",
+        &cm4f,
+    )
+    .expect_err("arm-cortex-m4f must reject f64");
+    assert!(cm4f_f64_err.items().iter().any(|d| d.code == "E0304"));
+
+    // 4. `@no_fp` and `@irq` forbid FP even on an FPU board (E0304)
+    let no_fp_attr_err = check_source(
+        "nofp_attr.mantle",
+        "@no_fp\nfn bad() -> u32 { let x: f32 = 1.0; return x as u32; }\n",
+        &rv_fp,
+    )
+    .expect_err("@no_fp must reject float operations");
+    assert!(no_fp_attr_err.items().iter().any(|d| d.code == "E0304"));
+
+    let irq_fp_err = check_source(
+        "irq_fp.mantle",
+        "@irq\nfn isr() { let _x: f32 = 1.5; }\n",
+        &rv_fp,
+    )
+    .expect_err("@irq must reject float operations");
+    assert!(irq_fp_err.items().iter().any(|d| d.code == "E0304"));
+
+    // 5. 64-bit integer div/rem on 32-bit target rejected with E0608
+    let div64_err = check_source(
+        "div64.mantle",
+        "fn bad(a: u64, b: u64) -> u64 { return a / b; }\n",
+        &cm4,
+    )
+    .expect_err("64-bit div on 32-bit target must emit E0608");
+    assert!(div64_err.items().iter().any(|d| d.code == "E0608"));
+
+    // 6. Warnings W0001 (unused local) & W0002 (w1c RMW) do NOT fail compilation and surface in LSP as severity 2
+    let warn_src = r#"
+mmio Irq @ 0x1000_0000 {
+    status: w1c u32 @ 0x00,
+}
+
+fn noisy() {
+    let unused_val: u32 = 42;
+    let _silenced: u32 = 7;
+    Irq.status |= 1;
+}
+"#;
+    let checked_warn = check_source("warn.mantle", warn_src, &rv_nofp)
+        .expect("warnings must not fail compilation");
+    assert!(checked_warn.diags.has_warnings());
+    let codes: Vec<&str> = checked_warn.diags.items().iter().map(|d| d.code).collect();
+    assert!(codes.contains(&"W0001"), "expected W0001, got {codes:?}");
+    assert!(codes.contains(&"W0002"), "expected W0002, got {codes:?}");
+    assert_eq!(
+        codes.iter().filter(|&&c| c == "W0001").count(),
+        1,
+        "_silenced should not trigger W0001"
+    );
+
+    // LSP publishes warnings with severity 2
+    let mut server = LspServer::default();
+    let uri = "file:///tmp/warn_lsp.mantle";
+    let open_msg = JsonVal::Obj(vec![
+        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+        ("method".into(), JsonVal::Str("textDocument/didOpen".into())),
+        (
+            "params".into(),
+            JsonVal::Obj(vec![(
+                "textDocument".into(),
+                JsonVal::Obj(vec![
+                    ("uri".into(), JsonVal::Str(uri.into())),
+                    ("languageId".into(), JsonVal::Str("mantle".into())),
+                    ("version".into(), JsonVal::Num(1)),
+                    ("text".into(), JsonVal::Str(warn_src.into())),
+                ]),
+            )]),
+        ),
+    ]);
+    let (resps, _) = server.handle_message(&open_msg);
+    let diags = resps[0]
+        .get("params")
+        .and_then(|p| p.get("diagnostics"))
+        .and_then(|d| match d {
+            JsonVal::Arr(a) => Some(a),
+            _ => None,
+        })
+        .expect("diagnostics array");
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.get("code") == Some(&JsonVal::Str("W0001".into()))
+                && d.get("severity") == Some(&JsonVal::Num(2)))
+    );
+
+    // 7. Formatter handles Tier 2 syntax (type, impl, defer, static_assert, ranges, floats) idempotently
+    let t2_messy = "type Id=u32;\nstatic_assert(size_of(Id)==4);\nstruct S{v:f32}\nimpl S{\nfn f(&self)->f32{\ndefer{}\nfor i in 0..=3{}\nreturn self.v+1.5e-2;\n}\n}\n";
+    let f1 = format_source(t2_messy).expect("tier2 format failed");
+    let f2 = format_source(&f1).expect("tier2 second format failed");
+    assert_eq!(f1, f2);
+    assert!(f1.contains("0..=3"), "{f1}");
+    assert!(f1.contains("1.5e-2"), "{f1}");
+}
+
+#[test]
+fn extern_symbol_address_safety_w0003_and_lsp() {
+    use mantle::driver::{CompileOptions, check_file_with_options};
+    use mantle::fmt::format_source;
+    use mantle::lsp::{JsonVal, LspServer};
+
+    let rv = BoardProfile::riscv64_qemu_virt();
+    let cm4 = BoardProfile::arm_cortex_m4();
+
+    // 1. Valid built-in linker symbols produce zero warnings and lower to external [0 x i8] + ptrtoint
+    let src = r#"
+extern symbol __bss_start;
+extern symbol __bss_end;
+extern symbol __stack_top;
+
+fn layout_info() -> usize {
+    // Contextual `symbol` keyword does not reserve `symbol` as an identifier
+    let symbol: usize = __bss_end - __bss_start;
+    return symbol + __stack_top;
+}
+"#;
+    let out = check_source("sym.mantle", src, &rv).expect("extern symbol check failed");
+    assert!(
+        !out.diags.has_warnings(),
+        "unexpected warnings: {:?}",
+        out.diags.items()
+    );
+    assert!(
+        out.llvm_ir
+            .contains("@__bss_start = external global [0 x i8]")
+    );
+    assert!(
+        out.llvm_ir
+            .contains("@__bss_end = external global [0 x i8]")
+    );
+    assert!(
+        out.llvm_ir
+            .contains("@__stack_top = external global [0 x i8]")
+    );
+    assert!(out.llvm_ir.contains("ptrtoint (ptr @__bss_start to i64)"));
+
+    // 2. Flash-only `__data_load`: clean on arm-cortex-m4 (i32), warns W0003 on RAM-only riscv64-qemu-virt
+    let flash_sym_src = "extern symbol __data_load;\nfn f() -> usize { return __data_load; }\n";
+    let cm4_out = check_source("flash_sym.mantle", flash_sym_src, &cm4).expect("cm4 __data_load");
+    assert!(!cm4_out.diags.has_warnings());
+    assert!(
+        cm4_out
+            .llvm_ir
+            .contains("ptrtoint (ptr @__data_load to i32)")
+    );
+    let rv_out = check_source("ram_sym.mantle", flash_sym_src, &rv).expect("rv __data_load");
+    assert!(
+        rv_out.diags.items().iter().any(|d| d.code == "W0003"),
+        "expected W0003 for __data_load on RAM-only board"
+    );
+
+    // 3. Misspelled / custom linker symbol emits W0003 by default, suppressed when custom linker_script is set
+    let custom_src =
+        "extern symbol __custom_region_start;\nfn f() -> usize { return __custom_region_start; }\n";
+    let custom_warn = check_source("custom.mantle", custom_src, &rv).expect("custom symbol");
+    assert!(custom_warn.diags.items().iter().any(|d| d.code == "W0003"));
+
+    let dir = std::env::temp_dir().join("mantle_test_extern_sym_custom_ld");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let fpath = dir.join("custom.mantle");
+    std::fs::write(&fpath, custom_src).unwrap();
+    let default_checked =
+        check_file_with_options(&fpath, &CompileOptions::default()).expect("default check");
+    assert!(
+        default_checked
+            .diags
+            .items()
+            .iter()
+            .any(|d| d.code == "W0003")
+    );
+    let custom_ld_checked = check_file_with_options(
+        &fpath,
+        &CompileOptions {
+            linker_script: Some(dir.join("custom.ld")),
+            ..CompileOptions::default()
+        },
+    )
+    .expect("custom ld check");
+    assert!(
+        !custom_ld_checked.diags.has_warnings(),
+        "W0003 should be suppressed when custom linker_script is set"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 4. Taking `&` or mutating an `extern symbol` is a compile error (E0119)
+    check_err_code(
+        "extern symbol __bss_start;\nfn bad() -> *const usize { return &__bss_start; }\n",
+        "E0119",
+    );
+    check_err_code(
+        "extern symbol __bss_start;\nfn bad() { __bss_start = 0; }\n",
+        "E0119",
+    );
+
+    // 5. Attributes not supported on `extern symbol` (E0014)
+    check_err_code("@no_mangle\nextern symbol __bss_start;\n", "E0014");
+
+    // 6. Formatter idempotency
+    let formatted = format_source("extern   symbol   __bss_start;\n").expect("fmt failed");
+    assert_eq!(formatted, "extern symbol __bss_start;\n");
+    assert_eq!(format_source(&formatted).unwrap(), formatted);
+
+    // 7. LSP publishes W0003 (severity 2), supports hover & go-to-definition
+    let mut server = LspServer::default();
+    let uri = "file:///tmp/extern_sym_lsp.mantle";
+    let lsp_src = "extern symbol __bss_start;\nextern symbol __typo_sym;\nfn f() -> usize {\n    return __bss_start + __typo_sym;\n}\n";
+    let open_msg = JsonVal::Obj(vec![
+        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+        ("method".into(), JsonVal::Str("textDocument/didOpen".into())),
+        (
+            "params".into(),
+            JsonVal::Obj(vec![(
+                "textDocument".into(),
+                JsonVal::Obj(vec![
+                    ("uri".into(), JsonVal::Str(uri.into())),
+                    ("languageId".into(), JsonVal::Str("mantle".into())),
+                    ("version".into(), JsonVal::Num(1)),
+                    ("text".into(), JsonVal::Str(lsp_src.into())),
+                ]),
+            )]),
+        ),
+    ]);
+    let (resps, _) = server.handle_message(&open_msg);
+    let diags = resps[0]
+        .get("params")
+        .and_then(|p| p.get("diagnostics"))
+        .and_then(|d| match d {
+            JsonVal::Arr(a) => Some(a),
+            _ => None,
+        })
+        .expect("diagnostics array");
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.get("code") == Some(&JsonVal::Str("W0003".into()))
+                && d.get("severity") == Some(&JsonVal::Num(2)))
+    );
+
+    // Hover on `__bss_start` (line 3, col 12)
+    let hover_req = JsonVal::Obj(vec![
+        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+        ("id".into(), JsonVal::Num(2)),
+        ("method".into(), JsonVal::Str("textDocument/hover".into())),
+        (
+            "params".into(),
+            JsonVal::Obj(vec![
+                (
+                    "textDocument".into(),
+                    JsonVal::Obj(vec![("uri".into(), JsonVal::Str(uri.into()))]),
+                ),
+                (
+                    "position".into(),
+                    JsonVal::Obj(vec![
+                        ("line".into(), JsonVal::Num(3)),
+                        ("character".into(), JsonVal::Num(12)),
+                    ]),
+                ),
+            ]),
+        ),
+    ]);
+    let (hres, _) = server.handle_message(&hover_req);
+    let hval = hres[0]
+        .get("result")
+        .and_then(|r| r.get("contents"))
+        .and_then(|c| c.get("value"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    assert!(hval.contains("extern symbol __bss_start: usize"), "{hval}");
+
+    // Go-to-definition on `__bss_start` -> line 0
+    let def_req = JsonVal::Obj(vec![
+        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+        ("id".into(), JsonVal::Num(3)),
+        (
+            "method".into(),
+            JsonVal::Str("textDocument/definition".into()),
+        ),
+        (
+            "params".into(),
+            JsonVal::Obj(vec![
+                (
+                    "textDocument".into(),
+                    JsonVal::Obj(vec![("uri".into(), JsonVal::Str(uri.into()))]),
+                ),
+                (
+                    "position".into(),
+                    JsonVal::Obj(vec![
+                        ("line".into(), JsonVal::Num(3)),
+                        ("character".into(), JsonVal::Num(12)),
+                    ]),
+                ),
+            ]),
+        ),
+    ]);
+    let (dres, _) = server.handle_message(&def_req);
+    let def_line = dres[0]
+        .get("result")
+        .and_then(|r| r.get("range"))
+        .and_then(|rg| rg.get("start"))
+        .and_then(|st| st.get("line"));
+    assert_eq!(def_line, Some(&JsonVal::Num(0)));
 }

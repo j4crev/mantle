@@ -2195,3 +2195,758 @@ fn e2e_reference_examples_build_test_and_boot() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_tier1_bounds_shift_traps_ram_overflow_and_multiarch_test_link() {
+    use mantle::ast::Ast;
+    use mantle::codegen_llvm::emit_test_llvm_ir;
+    use mantle::diag::{Diagnostics, FileMap};
+    use mantle::driver::test_file;
+    use mantle::intern::Interner;
+    use mantle::lexer::lex_with_offset;
+    use mantle::mir::lower;
+    use mantle::parser::parse_into;
+    use mantle::sema::check;
+    use mantle::stack_audit::{audit_elf64, format_size_report};
+    use std::process::Command;
+
+    let dir = temp_build_dir("tier1_safety");
+
+    // 1. Live QEMU test run verifying array/slice bounds traps, shift traps, signed const eval,
+    //    and clean `mret` trap recovery across multiple consecutive trapping tests.
+    let test_src_path = dir.join("tier1_tests.mantle");
+    fs::write(
+        &test_src_path,
+        r#"
+const NEG_DIV: i32 = -10 / 3;
+const NEG_REM: i32 = -10 % 3;
+const NEG_SHR: i32 = -8 >> 1;
+
+static mut IDX_VAL: usize = 4;
+static mut SHIFT_VAL: u32 = 32;
+static mut BUF: [u8; 4] = [10, 20, 30, 40];
+
+@test
+fn test_signed_const_and_valid_ops() {
+    assert_eq(NEG_DIV, -3);
+    assert_eq(NEG_REM, -1);
+    assert_eq(NEG_SHR, -4);
+    let s: []u8 = BUF[0..4];
+    assert_eq(s[3], 40);
+    let x: u32 = 1;
+    let sh: u32 = 5;
+    assert_eq(x << sh, 32);
+}
+
+@test
+fn test_array_oob_traps() {
+    let i: usize = IDX_VAL;
+    let _ = BUF[i];
+}
+
+@test
+fn test_slice_oob_traps() {
+    let s: []u8 = BUF[0..2];
+    let i: usize = IDX_VAL;
+    s[i] = 99;
+}
+
+@test
+fn test_shift_oob_traps() {
+    let sh: u32 = SHIFT_VAL;
+    let x: u32 = 1;
+    let _ = x << sh;
+}
+
+@test
+fn test_after_multiple_traps_still_passes() {
+    let mut local: [u8; 3] = [7, 8, 9];
+    let i: usize = 2;
+    assert_eq(local[i], 9);
+}
+"#,
+    )
+    .unwrap();
+
+    let opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("build_tests"),
+        ..CompileOptions::default()
+    };
+    let report = test_file(&test_src_path, &opts).expect("tier1 mantle test run failed");
+    assert_eq!(report.cases.len(), 5, "stdout:\n{}", report.raw_stdout);
+    assert_eq!(report.passed, 2, "cases: {:?}", report.cases);
+    assert_eq!(report.failed, 3, "cases: {:?}", report.cases);
+    assert!(report.cases[0].passed);
+    assert!(!report.cases[1].passed);
+    assert!(
+        report.cases[1]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("hardware trap")
+    );
+    assert!(!report.cases[2].passed);
+    assert!(
+        report.cases[2]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("hardware trap")
+    );
+    assert!(!report.cases[3].passed);
+    assert!(
+        report.cases[3]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("hardware trap")
+    );
+    assert!(
+        report.cases[4].passed,
+        "test after multiple mret traps should pass cleanly"
+    );
+
+    // 2. Linker enforces `.stack (NOLOAD) > RAM` overflow statically
+    let small_ram_path = dir.join("ram_overflow.mantle");
+    fs::write(
+        &small_ram_path,
+        r#"
+@section(".dma")
+static mut DMA_RING: [u8; 256] = [0; 256];
+
+@entry
+fn kmain() -> ! {
+    DMA_RING[0] = 1;
+    loop { asm("wfi"); }
+}
+"#,
+    )
+    .unwrap();
+
+    let mut tiny_board = BoardProfile::arm_cortex_m4();
+    tiny_board.ram_length = 4 * 1024; // 4 KiB RAM
+    tiny_board.stack_size = 8 * 1024; // 8 KiB stack > 4 KiB RAM!
+    let overflow_err = build_file(
+        &small_ram_path,
+        &CompileOptions {
+            board: tiny_board,
+            opt: OptLevel::Oz,
+            build_dir: dir.join("build_overflow"),
+            ..CompileOptions::default()
+        },
+    )
+    .expect_err("expected ld.lld to reject .stack overflowing RAM");
+    assert!(
+        overflow_err.contains("ld.lld linking failed") || overflow_err.contains("RAM"),
+        "unexpected overflow error: {overflow_err}"
+    );
+
+    // 3. `mantle size` accounts for custom `@section(".dma")` without double-counting `.stack`
+    let ok_board = BoardProfile::riscv64_qemu_virt();
+    let built_dma = build_file(
+        &small_ram_path,
+        &CompileOptions {
+            board: ok_board.clone(),
+            opt: OptLevel::O2,
+            build_dir: dir.join("build_dma_size"),
+            ..CompileOptions::default()
+        },
+    )
+    .expect("dma size build failed");
+    let size_txt = format_size_report(&ok_board, &built_dma.audit);
+    assert!(
+        size_txt.contains(".dma") && size_txt.contains("+ other 256 B"),
+        "expected custom .dma section in size report:\n{size_txt}"
+    );
+
+    // 4. Cross-compile, link, and ELF-audit `@test` harness for AArch64 and ARM Cortex-M4
+    let multi_test_src = r#"
+@test
+fn t_ok() {
+    let a: u32 = 2;
+    assert_eq(a + 3, 5);
+}
+"#;
+    for board in [
+        BoardProfile::aarch64_qemu_virt(),
+        BoardProfile::arm_cortex_m4_qemu(),
+    ] {
+        let mut files = FileMap::new();
+        let mut diags = Diagnostics::new();
+        let mut interner = Interner::new();
+        let mut ast = Ast::new();
+        let base = files.add_file("multi.mantle", multi_test_src.to_owned());
+        let toks = lex_with_offset(multi_test_src, base, &mut diags);
+        parse_into(
+            multi_test_src,
+            base,
+            mantle::ast::ModuleId(0),
+            &toks,
+            &mut interner,
+            &mut ast,
+            &mut diags,
+        );
+        let checked = check(&ast, &interner, board.ptr_bits, &mut diags);
+        assert!(!diags.has_errors());
+        let mir = lower(&ast, &checked, &interner);
+        let ir = emit_test_llvm_ir(
+            &mir,
+            board.target_triple,
+            board.ptr_bits,
+            board.flash_origin.is_some(),
+            None,
+            &files,
+        );
+        let sub = dir.join(format!("test_link_{}", board.name));
+        fs::create_dir_all(&sub).unwrap();
+        let ll = sub.join("t.ll");
+        let obj = sub.join("t.o");
+        let ld = sub.join("t.ld");
+        let elf = sub.join("t.elf");
+        fs::write(&ll, &ir).unwrap();
+        fs::write(&ld, board.generate_linker_script("__mantle_reset")).unwrap();
+
+        let mut clang = Command::new("clang");
+        clang.arg(format!("--target={}", board.target_triple));
+        if let Some(mcpu) = board.mcpu {
+            clang.arg(format!("-mcpu={mcpu}"));
+        }
+        let c_out = clang
+            .args([
+                "-O2",
+                "-ffreestanding",
+                "-fno-builtin",
+                "-nostdlib",
+                "-ffunction-sections",
+                "-fdata-sections",
+                "-fstack-size-section",
+                "-Wno-override-module",
+                "-c",
+            ])
+            .arg(&ll)
+            .arg("-o")
+            .arg(&obj)
+            .output()
+            .expect("clang failed to launch");
+        assert!(
+            c_out.status.success(),
+            "clang failed for {}:\n{}",
+            board.name,
+            String::from_utf8_lossy(&c_out.stderr)
+        );
+        let l_out = Command::new("ld.lld")
+            .arg("-T")
+            .arg(&ld)
+            .arg("--gc-sections")
+            .arg("-o")
+            .arg(&elf)
+            .arg(&obj)
+            .output()
+            .expect("ld.lld failed to launch");
+        assert!(
+            l_out.status.success(),
+            "ld.lld failed for {}:\n{}",
+            board.name,
+            String::from_utf8_lossy(&l_out.stderr)
+        );
+        let elf_bytes = fs::read(&elf).unwrap();
+        let audit = audit_elf64(&elf_bytes, &mir, board.stack_size, board.irq_hw_frame_bytes)
+            .unwrap_or_else(|e| panic!("audit failed for {}: {e}", board.name));
+        assert!(audit.text_bytes > 0);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_tier2_language_features_in_qemu() {
+    use mantle::driver::test_file_filtered;
+
+    let dir = temp_build_dir("tier2_lang_features");
+    let src_path = dir.join("tier2_suite.mantle");
+    fs::write(
+        &src_path,
+        r#"
+const RING_LEN: usize = 2 * 4;
+
+type Byte = u8;
+
+@align(64)
+struct CacheLine {
+    tag: u32,
+    buf: [Byte; 12],
+}
+
+@align(64)
+static mut ALIGNED_LINE: CacheLine = CacheLine { tag: 0xAA, buf: [0; 12] };
+
+static_assert(size_of(CacheLine) == 64);
+static_assert(align_of(CacheLine) == 64);
+static_assert(offset_of(CacheLine, tag) == 0);
+static_assert(offset_of(CacheLine, buf) == 4);
+
+struct Point {
+    x: u16,
+    y: u16,
+}
+
+enum Msg {
+    None,
+    Byte(u8),
+    Pt(Point),
+}
+
+struct Acc {
+    total: u32,
+}
+
+impl Acc {
+    fn new(init: u32) -> Self {
+        return Acc { total: init };
+    }
+
+    fn add(&mut self, v: u32) {
+        self.total +%= v;
+    }
+
+    fn value(&self) -> u32 {
+        return self.total;
+    }
+
+    fn finish(self) -> u32 {
+        return self.total;
+    }
+}
+
+@bitfield(u32)
+struct DmaFlags {
+    valid: bit 0,
+    irq: bit 1,
+    prio: bits 4..=7,
+    len: bits 16..=31,
+}
+
+static mut DMA_SLOT: DmaFlags = DmaFlags { valid: true, prio: 3, len: 64 };
+static mut DEFER_TRACE: u32 = 0;
+
+fn run_defer_early(early: bool) -> u32 {
+    DEFER_TRACE = 0;
+    defer {
+        DEFER_TRACE = DEFER_TRACE * 10 + 1;
+    }
+    defer {
+        DEFER_TRACE = DEFER_TRACE * 10 + 2;
+    }
+    if early {
+        defer DEFER_TRACE = DEFER_TRACE * 10 + 3;
+        return 77;
+    }
+    return 88;
+}
+
+@test
+fn test_layout_align_and_const_arrays() {
+    let addr: usize = (&ALIGNED_LINE as *const CacheLine) as usize;
+    assert_eq(addr % 64, 0);
+    let arr: [u32; RING_LEN] = [5; RING_LEN];
+    assert_eq(arr.len, 8);
+    assert_eq(arr[7], 5);
+}
+
+@test
+fn test_range_for_if_expr_and_defer() {
+    let mut sum: u32 = 0;
+    for i in 0..5 {
+        sum +%= i as u32;
+    }
+    assert_eq(sum, 10);
+
+    // Inclusive u8 full-range loop (0..=255) must not wrap/infinite-loop!
+    let mut count: u32 = 0;
+    let lo: u8 = 0;
+    let hi: u8 = 255;
+    for _b in lo..=hi {
+        count +%= 1;
+    }
+    assert_eq(count, 256);
+
+    let pick: u32 = if count == 256 { 42 } else { 0 };
+    assert_eq(pick, 42);
+
+    assert_eq(run_defer_early(true), 77);
+    assert_eq(DEFER_TRACE, 321);
+    assert_eq(run_defer_early(false), 88);
+    assert_eq(DEFER_TRACE, 21);
+}
+
+@test
+fn test_tagged_enum_and_impl_methods() {
+    let mut acc = Acc::new(10);
+    let m1 = Msg::None;
+    let m2 = Msg::Byte(7);
+    let m3 = Msg::Pt(Point { x: 20, y: 30 });
+
+    let v1: u32 = match m1 {
+        Msg::None => 1,
+        Msg::Byte(b) => b as u32,
+        Msg::Pt(p) => (p.x as u32) + (p.y as u32),
+    };
+    let v2: u32 = match m2 {
+        Msg::None => 0,
+        Msg::Byte(b) => b as u32,
+        Msg::Pt(p) => (p.x as u32) + (p.y as u32),
+    };
+    let v3: u32 = match m3 {
+        Msg::None => 0,
+        Msg::Byte(b) => b as u32,
+        Msg::Pt(p) => (p.x as u32) + (p.y as u32),
+    };
+    acc.add(v1 + v2 + v3);
+    assert_eq(acc.value(), 68);
+    assert_eq(acc.finish(), 68);
+}
+
+@test
+fn test_bitfield_and_hw_intrinsics() {
+    let p: *volatile DmaFlags = &mut DMA_SLOT as *volatile DmaFlags;
+    assert(p.valid);
+    assert_eq(p.prio, 3);
+    assert_eq(p.len, 64);
+    p.irq = true;
+    p.prio = 11;
+    p.len = 512;
+    assert(p.irq);
+    assert_eq(p.prio, 11);
+    assert_eq(p.len, 512);
+
+    let x: u32 = 0x1234_5678;
+    assert_eq(bswap(x), 0x7856_3412);
+    assert_eq(clz(0x0001_0000 as u32), 15);
+    assert_eq(ctz(0x0001_0000 as u32), 16);
+    assert_eq(popcnt(0xF0F0_0F0F as u32), 16);
+    assert_eq(rotl(0x8000_0001 as u32, 1), 0x0000_0003);
+    assert_eq(rotr(0x8000_0001 as u32, 1), 0xC000_0000);
+    assert_eq(bitrev(0x8000_0000 as u32), 1);
+    fence();
+    dmb();
+    dsb();
+    isb();
+}
+
+@test(should_trap)
+fn test_expected_overflow_trap() {
+    let x: u8 = 250;
+    let y: u8 = 10;
+    let _z = x + y;
+}
+
+@test(should_trap)
+fn test_unexpected_no_trap_fails() {
+    let x: u32 = 1 + 1;
+    assert_eq(x, 2);
+}
+"#,
+    )
+    .unwrap();
+
+    let opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("build_all"),
+        ..CompileOptions::default()
+    };
+    let report = test_file_filtered(&src_path, &opts, None).expect("tier2 test run failed");
+    assert_eq!(report.cases.len(), 6, "stdout:\n{}", report.raw_stdout);
+    assert_eq!(report.passed, 5, "stdout:\n{}", report.raw_stdout);
+    assert_eq!(report.failed, 1, "stdout:\n{}", report.raw_stdout);
+    assert!(report.cases[0].passed);
+    assert!(report.cases[1].passed);
+    assert!(report.cases[2].passed);
+    assert!(report.cases[3].passed);
+    assert!(report.cases[4].passed);
+    assert!(!report.cases[5].passed);
+    assert!(
+        report.cases[5]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("without trapping")
+    );
+
+    // Verify `--filter` runs only matching tests
+    let filtered = test_file_filtered(
+        &src_path,
+        &CompileOptions {
+            board: BoardProfile::riscv64_qemu_virt(),
+            opt: OptLevel::O2,
+            build_dir: dir.join("build_filtered"),
+            ..CompileOptions::default()
+        },
+        Some("bitfield"),
+    )
+    .expect("filtered test run failed");
+    assert_eq!(filtered.cases.len(), 1);
+    assert_eq!(filtered.cases[0].name, "test_bitfield_and_hw_intrinsics");
+    assert_eq!(filtered.passed, 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_tier2_extern_c_ffi_and_extra_objects_in_qemu() {
+    use mantle::driver::test_file;
+    use std::process::Command;
+
+    let dir = temp_build_dir("tier2_ffi_extra_obj");
+    let c_path = dir.join("helper.c");
+    let obj_path = dir.join("helper.o");
+    fs::write(
+        &c_path,
+        r#"
+#include <stdint.h>
+uint32_t c_mix_words(uint32_t a, uint32_t b) {
+    return (a * 3u) ^ (b + 7u);
+}
+"#,
+    )
+    .unwrap();
+
+    let c_out = Command::new("clang")
+        .args([
+            "--target=riscv64-unknown-none-elf",
+            "-march=rv64imac",
+            "-mabi=lp64",
+            "-mcmodel=medany",
+            "-O2",
+            "-ffreestanding",
+            "-fno-builtin",
+            "-nostdlib",
+            "-fstack-size-section",
+            "-c",
+        ])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&obj_path)
+        .output()
+        .expect("clang failed for helper.c");
+    assert!(
+        c_out.status.success(),
+        "clang C compile failed:\n{}",
+        String::from_utf8_lossy(&c_out.stderr)
+    );
+
+    let src_path = dir.join("ffi_test.mantle");
+    fs::write(
+        &src_path,
+        r#"
+extern "C" fn c_mix_words(a: u32, b: u32) -> u32;
+
+@test
+fn test_c_ffi_call() {
+    // (10 * 3) ^ (5 + 7) = 30 ^ 12 = 18
+    assert_eq(c_mix_words(10, 5), 18);
+}
+"#,
+    )
+    .unwrap();
+
+    let opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("build"),
+        extra_objects: vec![obj_path],
+        ..CompileOptions::default()
+    };
+    let report = test_file(&src_path, &opts).expect("FFI test run failed");
+    assert_eq!(report.passed, 1, "stdout:\n{}", report.raw_stdout);
+    assert_eq!(report.failed, 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_tier2_hardware_fp_riscv64_qemu_and_cortex_m4f_cross_build() {
+    let dir = temp_build_dir("tier2_hw_fp");
+
+    // 1. Live QEMU execution on riscv64-qemu-virt-fp (enables mstatus.FS in __mantle_reset)
+    let rv_src = dir.join("fp_rv.mantle");
+    fs::write(
+        &rv_src,
+        r#"
+mmio Uart0 @ 0x1000_0000 {
+    thr: wo u8 @ 0x00,
+    lsr: ro u8 @ 0x05 { tx_empty: bit 5 },
+}
+
+mmio Power @ 0x0010_0000 {
+    finisher: wo u32 @ 0x00,
+}
+
+static SCALE: f32 = 2.5;
+static BIAS: f64 = -0.5;
+
+fn putc(c: u8) {
+    wait Uart0.lsr.tx_empty;
+    Uart0.thr = c;
+}
+
+@entry
+fn main() -> ! {
+    let a: f32 = 4.0;
+    let b: f32 = a * SCALE + 1.5; // 11.5
+    let c: f64 = (b as f64) + BIAS; // 11.0
+    let d: f64 = (-c) / -2.0; // 5.5
+    let mut ok: bool = true;
+    if d < 5.4 || d > 5.6 {
+        ok = false;
+    }
+    let scaled: u32 = (d * 10.0) as u32; // 55
+    if ok && scaled == 55 {
+        putc('F');
+        putc('P');
+        putc('=');
+        putc('5');
+        putc('5');
+        putc('\n');
+    } else {
+        putc('E');
+        putc('R');
+        putc('R');
+        putc('\n');
+    }
+    Power.finisher = 0x5555;
+    loop {
+        asm("wfi");
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let rv_opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt_fp(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("build_rv_fp"),
+        ..CompileOptions::default()
+    };
+    let built_rv = build_file(&rv_src, &rv_opts).expect("riscv64-qemu-virt-fp build failed");
+    let res = qemu::run_captured(&rv_opts.board, &built_rv.elf_path, Duration::from_secs(10))
+        .expect("qemu fp run failed");
+    assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+    assert_eq!(res.stdout, "FP=55\n");
+
+    // 2. Cross-compile, link, and zero-softfloat-libcall ELF-audit on arm-cortex-m4f
+    let cm4f_src = dir.join("fp_cm4f.mantle");
+    fs::write(
+        &cm4f_src,
+        r#"
+static mut OUT: f32 = 0.0;
+
+fn pid_step(err: f32, kp: f32) -> f32 {
+    let mut y: f32 = err * kp;
+    y += 0.25;
+    return -y;
+}
+
+@entry
+fn main() -> ! {
+    OUT = pid_step(3.5, 2.0);
+    loop {
+        asm("wfi");
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let cm4f_opts = CompileOptions {
+        board: BoardProfile::arm_cortex_m4f(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("build_cm4f"),
+        ..CompileOptions::default()
+    };
+    let built_cm4f = build_file(&cm4f_src, &cm4f_opts).expect("arm-cortex-m4f build failed");
+    assert!(built_cm4f.audit.text_bytes > 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_extern_symbol_linker_addrs_in_qemu_and_cortex_m4() {
+    use mantle::driver::test_file;
+
+    let dir = temp_build_dir("extern_symbol_e2e");
+
+    // 1. Live QEMU riscv64-qemu-virt test verifying exact link-time section addresses
+    let rv_src = dir.join("sym_rv.mantle");
+    fs::write(
+        &rv_src,
+        r#"
+extern symbol __text_start;
+extern symbol __text_end;
+extern symbol __bss_start;
+extern symbol __bss_end;
+extern symbol __stack_bottom;
+extern symbol __stack_top;
+
+static mut SCRATCH: [u64; 8] = [0; 8];
+
+@test
+fn test_extern_symbol_addresses() {
+    assert_eq(__text_start, 0x8000_0000);
+    assert(__text_end > __text_start);
+    assert(__bss_end >= __bss_start + 64);
+    assert_eq(__stack_top - __stack_bottom, 64 * 1024);
+    let bss_addr: usize = (&SCRATCH[0] as *const u64) as usize;
+    assert(bss_addr >= __bss_start && bss_addr < __bss_end);
+}
+"#,
+    )
+    .unwrap();
+
+    let rv_opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("build_rv"),
+        ..CompileOptions::default()
+    };
+    let report = test_file(&rv_src, &rv_opts).expect("extern symbol QEMU test failed");
+    assert_eq!(report.passed, 1, "stdout:\n{}", report.raw_stdout);
+    assert_eq!(report.failed, 0);
+
+    // 2. Cross-compile, link, and audit on 32-bit Flash board arm-cortex-m4 using __data_load
+    let cm4_src = dir.join("sym_cm4.mantle");
+    fs::write(
+        &cm4_src,
+        r#"
+extern symbol __data_load;
+extern symbol __data_start;
+extern symbol __data_end;
+extern symbol __stack_top;
+
+static mut SAVED: usize = 1;
+
+@entry
+fn main() -> ! {
+    SAVED = __data_load + (__data_end - __data_start) + __stack_top;
+    loop {
+        asm("wfi");
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let cm4_opts = CompileOptions {
+        board: BoardProfile::arm_cortex_m4(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("build_cm4"),
+        ..CompileOptions::default()
+    };
+    let built = build_file(&cm4_src, &cm4_opts).expect("cm4 extern symbol build failed");
+    assert!(built.audit.text_bytes > 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}

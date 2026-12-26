@@ -5,6 +5,7 @@ pub enum TokenKind {
     // Identifiers & literals
     Ident,
     IntLit,
+    FloatLit,
     StrLit,
     CharLit,
 
@@ -26,6 +27,7 @@ pub enum TokenKind {
     KwLoop,
     KwWait,
     KwCritical,
+    KwDefer,
     KwBreak,
     KwContinue,
     KwReturn,
@@ -35,6 +37,9 @@ pub enum TokenKind {
     KwAsm,
     KwStruct,
     KwEnum,
+    KwImpl,
+    KwType,
+    KwStaticAssert,
     KwImport,
 
     // Delimiters
@@ -209,6 +214,7 @@ fn lex_inner(src: &str, base_offset: u32, diags: &mut Diagnostics) -> Vec<Token>
                 "loop" => TokenKind::KwLoop,
                 "wait" => TokenKind::KwWait,
                 "critical" => TokenKind::KwCritical,
+                "defer" => TokenKind::KwDefer,
                 "break" => TokenKind::KwBreak,
                 "continue" => TokenKind::KwContinue,
                 "return" => TokenKind::KwReturn,
@@ -218,6 +224,9 @@ fn lex_inner(src: &str, base_offset: u32, diags: &mut Diagnostics) -> Vec<Token>
                 "asm" => TokenKind::KwAsm,
                 "struct" => TokenKind::KwStruct,
                 "enum" => TokenKind::KwEnum,
+                "impl" => TokenKind::KwImpl,
+                "type" => TokenKind::KwType,
+                "static_assert" => TokenKind::KwStaticAssert,
                 "import" => TokenKind::KwImport,
                 _ => TokenKind::Ident,
             };
@@ -228,20 +237,59 @@ fn lex_inner(src: &str, base_offset: u32, diags: &mut Diagnostics) -> Vec<Token>
             continue;
         }
 
-        // Integer literal
+        // Integer or float literal
         if b.is_ascii_digit() {
             pos += 1;
+            let mut is_radix = false;
             if b == b'0'
                 && pos < len
                 && matches!(bytes[pos], b'x' | b'X' | b'b' | b'B' | b'o' | b'O')
             {
+                is_radix = true;
                 pos += 1;
             }
-            while pos < len && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
+            if is_radix {
+                while pos < len && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
+                    pos += 1;
+                }
+                tokens.push(Token {
+                    kind: TokenKind::IntLit,
+                    span: Span::new(start as u32, pos as u32),
+                });
+                continue;
+            }
+            while pos < len && (bytes[pos].is_ascii_digit() || bytes[pos] == b'_') {
                 pos += 1;
+            }
+            let mut is_float = false;
+            if pos + 1 < len && bytes[pos] == b'.' && bytes[pos + 1].is_ascii_digit() {
+                is_float = true;
+                pos += 1;
+                while pos < len && (bytes[pos].is_ascii_digit() || bytes[pos] == b'_') {
+                    pos += 1;
+                }
+            }
+            if pos < len && matches!(bytes[pos], b'e' | b'E') {
+                is_float = true;
+                pos += 1;
+                if pos < len && matches!(bytes[pos], b'+' | b'-') {
+                    pos += 1;
+                }
+                while pos < len && (bytes[pos].is_ascii_digit() || bytes[pos] == b'_') {
+                    pos += 1;
+                }
+            }
+            if !is_float {
+                while pos < len && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
+                    pos += 1;
+                }
             }
             tokens.push(Token {
-                kind: TokenKind::IntLit,
+                kind: if is_float {
+                    TokenKind::FloatLit
+                } else {
+                    TokenKind::IntLit
+                },
                 span: Span::new(start as u32, pos as u32),
             });
             continue;

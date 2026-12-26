@@ -5,7 +5,9 @@ use std::path::Path;
 use crate::ast::{BinaryOp, RegWidth, UnaryOp};
 use crate::diag::{FileMap, Span};
 use crate::mir::*;
-use crate::sema::{AtomicKind, AtomicMethod, Ty};
+use crate::sema::{
+    AtomicKind, AtomicMethod, BarrierIntrinsicOp, BitIntrinsicOp, RotIntrinsicOp, Ty,
+};
 
 struct DebugMetadata<'a> {
     files: &'a FileMap,
@@ -175,13 +177,33 @@ pub fn emit_test_llvm_ir(
     debug_files: Option<&FileMap>,
     test_files: &FileMap,
 ) -> String {
+    emit_test_llvm_ir_filtered(
+        program,
+        target_triple,
+        ptr_bits,
+        has_flash,
+        debug_files,
+        test_files,
+        None,
+    )
+}
+
+pub fn emit_test_llvm_ir_filtered(
+    program: &MirProgram,
+    target_triple: &str,
+    ptr_bits: u8,
+    has_flash: bool,
+    debug_files: Option<&FileMap>,
+    test_files: &FileMap,
+    filter: Option<&str>,
+) -> String {
     emit_llvm_ir_inner(
         program,
         target_triple,
         ptr_bits,
         has_flash,
         debug_files,
-        Some(test_files),
+        Some((test_files, filter)),
     )
 }
 
@@ -191,8 +213,10 @@ fn emit_llvm_ir_inner(
     ptr_bits: u8,
     has_flash: bool,
     debug_files: Option<&FileMap>,
-    test_files: Option<&FileMap>,
+    test_cfg: Option<(&FileMap, Option<&str>)>,
 ) -> String {
+    let test_files = test_cfg.map(|(f, _)| f);
+    let test_filter = test_cfg.and_then(|(_, flt)| flt);
     let mut out = String::with_capacity(program.functions.len() * 512 + 4096);
     let ptr_int = if ptr_bits == 32 { "i32" } else { "i64" };
     let is_riscv = target_triple.starts_with("riscv");
@@ -228,11 +252,14 @@ fn emit_llvm_ir_inner(
     writeln!(out).unwrap();
     writeln!(out, "%Slice = type {{ ptr, {ptr_int} }}").unwrap();
     for st in &program.structs {
-        let fields_str: Vec<String> = st
+        let mut fields_str: Vec<String> = st
             .fields
             .iter()
             .map(|t| llvm_ty(t, program, ptr_bits))
             .collect();
+        if !st.packed && st.tail_pad > 0 {
+            fields_str.push(format!("[{} x i8]", st.tail_pad));
+        }
         if st.packed {
             writeln!(
                 out,
@@ -247,6 +274,19 @@ fn emit_llvm_ir_inner(
                 "%struct.{} = type {{ {} }}",
                 st.name,
                 fields_str.join(", ")
+            )
+            .unwrap();
+        }
+    }
+    for en in &program.enums {
+        if en.is_tagged {
+            let tag_lt = llvm_ty(&en.backing_ty, program, ptr_bits);
+            let (chunk_ty, count) = tagged_payload_chunk(en.payload_size, en.payload_align);
+            let chunk_lt = llvm_ty(&chunk_ty, program, ptr_bits);
+            writeln!(
+                out,
+                "%enum.{} = type {{ {tag_lt}, [{count} x {chunk_lt}] }}",
+                en.name
             )
             .unwrap();
         }
@@ -278,10 +318,22 @@ fn emit_llvm_ir_inner(
             Some(init) => emit_mir_const(init, &st.ty, program, ptr_bits),
             None => "zeroinitializer".to_owned(),
         };
+        let nat_align = ty_align(&st.ty, program, ptr_bits);
+        let forced_align = st.align.unwrap_or(1);
+        let eff_align = if let Ty::Atomic(ak) = st.ty {
+            (atomic_align(ak, ptr_bits) as u64).max(forced_align)
+        } else {
+            nat_align.max(forced_align)
+        };
+        let align = if st.align.is_some() || matches!(st.ty, Ty::Atomic(_)) || eff_align > 1 {
+            format!(", align {eff_align}")
+        } else {
+            String::new()
+        };
         if st.is_internal && !st.mutable {
             writeln!(
                 out,
-                "@{} = private unnamed_addr constant {lt} {init_str}",
+                "@{} = private unnamed_addr constant {lt} {init_str}{align}",
                 st.name
             )
             .unwrap();
@@ -293,11 +345,6 @@ fn emit_llvm_ir_inner(
             Some(s) => format!(", section \"{s}\""),
             None => String::new(),
         };
-        let align = if let Ty::Atomic(ak) = st.ty {
-            format!(", align {}", atomic_align(ak, ptr_bits))
-        } else {
-            String::new()
-        };
         writeln!(
             out,
             "@{} = dso_local {kind} {lt} {init_str}{sec}{align}",
@@ -305,13 +352,20 @@ fn emit_llvm_ir_inner(
         )
         .unwrap();
     }
-    if !program.statics.is_empty() {
+    // Emit zero-sized external linker symbols (`extern symbol __bss_start;`)
+    for name in &program.extern_symbols {
+        if !program.statics.iter().any(|s| s.name == *name) {
+            writeln!(out, "@{name} = external global [0 x i8]").unwrap();
+        }
+    }
+    if !program.statics.is_empty() || !program.extern_symbols.is_empty() {
         writeln!(out).unwrap();
     }
 
     let mut uses_trap = false;
     let mut overflow_intrinsics: BTreeSet<(String, String)> = BTreeSet::new(); // (name, llvm_ty)
     let mut sat_intrinsics: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut extra_intrinsics: BTreeSet<String> = BTreeSet::new();
     let mut test_assert_msgs: HashMap<(u32, u32), (usize, usize)> = HashMap::new();
     let mut test_assert_defs: Vec<(usize, Vec<u8>)> = Vec::new();
 
@@ -344,6 +398,37 @@ fn emit_llvm_ir_inner(
                         let lt = llvm_ty(ty, program, ptr_bits);
                         let name = overflow_intrinsic_name(*op, ty.is_signed(), &lt);
                         overflow_intrinsics.insert((name, lt));
+                    }
+                    MirStmt::Assign(_, Rvalue::BitIntrinsic { op, ty, .. }) => {
+                        let lt = llvm_ty(ty, program, ptr_bits);
+                        let decl = match op {
+                            BitIntrinsicOp::Clz => {
+                                format!("declare {lt} @llvm.ctlz.{lt}({lt}, i1) #6")
+                            }
+                            BitIntrinsicOp::Ctz => {
+                                format!("declare {lt} @llvm.cttz.{lt}({lt}, i1) #6")
+                            }
+                            BitIntrinsicOp::Popcnt => {
+                                format!("declare {lt} @llvm.ctpop.{lt}({lt}) #6")
+                            }
+                            BitIntrinsicOp::Bswap => {
+                                format!("declare {lt} @llvm.bswap.{lt}({lt}) #6")
+                            }
+                            BitIntrinsicOp::Bitrev => {
+                                format!("declare {lt} @llvm.bitreverse.{lt}({lt}) #6")
+                            }
+                        };
+                        extra_intrinsics.insert(decl);
+                    }
+                    MirStmt::Assign(_, Rvalue::RotIntrinsic { op, ty, .. }) => {
+                        let lt = llvm_ty(ty, program, ptr_bits);
+                        let name = match op {
+                            RotIntrinsicOp::Rotl => "fshl",
+                            RotIntrinsicOp::Rotr => "fshr",
+                        };
+                        extra_intrinsics.insert(format!(
+                            "declare {lt} @llvm.{name}.{lt}({lt}, {lt}, {lt}) #6"
+                        ));
                     }
                     MirStmt::Assign(_, Rvalue::Binary { op, lhs, .. }) => {
                         let op_ty = lhs.ty();
@@ -383,7 +468,33 @@ fn emit_llvm_ir_inner(
     for (name, lt) in &sat_intrinsics {
         writeln!(out, "declare {lt} @{name}({lt}, {lt}) #6").unwrap();
     }
-    if uses_trap || !overflow_intrinsics.is_empty() || !sat_intrinsics.is_empty() {
+    for decl in &extra_intrinsics {
+        writeln!(out, "{decl}").unwrap();
+    }
+    if uses_trap
+        || !overflow_intrinsics.is_empty()
+        || !sat_intrinsics.is_empty()
+        || !extra_intrinsics.is_empty()
+    {
+        writeln!(out).unwrap();
+    }
+
+    for ef in &program.extern_fns {
+        let ret = llvm_ty(&ef.ret_ty, program, ptr_bits);
+        let params: Vec<String> = ef
+            .params
+            .iter()
+            .map(|t| llvm_ty(t, program, ptr_bits))
+            .collect();
+        writeln!(
+            out,
+            "declare dso_local {ret} @{}({}) #0",
+            ef.name,
+            params.join(", ")
+        )
+        .unwrap();
+    }
+    if !program.extern_fns.is_empty() {
         writeln!(out).unwrap();
     }
 
@@ -444,12 +555,24 @@ fn emit_llvm_ir_inner(
     }
 
     if test_mode {
-        emit_test_harness(&mut out, program, target_triple, ptr_bits);
+        emit_test_harness(&mut out, program, target_triple, ptr_bits, test_filter);
         writeln!(out).unwrap();
-        emit_auto_reset(&mut out, "__mantle_test_runner", target_triple, has_flash);
+        emit_auto_reset(
+            &mut out,
+            "__mantle_test_runner",
+            target_triple,
+            has_flash,
+            program.has_fpu,
+        );
         writeln!(out).unwrap();
     } else if auto_reset && let Some(entry_name) = &program.entry_fn {
-        emit_auto_reset(&mut out, entry_name, target_triple, has_flash);
+        emit_auto_reset(
+            &mut out,
+            entry_name,
+            target_triple,
+            has_flash,
+            program.has_fpu,
+        );
         writeln!(out).unwrap();
     }
 
@@ -463,7 +586,7 @@ fn emit_llvm_ir_inner(
         } else {
             program.entry_fn.as_deref().unwrap_or("_start")
         };
-        emit_cortex_m_vectors(&mut out, program, reset_sym);
+        emit_cortex_m_vectors(&mut out, program, reset_sym, test_mode);
         writeln!(out).unwrap();
     }
 
@@ -495,7 +618,8 @@ fn emit_llvm_ir_inner(
     if uses_trap {
         writeln!(out, "attributes #5 = {{ cold noreturn nounwind }}").unwrap();
     }
-    if !overflow_intrinsics.is_empty() || !sat_intrinsics.is_empty() {
+    if !overflow_intrinsics.is_empty() || !sat_intrinsics.is_empty() || !extra_intrinsics.is_empty()
+    {
         writeln!(out, "attributes #6 = {{ nocallback nofree nosync nounwind speculatable willreturn memory(none) }}").unwrap();
     }
 
@@ -580,7 +704,7 @@ fn emit_function(
     let ssa_locals = if func.meta.is_naked {
         HashSet::new()
     } else {
-        compute_ssa_locals(func)
+        compute_ssa_locals(func, program)
     };
     let mut emitter = FnEmitter {
         out,
@@ -660,9 +784,15 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
             if bb_idx == 0 {
                 for local in &self.func.locals {
                     if !is_zst(&local.ty) && !self.ssa_locals.contains(&local.id) {
+                        let a = ty_align(&local.ty, self.program, self.ptr_bits);
+                        let align_str = if a > 1 {
+                            format!(", align {a}")
+                        } else {
+                            String::new()
+                        };
                         writeln!(
                             self.out,
-                            "  %l{} = alloca {}",
+                            "  %l{} = alloca {}{align_str}",
                             local.id.0,
                             llvm_ty(&local.ty, self.program, self.ptr_bits)
                         )
@@ -735,12 +865,18 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                 };
                 format!("{masked}")
             }
+            Operand::FloatConst(v, ty) => format_llvm_float(*v, ty),
             Operand::BoolConst(b) => {
                 if *b {
                     "true".to_string()
                 } else {
                     "false".to_string()
                 }
+            }
+            Operand::ExternSymbolAddr(id) => {
+                let name = &self.program.extern_symbols[*id];
+                let int_ty = if self.ptr_bits == 32 { "i32" } else { "i64" };
+                format!("ptrtoint (ptr @{name} to {int_ty})")
             }
             Operand::StrConst { id, len } => {
                 let t0 = self.next_tmp();
@@ -800,22 +936,6 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                     .unwrap();
                     cur = next;
                 }
-                MirProj::SliceIndex { elem_ty, index } => {
-                    let s = self.next_tmp();
-                    let base_ptr = self.next_tmp();
-                    let idx = self.emit_operand(index);
-                    let elt = llvm_ty(elem_ty, self.program, self.ptr_bits);
-                    let next = self.next_tmp();
-                    writeln!(self.out, "  {s} = load %Slice, ptr {cur}").unwrap();
-                    writeln!(self.out, "  {base_ptr} = extractvalue %Slice {s}, 0").unwrap();
-                    writeln!(
-                        self.out,
-                        "  {next} = getelementptr inbounds {elt}, ptr {base_ptr}, {} {idx}",
-                        self.ptr_int()
-                    )
-                    .unwrap();
-                    cur = next;
-                }
                 MirProj::PtrIndex { elem_ty, index } => {
                     let p = self.next_tmp();
                     let idx = self.emit_operand(index);
@@ -826,6 +946,26 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                         self.out,
                         "  {next} = getelementptr inbounds {elt}, ptr {p}, {} {idx}",
                         self.ptr_int()
+                    )
+                    .unwrap();
+                    cur = next;
+                }
+                MirProj::TaggedTag { enum_idx } => {
+                    let ename = &self.program.enums[*enum_idx].name;
+                    let next = self.next_tmp();
+                    writeln!(
+                        self.out,
+                        "  {next} = getelementptr inbounds %enum.{ename}, ptr {cur}, i32 0, i32 0"
+                    )
+                    .unwrap();
+                    cur = next;
+                }
+                MirProj::TaggedPayload { enum_idx } => {
+                    let ename = &self.program.enums[*enum_idx].name;
+                    let next = self.next_tmp();
+                    writeln!(
+                        self.out,
+                        "  {next} = getelementptr inbounds %enum.{ename}, ptr {cur}, i32 0, i32 1"
                     )
                     .unwrap();
                     cur = next;
@@ -1051,6 +1191,47 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                     .unwrap();
                 }
             }
+            MirStmt::Barrier(op) => match op {
+                BarrierIntrinsicOp::Fence => {
+                    writeln!(self.out, "  fence seq_cst").unwrap();
+                }
+                BarrierIntrinsicOp::Dmb => {
+                    let inst = if self.target_triple.starts_with("riscv") {
+                        "fence rw, rw"
+                    } else {
+                        "dmb sy"
+                    };
+                    writeln!(
+                        self.out,
+                        "  call void asm sideeffect \"{inst}\", \"~{{memory}}\"() #3"
+                    )
+                    .unwrap();
+                }
+                BarrierIntrinsicOp::Dsb => {
+                    let inst = if self.target_triple.starts_with("riscv") {
+                        "fence iorw, iorw"
+                    } else {
+                        "dsb sy"
+                    };
+                    writeln!(
+                        self.out,
+                        "  call void asm sideeffect \"{inst}\", \"~{{memory}}\"() #3"
+                    )
+                    .unwrap();
+                }
+                BarrierIntrinsicOp::Isb => {
+                    let inst = if self.target_triple.starts_with("riscv") {
+                        "fence.i"
+                    } else {
+                        "isb"
+                    };
+                    writeln!(
+                        self.out,
+                        "  call void asm sideeffect \"{inst}\", \"~{{memory}}\"() #3"
+                    )
+                    .unwrap();
+                }
+            },
             MirStmt::AtomicStore { place, kind, value } => {
                 let ptr = self.emit_place_ptr(place);
                 let raw = self.emit_operand(value);
@@ -1196,7 +1377,11 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                         writeln!(self.out, "  {res} = xor i1 {v}, true").unwrap();
                     }
                     UnaryOp::Neg => {
-                        writeln!(self.out, "  {res} = sub {lt} 0, {v}").unwrap();
+                        if ty.is_float() {
+                            writeln!(self.out, "  {res} = fneg {lt} {v}").unwrap();
+                        } else {
+                            writeln!(self.out, "  {res} = sub {lt} 0, {v}").unwrap();
+                        }
                     }
                     UnaryOp::BitNot => {
                         writeln!(self.out, "  {res} = xor {lt} {v}, -1").unwrap();
@@ -1221,6 +1406,72 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                 writeln!(self.out, "  {res} = and i1 {is_min}, {is_neg1}").unwrap();
                 res
             }
+            Rvalue::ShiftOutOfBounds { rhs, ty } => {
+                let rv_s = self.emit_operand(rhs);
+                let lt = llvm_ty(ty, self.program, self.ptr_bits);
+                let bits = ty.int_bits_for(self.ptr_bits).unwrap_or(64);
+                let res = self.next_tmp();
+                writeln!(self.out, "  {res} = icmp uge {lt} {rv_s}, {bits}").unwrap();
+                res
+            }
+            Rvalue::BitIntrinsic { op, operand, ty } => {
+                let v = self.emit_operand(operand);
+                let lt = llvm_ty(ty, self.program, self.ptr_bits);
+                let res = self.next_tmp();
+                match op {
+                    BitIntrinsicOp::Clz => {
+                        writeln!(
+                            self.out,
+                            "  {res} = call {lt} @llvm.ctlz.{lt}({lt} {v}, i1 false)"
+                        )
+                        .unwrap();
+                    }
+                    BitIntrinsicOp::Ctz => {
+                        writeln!(
+                            self.out,
+                            "  {res} = call {lt} @llvm.cttz.{lt}({lt} {v}, i1 false)"
+                        )
+                        .unwrap();
+                    }
+                    BitIntrinsicOp::Popcnt => {
+                        writeln!(self.out, "  {res} = call {lt} @llvm.ctpop.{lt}({lt} {v})")
+                            .unwrap();
+                    }
+                    BitIntrinsicOp::Bswap => {
+                        writeln!(self.out, "  {res} = call {lt} @llvm.bswap.{lt}({lt} {v})")
+                            .unwrap();
+                    }
+                    BitIntrinsicOp::Bitrev => {
+                        writeln!(
+                            self.out,
+                            "  {res} = call {lt} @llvm.bitreverse.{lt}({lt} {v})"
+                        )
+                        .unwrap();
+                    }
+                }
+                res
+            }
+            Rvalue::RotIntrinsic {
+                op,
+                value,
+                shift,
+                ty,
+            } => {
+                let v = self.emit_operand(value);
+                let s = self.emit_operand(shift);
+                let lt = llvm_ty(ty, self.program, self.ptr_bits);
+                let name = match op {
+                    RotIntrinsicOp::Rotl => "fshl",
+                    RotIntrinsicOp::Rotr => "fshr",
+                };
+                let res = self.next_tmp();
+                writeln!(
+                    self.out,
+                    "  {res} = call {lt} @llvm.{name}.{lt}({lt} {v}, {lt} {v}, {lt} {s})"
+                )
+                .unwrap();
+                res
+            }
             Rvalue::Binary { op, lhs, rhs, ty } => {
                 let lv = self.emit_operand(lhs);
                 let rv_s = self.emit_operand(rhs);
@@ -1228,6 +1479,42 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                 let lt = llvm_ty(&op_ty, self.program, self.ptr_bits);
                 let signed = op_ty.is_signed();
                 let res = self.next_tmp();
+                if op_ty.is_float() {
+                    match op {
+                        BinaryOp::Add => {
+                            writeln!(self.out, "  {res} = fadd {lt} {lv}, {rv_s}").unwrap()
+                        }
+                        BinaryOp::Sub => {
+                            writeln!(self.out, "  {res} = fsub {lt} {lv}, {rv_s}").unwrap()
+                        }
+                        BinaryOp::Mul => {
+                            writeln!(self.out, "  {res} = fmul {lt} {lv}, {rv_s}").unwrap()
+                        }
+                        BinaryOp::Div => {
+                            writeln!(self.out, "  {res} = fdiv {lt} {lv}, {rv_s}").unwrap()
+                        }
+                        BinaryOp::Eq => {
+                            writeln!(self.out, "  {res} = fcmp oeq {lt} {lv}, {rv_s}").unwrap()
+                        }
+                        BinaryOp::Ne => {
+                            writeln!(self.out, "  {res} = fcmp une {lt} {lv}, {rv_s}").unwrap()
+                        }
+                        BinaryOp::Lt => {
+                            writeln!(self.out, "  {res} = fcmp olt {lt} {lv}, {rv_s}").unwrap()
+                        }
+                        BinaryOp::Le => {
+                            writeln!(self.out, "  {res} = fcmp ole {lt} {lv}, {rv_s}").unwrap()
+                        }
+                        BinaryOp::Gt => {
+                            writeln!(self.out, "  {res} = fcmp ogt {lt} {lv}, {rv_s}").unwrap()
+                        }
+                        BinaryOp::Ge => {
+                            writeln!(self.out, "  {res} = fcmp oge {lt} {lv}, {rv_s}").unwrap()
+                        }
+                        _ => unreachable!("unsupported float op {op:?}"),
+                    }
+                    return res;
+                }
                 match op {
                     BinaryOp::Add | BinaryOp::WrapAdd => {
                         writeln!(self.out, "  {res} = add {lt} {lv}, {rv_s}").unwrap()
@@ -1368,6 +1655,33 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                 }
                 if matches!(eff_to, Ty::Ptr { .. }) {
                     writeln!(self.out, "  {res} = inttoptr {src_lt} {v} to ptr").unwrap();
+                    return res;
+                }
+                if eff_from.is_float() && eff_to.is_float() {
+                    let op = if *eff_to == Ty::F64 {
+                        "fpext"
+                    } else {
+                        "fptrunc"
+                    };
+                    writeln!(self.out, "  {res} = {op} {src_lt} {v} to {dst_lt}").unwrap();
+                    return res;
+                }
+                if eff_from.is_float() && eff_to.is_int() {
+                    let op = if eff_to.is_signed() {
+                        "fptosi"
+                    } else {
+                        "fptoui"
+                    };
+                    writeln!(self.out, "  {res} = {op} {src_lt} {v} to {dst_lt}").unwrap();
+                    return res;
+                }
+                if eff_from.is_int() && eff_to.is_float() {
+                    let op = if eff_from.is_signed() {
+                        "sitofp"
+                    } else {
+                        "uitofp"
+                    };
+                    writeln!(self.out, "  {res} = {op} {src_lt} {v} to {dst_lt}").unwrap();
                     return res;
                 }
                 if *eff_to == Ty::Bool {
@@ -1717,6 +2031,7 @@ fn emit_mir_const(c: &MirConst, ty: &Ty, program: &MirProgram, ptr_bits: u8) -> 
                 format!("{masked}")
             }
         }
+        MirConst::Float(v, cty) => format_llvm_float(*v, cty),
         MirConst::Bool(b) => {
             if matches!(ty, Ty::Atomic(AtomicKind::Bool)) {
                 if *b { "1" } else { "0" }.into()
@@ -1729,7 +2044,7 @@ fn emit_mir_const(c: &MirConst, ty: &Ty, program: &MirProgram, ptr_bits: u8) -> 
         }
         MirConst::Struct { struct_idx, fields } => {
             let st = &program.structs[*struct_idx];
-            let items: Vec<String> = fields
+            let mut items: Vec<String> = fields
                 .iter()
                 .zip(st.fields.iter())
                 .map(|(fc, ft)| {
@@ -1740,6 +2055,9 @@ fn emit_mir_const(c: &MirConst, ty: &Ty, program: &MirProgram, ptr_bits: u8) -> 
                     )
                 })
                 .collect();
+            if !st.packed && st.tail_pad > 0 {
+                items.push(format!("[{} x i8] zeroinitializer", st.tail_pad));
+            }
             if st.packed {
                 format!("<{{ {} }}>", items.join(", "))
             } else {
@@ -1824,6 +2142,39 @@ fn ty_contains_atomic(ty: &Ty, program: &MirProgram) -> bool {
     }
 }
 
+fn ty_align(ty: &Ty, program: &MirProgram, ptr_bits: u8) -> u64 {
+    let ptr_bytes = (ptr_bits / 8) as u64;
+    match ty {
+        Ty::Unit | Ty::Never | Ty::Error | Ty::Bool | Ty::U8 | Ty::I8 => 1,
+        Ty::U16 | Ty::I16 => 2,
+        Ty::U32 | Ty::I32 | Ty::F32 => 4,
+        Ty::U64 | Ty::I64 | Ty::F64 => 8,
+        Ty::Usize | Ty::Isize | Ty::Ptr { .. } | Ty::MmioHandle(_) | Ty::Slice { .. } => ptr_bytes,
+        Ty::Atomic(ak) => atomic_align(*ak, ptr_bits) as u64,
+        Ty::Enum(idx) => {
+            let en = &program.enums[*idx];
+            if en.is_tagged {
+                ty_align(&en.backing_ty, program, ptr_bits).max(en.payload_align)
+            } else {
+                ty_align(&en.backing_ty, program, ptr_bits)
+            }
+        }
+        Ty::Array { elem, .. } => ty_align(elem, program, ptr_bits),
+        Ty::Struct(idx) => {
+            let st = &program.structs[*idx];
+            if st.packed {
+                return 1;
+            }
+            let mut a = st.align.unwrap_or(1).max(1);
+            for ft in &st.fields {
+                a = a.max(ty_align(ft, program, ptr_bits));
+            }
+            a
+        }
+        _ => 1,
+    }
+}
+
 fn is_zst(ty: &Ty) -> bool {
     matches!(ty, Ty::Unit | Ty::Never)
 }
@@ -1834,6 +2185,8 @@ fn llvm_ty(ty: &Ty, program: &MirProgram, ptr_bits: u8) -> String {
         Ty::U16 | Ty::I16 => "i16".into(),
         Ty::U32 | Ty::I32 => "i32".into(),
         Ty::U64 | Ty::I64 | Ty::IntLit => "i64".into(),
+        Ty::F32 => "float".into(),
+        Ty::F64 | Ty::FloatLit => "double".into(),
         Ty::Usize | Ty::Isize => {
             if ptr_bits == 32 {
                 "i32".into()
@@ -1848,7 +2201,14 @@ fn llvm_ty(ty: &Ty, program: &MirProgram, ptr_bits: u8) -> String {
         Ty::Array { elem, len } => format!("[{len} x {}]", llvm_ty(elem, program, ptr_bits)),
         Ty::Ptr { .. } => "ptr".into(),
         Ty::Struct(idx) => format!("%struct.{}", program.structs[*idx].name),
-        Ty::Enum(idx) => llvm_ty(&program.enums[*idx].backing_ty, program, ptr_bits),
+        Ty::Enum(idx) => {
+            let en = &program.enums[*idx];
+            if en.is_tagged {
+                format!("%enum.{}", en.name)
+            } else {
+                llvm_ty(&en.backing_ty, program, ptr_bits)
+            }
+        }
         Ty::MmioHandle(_) => {
             if ptr_bits == 32 {
                 "i32".into()
@@ -1895,18 +2255,24 @@ fn escape_llvm_bytes(bytes: &[u8]) -> String {
     out
 }
 
-fn emit_test_harness(out: &mut String, program: &MirProgram, target_triple: &str, ptr_bits: u8) {
+fn emit_test_harness(
+    out: &mut String,
+    program: &MirProgram,
+    target_triple: &str,
+    ptr_bits: u8,
+    filter: Option<&str>,
+) {
     let p_int = if ptr_bits == 32 { "i32" } else { "i64" };
-    let tests: Vec<&str> = program
+    let tests: Vec<(&str, bool)> = program
         .functions
         .iter()
-        .filter(|f| f.meta.is_test)
-        .map(|f| f.name.as_str())
+        .filter(|f| f.meta.is_test && filter.is_none_or(|flt| f.name.contains(flt)))
+        .map(|f| (f.name.as_str(), f.meta.test_should_trap))
         .collect();
 
     // Emit test runner string constants
     let mut str_defs: Vec<(String, Vec<u8>)> = Vec::new();
-    for (i, name) in tests.iter().enumerate() {
+    for (i, (name, _)) in tests.iter().enumerate() {
         str_defs.push((
             format!("@.test.run.{i}"),
             format!("[mantle-test] RUN {name}\n").into_bytes(),
@@ -1921,8 +2287,10 @@ fn emit_test_harness(out: &mut String, program: &MirProgram, target_triple: &str
         ));
     }
     let trap_msg = b"[mantle-test] TRAP\n";
+    let no_trap_msg = b"[mantle-test] NO_TRAP\n";
     let done_msg = b"[mantle-test] DONE\n";
     str_defs.push(("@.test.trap_msg".to_owned(), trap_msg.to_vec()));
+    str_defs.push(("@.test.no_trap_msg".to_owned(), no_trap_msg.to_vec()));
     str_defs.push(("@.test.done_msg".to_owned(), done_msg.to_vec()));
 
     for (sym, bytes) in &str_defs {
@@ -1997,8 +2365,8 @@ fn emit_test_harness(out: &mut String, program: &MirProgram, target_triple: &str
     writeln!(out, "}}").unwrap();
 
     if target_triple.starts_with("riscv") {
-        // ABI-sound setjmp/longjmp wrapper for RISC-V emitted via module asm so LLVM treats
-        // `@__mantle_test_invoke` as a normal returning C-ABI function (never inferring noreturn).
+        // ABI-sound setjmp/longjmp wrapper + mret trap trampoline for RISC-V emitted via module asm
+        // so LLVM treats `@__mantle_test_invoke` as a normal returning C-ABI function.
         let invoke_asm = escape_llvm_asm(
             ".section .text.__mantle_test_invoke,\"ax\",@progbits\n\
              .globl __mantle_test_invoke\n\
@@ -2044,7 +2412,18 @@ fn emit_test_harness(out: &mut String, program: &MirProgram, target_triple: &str
              ld s11, 8(sp)\n\
              addi sp, sp, 112\n\
              ret\n\
-             .size __mantle_test_invoke, .-__mantle_test_invoke",
+             .size __mantle_test_invoke, .-__mantle_test_invoke\n\
+             .section .text.__mantle_test_trap,\"ax\",@progbits\n\
+             .globl __mantle_test_trap\n\
+             .type __mantle_test_trap,@function\n\
+             .align 2\n\
+             __mantle_test_trap:\n\
+             la t0, __mantle_test_jmpbuf\n\
+             ld sp, 0(t0)\n\
+             la t0, __mantle_test_trap_resume\n\
+             csrw mepc, t0\n\
+             mret\n\
+             .size __mantle_test_trap, .-__mantle_test_trap",
         );
         writeln!(out, "module asm \"{invoke_asm}\"").unwrap();
         writeln!(out, "declare dso_local i32 @__mantle_test_invoke(ptr) #0").unwrap();
@@ -2063,7 +2442,125 @@ fn emit_test_harness(out: &mut String, program: &MirProgram, target_triple: &str
 
         writeln!(
             out,
-            "define dso_local void @__mantle_test_trap() #0 align 4 {{"
+            "define dso_local void @__mantle_test_trap_resume() #0 {{"
+        )
+        .unwrap();
+        writeln!(out, "entry:").unwrap();
+        writeln!(
+            out,
+            "  call void @__mantle_test_puts(ptr @.test.trap_msg, {p_int} {})",
+            trap_msg.len()
+        )
+        .unwrap();
+        writeln!(out, "  call void @__mantle_test_abort()").unwrap();
+        writeln!(out, "  unreachable").unwrap();
+        writeln!(out, "}}").unwrap();
+
+        writeln!(
+            out,
+            "define dso_local void @__mantle_test_fail(ptr %msg, {p_int} %len) #0 {{"
+        )
+        .unwrap();
+        writeln!(out, "entry:").unwrap();
+        writeln!(
+            out,
+            "  call void @__mantle_test_puts(ptr %msg, {p_int} %len)"
+        )
+        .unwrap();
+        writeln!(out, "  call void @__mantle_test_abort()").unwrap();
+        writeln!(out, "  unreachable").unwrap();
+        writeln!(out, "}}").unwrap();
+    } else if target_triple.starts_with("aarch64") {
+        // ABI-sound setjmp/longjmp wrapper + VBAR_EL1 synchronous trap vector for AArch64.
+        let invoke_asm = escape_llvm_asm(
+            ".section .text.__mantle_test_invoke,\"ax\",@progbits\n\
+             .globl __mantle_test_invoke\n\
+             .type __mantle_test_invoke,@function\n\
+             .balign 4\n\
+             __mantle_test_invoke:\n\
+             sub sp, sp, #96\n\
+             stp x19, x20, [sp, #0]\n\
+             stp x21, x22, [sp, #16]\n\
+             stp x23, x24, [sp, #32]\n\
+             stp x25, x26, [sp, #48]\n\
+             stp x27, x28, [sp, #64]\n\
+             stp x29, x30, [sp, #80]\n\
+             adrp x1, __mantle_test_jmpbuf\n\
+             add x1, x1, :lo12:__mantle_test_jmpbuf\n\
+             mov x2, sp\n\
+             str x2, [x1, #0]\n\
+             adr x2, 1f\n\
+             str x2, [x1, #8]\n\
+             blr x0\n\
+             mov w0, #0\n\
+             b 2f\n\
+             1:\n\
+             mov w0, #1\n\
+             2:\n\
+             ldp x19, x20, [sp, #0]\n\
+             ldp x21, x22, [sp, #16]\n\
+             ldp x23, x24, [sp, #32]\n\
+             ldp x25, x26, [sp, #48]\n\
+             ldp x27, x28, [sp, #64]\n\
+             ldp x29, x30, [sp, #80]\n\
+             add sp, sp, #96\n\
+             ret\n\
+             .size __mantle_test_invoke, .-__mantle_test_invoke\n\
+             .section .text.__mantle_test_trap,\"ax\",@progbits\n\
+             .globl __mantle_test_trap\n\
+             .type __mantle_test_trap,@function\n\
+             .balign 4\n\
+             __mantle_test_trap:\n\
+             adrp x0, __mantle_test_jmpbuf\n\
+             add x0, x0, :lo12:__mantle_test_jmpbuf\n\
+             ldr x1, [x0, #0]\n\
+             mov sp, x1\n\
+             adrp x0, __mantle_test_trap_resume\n\
+             add x0, x0, :lo12:__mantle_test_trap_resume\n\
+             msr elr_el1, x0\n\
+             eret\n\
+             .size __mantle_test_trap, .-__mantle_test_trap\n\
+             .section .text.__mantle_test_vectors,\"ax\",@progbits\n\
+             .globl __mantle_test_vectors\n\
+             .balign 2048\n\
+             __mantle_test_vectors:\n\
+             .balign 0x80\n\
+             b __mantle_test_trap\n\
+             .balign 0x80\n\
+             b __mantle_test_trap\n\
+             .balign 0x80\n\
+             b __mantle_test_trap\n\
+             .balign 0x80\n\
+             b __mantle_test_trap\n\
+             .balign 0x80\n\
+             b __mantle_test_trap\n\
+             .balign 0x80\n\
+             b __mantle_test_trap\n\
+             .balign 0x80\n\
+             b __mantle_test_trap\n\
+             .balign 0x80\n\
+             b __mantle_test_trap",
+        );
+        writeln!(out, "module asm \"{invoke_asm}\"").unwrap();
+        writeln!(out, "declare dso_local i32 @__mantle_test_invoke(ptr) #0").unwrap();
+
+        let abort_asm = escape_llvm_asm(
+            "adrp x0, __mantle_test_jmpbuf\n\
+             add x0, x0, :lo12:__mantle_test_jmpbuf\n\
+             ldr x1, [x0, #0]\n\
+             mov sp, x1\n\
+             ldr x2, [x0, #8]\n\
+             br x2",
+        );
+        writeln!(out, "define dso_local void @__mantle_test_abort() #1 {{").unwrap();
+        writeln!(out, "entry:").unwrap();
+        writeln!(out, "  call void asm sideeffect \"{abort_asm}\", \"\"() #2").unwrap();
+        writeln!(out, "  unreachable").unwrap();
+        writeln!(out, "}}").unwrap();
+
+        writeln!(
+            out,
+            "define dso_local void @__mantle_test_trap_resume() #0 {{"
         )
         .unwrap();
         writeln!(out, "entry:").unwrap();
@@ -2092,14 +2589,96 @@ fn emit_test_harness(out: &mut String, program: &MirProgram, target_triple: &str
         writeln!(out, "  unreachable").unwrap();
         writeln!(out, "}}").unwrap();
     } else {
+        // ARM Cortex-M4 (Thumb-2): AAPCS setjmp/longjmp wrapper + exception-return trap recovery.
+        let invoke_asm = escape_llvm_asm(
+            ".syntax unified\n\
+             .thumb\n\
+             .section .text.__mantle_test_invoke,\"ax\",%progbits\n\
+             .globl __mantle_test_invoke\n\
+             .type __mantle_test_invoke,%function\n\
+             .thumb_func\n\
+             .balign 4\n\
+             __mantle_test_invoke:\n\
+             push {r3-r11, lr}\n\
+             movw r1, #:lower16:__mantle_test_jmpbuf\n\
+             movt r1, #:upper16:__mantle_test_jmpbuf\n\
+             str sp, [r1, #0]\n\
+             adr r2, 1f\n\
+             orrs r2, r2, #1\n\
+             str r2, [r1, #4]\n\
+             blx r0\n\
+             movs r0, #0\n\
+             b 2f\n\
+             .balign 4\n\
+             1:\n\
+             movs r0, #1\n\
+             2:\n\
+             pop {r3-r11, pc}\n\
+             .size __mantle_test_invoke, .-__mantle_test_invoke\n\
+             .section .text.__mantle_test_trap,\"ax\",%progbits\n\
+             .globl __mantle_test_trap\n\
+             .type __mantle_test_trap,%function\n\
+             .thumb_func\n\
+             .balign 4\n\
+             __mantle_test_trap:\n\
+             movw r0, #:lower16:__mantle_test_trap_resume\n\
+             movt r0, #:upper16:__mantle_test_trap_resume\n\
+             bic r0, r0, #1\n\
+             str r0, [sp, #24]\n\
+             bx lr\n\
+             .size __mantle_test_trap, .-__mantle_test_trap",
+        );
+        writeln!(out, "module asm \"{invoke_asm}\"").unwrap();
+        writeln!(out, "declare dso_local i32 @__mantle_test_invoke(ptr) #0").unwrap();
+        writeln!(out, "declare dso_local void @__mantle_test_trap() #0").unwrap();
+
+        let abort_asm = escape_llvm_asm(
+            "movw r0, #:lower16:__mantle_test_jmpbuf\n\
+             movt r0, #:upper16:__mantle_test_jmpbuf\n\
+             ldr sp, [r0, #0]\n\
+             ldr r1, [r0, #4]\n\
+             bx r1",
+        );
+        writeln!(out, "define dso_local void @__mantle_test_abort() #1 {{").unwrap();
+        writeln!(out, "entry:").unwrap();
+        writeln!(out, "  call void asm sideeffect \"{abort_asm}\", \"\"() #2").unwrap();
+        writeln!(out, "  unreachable").unwrap();
+        writeln!(out, "}}").unwrap();
+
+        let restore_sp_asm = escape_llvm_asm(
+            "movw r0, #:lower16:__mantle_test_jmpbuf\n\
+             movt r0, #:upper16:__mantle_test_jmpbuf\n\
+             ldr sp, [r0, #0]\n\
+             b __mantle_test_trap_print",
+        );
         writeln!(
             out,
-            "define dso_local i32 @__mantle_test_invoke(ptr %fn) #0 {{"
+            "define dso_local void @__mantle_test_trap_resume() #1 {{"
         )
         .unwrap();
         writeln!(out, "entry:").unwrap();
-        writeln!(out, "  call void %fn()").unwrap();
-        writeln!(out, "  ret i32 0").unwrap();
+        writeln!(
+            out,
+            "  call void asm sideeffect \"{restore_sp_asm}\", \"\"() #2"
+        )
+        .unwrap();
+        writeln!(out, "  unreachable").unwrap();
+        writeln!(out, "}}").unwrap();
+
+        writeln!(
+            out,
+            "define dso_local void @__mantle_test_trap_print() #0 {{"
+        )
+        .unwrap();
+        writeln!(out, "entry:").unwrap();
+        writeln!(
+            out,
+            "  call void @__mantle_test_puts(ptr @.test.trap_msg, {p_int} {})",
+            trap_msg.len()
+        )
+        .unwrap();
+        writeln!(out, "  call void @__mantle_test_abort()").unwrap();
+        writeln!(out, "  unreachable").unwrap();
         writeln!(out, "}}").unwrap();
 
         writeln!(
@@ -2113,10 +2692,8 @@ fn emit_test_harness(out: &mut String, program: &MirProgram, target_triple: &str
             "  call void @__mantle_test_puts(ptr %msg, {p_int} %len)"
         )
         .unwrap();
-        writeln!(out, "  br label %halt").unwrap();
-        writeln!(out, "halt:").unwrap();
-        writeln!(out, "  call void asm sideeffect \"wfi\", \"\"() #3").unwrap();
-        writeln!(out, "  br label %halt").unwrap();
+        writeln!(out, "  call void @__mantle_test_abort()").unwrap();
+        writeln!(out, "  unreachable").unwrap();
         writeln!(out, "}}").unwrap();
     }
 
@@ -2129,11 +2706,17 @@ fn emit_test_harness(out: &mut String, program: &MirProgram, target_triple: &str
             "  call void asm sideeffect \"la t0, __mantle_test_trap\\0Acsrw mtvec, t0\", \"~{{t0}}\"() #3"
         )
         .unwrap();
+    } else if target_triple.starts_with("aarch64") {
+        writeln!(
+            out,
+            "  call void asm sideeffect \"adrp x0, __mantle_test_vectors\\0Aadd x0, x0, :lo12:__mantle_test_vectors\\0Amsr vbar_el1, x0\\0Aisb\", \"~{{x0}}\"() #3"
+        )
+        .unwrap();
     }
     writeln!(out, "  %failed_slot = alloca i32").unwrap();
     writeln!(out, "  store i32 0, ptr %failed_slot").unwrap();
 
-    for (i, name) in tests.iter().enumerate() {
+    for (i, (name, should_trap)) in tests.iter().enumerate() {
         let run_len = format!("[mantle-test] RUN {name}\n").len();
         let pass_len = format!("[mantle-test] PASS {name}\n").len();
         let fail_len = format!("[mantle-test] FAIL {name}\n").len();
@@ -2147,7 +2730,8 @@ fn emit_test_harness(out: &mut String, program: &MirProgram, target_triple: &str
             "  %rc.{i} = call i32 @__mantle_test_invoke(ptr @{name})"
         )
         .unwrap();
-        writeln!(out, "  %ok.{i} = icmp eq i32 %rc.{i}, 0").unwrap();
+        let cmp = if *should_trap { "ne" } else { "eq" };
+        writeln!(out, "  %ok.{i} = icmp {cmp} i32 %rc.{i}, 0").unwrap();
         writeln!(out, "  br i1 %ok.{i}, label %pass.{i}, label %fail.{i}").unwrap();
         writeln!(out, "pass.{i}:").unwrap();
         writeln!(
@@ -2157,6 +2741,14 @@ fn emit_test_harness(out: &mut String, program: &MirProgram, target_triple: &str
         .unwrap();
         writeln!(out, "  br label %next.{i}").unwrap();
         writeln!(out, "fail.{i}:").unwrap();
+        if *should_trap {
+            writeln!(
+                out,
+                "  call void @__mantle_test_puts(ptr @.test.no_trap_msg, {p_int} {})",
+                no_trap_msg.len()
+            )
+            .unwrap();
+        }
         writeln!(
             out,
             "  call void @__mantle_test_puts(ptr @.test.fail.{i}, {p_int} {fail_len})"
@@ -2181,6 +2773,20 @@ fn emit_test_harness(out: &mut String, program: &MirProgram, target_triple: &str
         writeln!(out, "  %code = select i1 %all_ok, i32 21845, i32 13107").unwrap(); // 0x5555 or 0x3333
         writeln!(out, "  %fin = inttoptr i64 1048576 to ptr").unwrap(); // 0x0010_0000
         writeln!(out, "  store volatile i32 %code, ptr %fin, align 4").unwrap();
+    } else if target_triple.starts_with("aarch64") {
+        // PSCI_SYSTEM_OFF (0x8400_0008) cleanly exits QEMU `virt`.
+        writeln!(
+            out,
+            "  call void asm sideeffect \"movz x0, #0x0008\\0Amovk x0, #0x8400, lsl #16\\0Ahvc #0\", \"~{{x0}}\"() #3"
+        )
+        .unwrap();
+    } else {
+        // ARM Cortex-M semihosting SYS_EXIT (0x18) with ADP_Stopped_ApplicationExit (0x20026).
+        writeln!(
+            out,
+            "  call void asm sideeffect \"movs r0, #0x18\\0Amovw r1, #0x0026\\0Amovt r1, #0x0002\\0Abkpt #0xAB\", \"~{{r0}},~{{r1}}\"() #3"
+        )
+        .unwrap();
     }
     writeln!(out, "  br label %halt").unwrap();
     writeln!(out, "halt:").unwrap();
@@ -2189,9 +2795,28 @@ fn emit_test_harness(out: &mut String, program: &MirProgram, target_triple: &str
     writeln!(out, "}}").unwrap();
 }
 
-fn emit_auto_reset(out: &mut String, entry_name: &str, target_triple: &str, has_flash: bool) {
+fn format_llvm_float(v: f64, ty: &Ty) -> String {
+    let bits = if *ty == Ty::F32 {
+        ((v as f32) as f64).to_bits()
+    } else {
+        v.to_bits()
+    };
+    format!("0x{bits:016X}")
+}
+
+fn emit_auto_reset(
+    out: &mut String,
+    entry_name: &str,
+    target_triple: &str,
+    has_flash: bool,
+    has_fpu: bool,
+) {
     let asm_body = if target_triple.starts_with("riscv") {
         let mut s = String::from("la sp, __stack_top\n");
+        if has_fpu {
+            // Enable RISC-V F/D extension in mstatus.FS (bits 14:13 = 01 Initial -> 0x2000)
+            s.push_str("li t0, 0x2000\ncsrs mstatus, t0\n");
+        }
         if has_flash {
             // Linker script aligns __data_load, __data_start, and __data_end to 8 bytes (RV64).
             s.push_str(
@@ -2227,6 +2852,10 @@ fn emit_auto_reset(out: &mut String, entry_name: &str, target_triple: &str, has_
              add x0, x0, :lo12:__stack_top\n\
              mov sp, x0\n",
         );
+        if has_fpu {
+            // Enable FP/SIMD at EL1 via CPACR_EL1.FPEN = 0b11 (bits 21:20)
+            s.push_str("mov x0, #0x00300000\nmsr cpacr_el1, x0\nisb\n");
+        }
         if has_flash {
             s.push_str(
                 "adrp x0, __data_load\n\
@@ -2262,6 +2891,18 @@ fn emit_auto_reset(out: &mut String, entry_name: &str, target_triple: &str, has_
         // On ARM Cortex-M, initial SP is loaded by hardware from `.vectors[0]`.
         // Linker script aligns .data and .bss boundaries to 4 bytes.
         let mut s = String::new();
+        if has_fpu {
+            // Enable Cortex-M4F CP10/CP11 full access in SCB->CPACR (0xE000_ED88)
+            s.push_str(
+                "movw r0, #0xED88\n\
+                 movt r0, #0xE000\n\
+                 ldr r1, [r0]\n\
+                 orr r1, r1, #0x00F00000\n\
+                 str r1, [r0]\n\
+                 dsb\n\
+                 isb\n",
+            );
+        }
         if has_flash {
             s.push_str(
                 "movw r0, #:lower16:__data_load\n\
@@ -2310,7 +2951,7 @@ fn emit_auto_reset(out: &mut String, entry_name: &str, target_triple: &str, has_
     writeln!(out, "}}").unwrap();
 }
 
-fn emit_cortex_m_vectors(out: &mut String, program: &MirProgram, reset_sym: &str) {
+fn emit_cortex_m_vectors(out: &mut String, program: &MirProgram, reset_sym: &str, test_mode: bool) {
     let mut irq_slots: BTreeMap<u32, &str> = BTreeMap::new();
     let mut max_slot: u32 = 15; // 16 ARM Cortex-M core system exceptions (0..=15)
     for func in &program.functions {
@@ -2319,6 +2960,12 @@ fn emit_cortex_m_vectors(out: &mut String, program: &MirProgram, reset_sym: &str
             if slot > max_slot {
                 max_slot = slot;
             }
+        }
+    }
+    if test_mode {
+        // Wire HardFault (3), MemManage (4), BusFault (5), UsageFault (6) to test trap recovery.
+        for fault_slot in 3..=6 {
+            irq_slots.insert(fault_slot, "__mantle_test_trap");
         }
     }
     let table_len = (max_slot + 1) as usize;
@@ -2335,8 +2982,10 @@ fn emit_cortex_m_vectors(out: &mut String, program: &MirProgram, reset_sym: &str
         }
     }
 
-    if !program.statics.iter().any(|s| s.name == "__stack_top") {
-        writeln!(out, "@__stack_top = external global i8").unwrap();
+    if !program.statics.iter().any(|s| s.name == "__stack_top")
+        && !program.extern_symbols.iter().any(|s| s == "__stack_top")
+    {
+        writeln!(out, "@__stack_top = external global [0 x i8]").unwrap();
     }
     if uses_default {
         writeln!(
@@ -2377,13 +3026,16 @@ fn escape_llvm_asm(s: &str) -> String {
 /// Identifies scalar MIR locals defined at most once via `MirStmt::Assign` whose address is never
 /// taken and whose every read occurs in the exact same basic block after the definition.
 /// These locals are forwarded directly in SSA registers without `alloca`/`store`/`load`.
-fn compute_ssa_locals(func: &MirFunction) -> HashSet<LocalId> {
+fn compute_ssa_locals(func: &MirFunction, program: &MirProgram) -> HashSet<LocalId> {
     let n = func.locals.len();
     let mut eligible = vec![true; n];
     let mut def_loc: Vec<Option<(usize, usize)>> = vec![None; n];
 
     for local in &func.locals {
-        if is_zst(&local.ty) || matches!(local.ty, Ty::Array { .. } | Ty::Struct(_)) {
+        if is_zst(&local.ty)
+            || matches!(local.ty, Ty::Array { .. } | Ty::Struct(_))
+            || matches!(local.ty, Ty::Enum(i) if program.enums[i].is_tagged)
+        {
             eligible[local.id.0 as usize] = false;
         }
     }
@@ -2417,12 +3069,12 @@ fn compute_ssa_locals(func: &MirFunction) -> HashSet<LocalId> {
         }
         for proj in &place.projs {
             match proj {
-                MirProj::ArrayIndex { index, .. }
-                | MirProj::SliceIndex { index, .. }
-                | MirProj::PtrIndex { index, .. } => {
+                MirProj::ArrayIndex { index, .. } | MirProj::PtrIndex { index, .. } => {
                     check_op(index, bb_idx, stmt_idx, def_loc, eligible);
                 }
-                MirProj::Field { .. } => {}
+                MirProj::Field { .. }
+                | MirProj::TaggedTag { .. }
+                | MirProj::TaggedPayload { .. } => {}
             }
         }
     };
@@ -2438,11 +3090,18 @@ fn compute_ssa_locals(func: &MirFunction) -> HashSet<LocalId> {
                         | Rvalue::MmioRead { addr: op, .. }
                         | Rvalue::MmioBitfieldRead { addr: op, .. }
                         | Rvalue::SliceLen(op)
-                        | Rvalue::SlicePtr(op) => {
+                        | Rvalue::SlicePtr(op)
+                        | Rvalue::ShiftOutOfBounds { rhs: op, .. }
+                        | Rvalue::BitIntrinsic { operand: op, .. } => {
                             check_op(op, bb_idx, stmt_idx, &def_loc, &mut eligible)
                         }
                         Rvalue::Binary { lhs, rhs, .. }
                         | Rvalue::SignedDivOverflow { lhs, rhs, .. }
+                        | Rvalue::RotIntrinsic {
+                            value: lhs,
+                            shift: rhs,
+                            ..
+                        }
                         | Rvalue::MakeSlice { ptr: lhs, len: rhs }
                         | Rvalue::PtrAdd {
                             ptr: lhs,
@@ -2536,7 +3195,7 @@ fn compute_ssa_locals(func: &MirFunction) -> HashSet<LocalId> {
                         }
                     }
                 }
-                MirStmt::Trap | MirStmt::AssertFail { .. } => {}
+                MirStmt::Trap | MirStmt::AssertFail { .. } | MirStmt::Barrier(_) => {}
             }
         }
 

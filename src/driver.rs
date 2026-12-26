@@ -5,7 +5,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use crate::ast::{Ast, Item, ModuleId, ModuleImport};
-use crate::codegen_llvm::{emit_llvm_ir, emit_test_llvm_ir};
+use crate::codegen_llvm::{emit_llvm_ir, emit_test_llvm_ir_filtered};
 use crate::diag::{Diagnostics, FileMap};
 use crate::intern::Interner;
 use crate::layout::BoardProfile;
@@ -14,7 +14,7 @@ use crate::mir::{MirProgram, lower};
 use crate::objfmt::{OutputFormat, elf_to_bin, elf_to_ihex};
 use crate::parser::{parse, parse_into};
 use crate::qemu;
-use crate::sema::check;
+use crate::sema::check_with_options;
 use crate::stack_audit::{ElfAuditReport, audit_elf64};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +54,7 @@ pub struct CompileOptions {
     pub output: Option<PathBuf>,
     pub build_dir: PathBuf,
     pub linker_script: Option<PathBuf>,
+    pub extra_objects: Vec<PathBuf>,
 }
 
 impl Default for CompileOptions {
@@ -68,6 +69,7 @@ impl Default for CompileOptions {
             output: None,
             build_dir: PathBuf::from(".mantle/build"),
             linker_script: None,
+            extra_objects: Vec::new(),
         }
     }
 }
@@ -76,6 +78,7 @@ impl Default for CompileOptions {
 pub struct CheckOutput {
     pub mir: MirProgram,
     pub llvm_ir: String,
+    pub diags: Diagnostics,
 }
 
 #[derive(Debug)]
@@ -104,7 +107,14 @@ pub fn check_source(
         return Err(diags);
     }
 
-    let checked = check(&ast, &interner, board.ptr_bits, &mut diags);
+    let checked = check_with_options(
+        &ast,
+        &interner,
+        board.ptr_bits,
+        board.has_fpu,
+        Some(board.builtin_linker_symbols()),
+        &mut diags,
+    );
     if diags.has_errors() {
         return Err(diags);
     }
@@ -118,17 +128,35 @@ pub fn check_source(
         None,
     );
     let _ = filename;
-    Ok(CheckOutput { mir, llvm_ir })
+    Ok(CheckOutput {
+        mir,
+        llvm_ir,
+        diags,
+    })
 }
 
 pub fn check_file(path: &Path, board: &BoardProfile) -> Result<CheckOutput, String> {
-    check_file_with_debug(path, board, false)
+    check_file_inner(path, board, false, true)
+}
+
+pub fn check_file_with_options(path: &Path, opts: &CompileOptions) -> Result<CheckOutput, String> {
+    let validate_builtin = opts.linker_script.is_none() && opts.extra_objects.is_empty();
+    check_file_inner(path, &opts.board, opts.debug_info, validate_builtin)
 }
 
 pub fn check_file_with_debug(
     path: &Path,
     board: &BoardProfile,
     debug_info: bool,
+) -> Result<CheckOutput, String> {
+    check_file_inner(path, board, debug_info, true)
+}
+
+fn check_file_inner(
+    path: &Path,
+    board: &BoardProfile,
+    debug_info: bool,
+    validate_builtin_linker_symbols: bool,
 ) -> Result<CheckOutput, String> {
     let mut files = FileMap::new();
     let mut diags = Diagnostics::new();
@@ -150,9 +178,20 @@ pub fn check_file_with_debug(
         return Err(diags.render_all_with_files(&files));
     }
 
-    let checked = check(&ast, &interner, board.ptr_bits, &mut diags);
+    let builtin_syms = validate_builtin_linker_symbols.then(|| board.builtin_linker_symbols());
+    let checked = check_with_options(
+        &ast,
+        &interner,
+        board.ptr_bits,
+        board.has_fpu,
+        builtin_syms,
+        &mut diags,
+    );
     if diags.has_errors() {
         return Err(diags.render_all_with_files(&files));
+    }
+    if diags.has_warnings() {
+        eprint!("{}", diags.render_all_with_files(&files));
     }
 
     let mir = lower(&ast, &checked, &interner);
@@ -163,7 +202,11 @@ pub fn check_file_with_debug(
         board.flash_origin.is_some(),
         debug_info.then_some(&files),
     );
-    Ok(CheckOutput { mir, llvm_ir })
+    Ok(CheckOutput {
+        mir,
+        llvm_ir,
+        diags,
+    })
 }
 
 fn load_module_recursive(
@@ -240,7 +283,7 @@ fn load_module_recursive(
 }
 
 pub fn build_file(path: &Path, opts: &CompileOptions) -> Result<BuildOutput, String> {
-    let checked = check_file_with_debug(path, &opts.board, opts.debug_info)?;
+    let checked = check_file_with_options(path, opts)?;
 
     fs::create_dir_all(&opts.build_dir).map_err(|e| {
         format!(
@@ -323,6 +366,9 @@ pub fn build_file(path: &Path, opts: &CompileOptions) -> Result<BuildOutput, Str
         if let Some(mcmodel) = opts.board.mcmodel {
             clang_cmd.arg(format!("-mcmodel={mcmodel}"));
         }
+        for flag in opts.board.extra_clang_flags {
+            clang_cmd.arg(flag);
+        }
         let clang_out = clang_cmd
             .arg(opts.opt.flag())
             .arg("-ffreestanding")
@@ -352,13 +398,18 @@ pub fn build_file(path: &Path, opts: &CompileOptions) -> Result<BuildOutput, Str
                 .map_err(|e| format!("failed to create '{}': {e}", parent.display()))?;
         }
 
-        let lld_out = Command::new("ld.lld")
+        let mut lld_cmd = Command::new("ld.lld");
+        lld_cmd
             .arg("-T")
             .arg(&ld_path)
             .arg("--gc-sections")
             .arg("-o")
             .arg(&elf_path)
-            .arg(&obj_path)
+            .arg(&obj_path);
+        for extra in &opts.extra_objects {
+            lld_cmd.arg(extra);
+        }
+        let lld_out = lld_cmd
             .output()
             .map_err(|e| format!("failed to run 'ld.lld' (is lld installed on PATH?): {e}"))?;
 
@@ -449,6 +500,15 @@ pub struct TestRunReport {
 /// Compiles all `@test` functions in `path` into a freestanding QEMU test runner, executes them
 /// headlessly, and returns per-test pass/fail results.
 pub fn test_file(path: &Path, opts: &CompileOptions) -> Result<TestRunReport, String> {
+    test_file_filtered(path, opts, None)
+}
+
+/// Like `test_file`, optionally running only `@test` functions whose name contains `filter`.
+pub fn test_file_filtered(
+    path: &Path,
+    opts: &CompileOptions,
+    filter: Option<&str>,
+) -> Result<TestRunReport, String> {
     let mut files = FileMap::new();
     let mut diags = Diagnostics::new();
     let mut interner = Interner::new();
@@ -469,32 +529,51 @@ pub fn test_file(path: &Path, opts: &CompileOptions) -> Result<TestRunReport, St
         return Err(diags.render_all_with_files(&files));
     }
 
-    let checked = check(&ast, &interner, opts.board.ptr_bits, &mut diags);
+    let builtin_syms = (opts.linker_script.is_none() && opts.extra_objects.is_empty())
+        .then(|| opts.board.builtin_linker_symbols());
+    let checked = check_with_options(
+        &ast,
+        &interner,
+        opts.board.ptr_bits,
+        opts.board.has_fpu,
+        builtin_syms,
+        &mut diags,
+    );
     if diags.has_errors() {
         return Err(diags.render_all_with_files(&files));
+    }
+    if diags.has_warnings() {
+        eprint!("{}", diags.render_all_with_files(&files));
     }
 
     let mir = lower(&ast, &checked, &interner);
     let test_names: Vec<String> = mir
         .functions
         .iter()
-        .filter(|f| f.meta.is_test)
+        .filter(|f| f.meta.is_test && filter.is_none_or(|flt| f.name.contains(flt)))
         .map(|f| f.name.clone())
         .collect();
     if test_names.is_empty() {
+        if let Some(flt) = filter {
+            return Err(format!(
+                "no '@test' functions matching '{flt}' found in '{}'",
+                path.display()
+            ));
+        }
         return Err(format!(
             "no '@test' functions found in '{}'",
             path.display()
         ));
     }
 
-    let llvm_ir = emit_test_llvm_ir(
+    let llvm_ir = emit_test_llvm_ir_filtered(
         &mir,
         opts.board.target_triple,
         opts.board.ptr_bits,
         opts.board.flash_origin.is_some(),
         opts.debug_info.then_some(&files),
         &files,
+        filter,
     );
 
     fs::create_dir_all(&opts.build_dir).map_err(|e| {
@@ -566,13 +645,18 @@ pub fn test_file(path: &Path, opts: &CompileOptions) -> Result<TestRunReport, St
         return Err(format!("clang codegen failed:\n{stderr}"));
     }
 
-    let lld_out = Command::new("ld.lld")
+    let mut lld_cmd = Command::new("ld.lld");
+    lld_cmd
         .arg("-T")
         .arg(&ld_path)
         .arg("--gc-sections")
         .arg("-o")
         .arg(&elf_path)
-        .arg(&obj_path)
+        .arg(&obj_path);
+    for extra in &opts.extra_objects {
+        lld_cmd.arg(extra);
+    }
+    let lld_out = lld_cmd
         .output()
         .map_err(|e| format!("failed to run 'ld.lld' (is lld installed on PATH?): {e}"))?;
     if !lld_out.status.success() {
@@ -593,7 +677,7 @@ pub fn test_file(path: &Path, opts: &CompileOptions) -> Result<TestRunReport, St
         opts.board.irq_hw_frame_bytes,
     )?;
 
-    let res = qemu::run_captured(&opts.board, &elf_path, Duration::from_secs(10))?;
+    let res = qemu::run_captured_test(&opts.board, &elf_path, Duration::from_secs(10))?;
 
     let mut cases: Vec<TestCaseResult> = Vec::new();
     let mut cur_name: Option<String> = None;
@@ -608,6 +692,8 @@ pub fn test_file(path: &Path, opts: &CompileOptions) -> Result<TestRunReport, St
             cur_detail = Some(format!("assertion failed at {loc}"));
         } else if line == "[mantle-test] TRAP" {
             cur_detail = Some("hardware trap (overflow, div-by-zero, or out-of-bounds)".to_owned());
+        } else if line == "[mantle-test] NO_TRAP" {
+            cur_detail = Some("expected trap, but test completed without trapping".to_owned());
         } else if let Some(name) = line.strip_prefix("[mantle-test] PASS ") {
             cases.push(TestCaseResult {
                 name: name.to_owned(),
@@ -669,6 +755,19 @@ fn compute_build_cache_key(llvm_ir: &str, ld_text: &str, opts: &CompileOptions) 
     ] {
         h1 = fnv1a_step(h1, piece);
         h2 = fnv1a_step(h2 ^ 0x9e37_79b9_7f4a_7c15, piece);
+    }
+    for flag in opts.board.extra_clang_flags {
+        h1 = fnv1a_step(h1, flag.as_bytes());
+        h2 = fnv1a_step(h2 ^ 0x9e37_79b9_7f4a_7c15, flag.as_bytes());
+    }
+    for extra in &opts.extra_objects {
+        let p_bytes = extra.to_string_lossy();
+        h1 = fnv1a_step(h1, p_bytes.as_bytes());
+        h2 = fnv1a_step(h2 ^ 0x9e37_79b9_7f4a_7c15, p_bytes.as_bytes());
+        if let Ok(bytes) = fs::read(extra) {
+            h1 = fnv1a_step(h1, &bytes);
+            h2 = fnv1a_step(h2 ^ 0x9e37_79b9_7f4a_7c15, &bytes);
+        }
     }
     format!("{h1:016x}{h2:016x}")
 }

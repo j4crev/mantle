@@ -3,7 +3,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::process;
 
-use mantle::driver::{CompileOptions, OptLevel, build_file, check_file, test_file};
+use mantle::driver::{
+    CompileOptions, OptLevel, build_file, check_file_with_options, test_file_filtered,
+};
 use mantle::fmt::format_source;
 use mantle::layout::BoardProfile;
 use mantle::lsp;
@@ -36,7 +38,7 @@ COMMANDS:
     If [target] is omitted, Mantle looks for 'mantle.toml' in the current directory.
 
 OPTIONS:
-    --board <name>      Target board profile (riscv64-qemu-virt, aarch64-qemu-virt, arm-cortex-m4, arm-cortex-m4-qemu)
+    --board <name>      Target board profile (riscv64-qemu-virt, riscv64-qemu-virt-fp, aarch64-qemu-virt, arm-cortex-m4, arm-cortex-m4f, arm-cortex-m4-qemu)
     --opt <0|2|z>       Optimization level (default: 2)
     --format <elf|bin|hex> Output image format for 'build' (default: elf)
     -g, --debug         Emit DWARF debug info (.debug_info / .debug_line)
@@ -44,6 +46,8 @@ OPTIONS:
     --emit-ll           Print generated LLVM IR (.ll)
     --emit-ld           Print generated linker script (.ld)
     --linker-script <p> Use a custom linker script instead of generating one
+    --link-obj <path>   Link an additional .o/.a object or archive (repeatable)
+    --filter <substr>   For 'test': run only '@test' functions matching substring
     -o <path>           Output path
     -h, --help          Show this help message"#
     );
@@ -84,6 +88,8 @@ fn main() {
     let mut cli_debug = false;
     let mut cli_gdb = false;
     let mut cli_linker_script: Option<PathBuf> = None;
+    let mut cli_extra_objects: Vec<PathBuf> = Vec::new();
+    let mut cli_filter: Option<String> = None;
     let mut cli_output: Option<PathBuf> = None;
 
     let mut i = 1usize;
@@ -148,6 +154,22 @@ fn main() {
                     process::exit(2);
                 };
                 cli_linker_script = Some(PathBuf::from(p));
+            }
+            "--link-obj" => {
+                i += 1;
+                let Some(p) = args.get(i) else {
+                    eprintln!("error: --link-obj requires a path");
+                    process::exit(2);
+                };
+                cli_extra_objects.push(PathBuf::from(p));
+            }
+            "--filter" => {
+                i += 1;
+                let Some(f) = args.get(i) else {
+                    eprintln!("error: --filter requires a pattern");
+                    process::exit(2);
+                };
+                cli_filter = Some(f.clone());
             }
             "-o" => {
                 i += 1;
@@ -240,12 +262,13 @@ fn main() {
     if let Some(ls) = cli_linker_script {
         opts.linker_script = Some(ls);
     }
+    opts.extra_objects.extend(cli_extra_objects);
     if let Some(out) = cli_output {
         opts.output = Some(out);
     }
 
     match cmd {
-        "check" => match check_file(&file, &opts.board) {
+        "check" => match check_file_with_options(&file, &opts) {
             Ok(out) => {
                 if opts.emit_ll {
                     println!("{}", out.llvm_ir);
@@ -322,7 +345,7 @@ fn main() {
                 process::exit(1);
             }
         },
-        "test" => match test_file(&file, &opts) {
+        "test" => match test_file_filtered(&file, &opts, cli_filter.as_deref()) {
             Ok(report) => {
                 println!("running {} tests", report.cases.len());
                 for c in &report.cases {

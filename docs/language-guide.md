@@ -6,16 +6,20 @@ This guide covers the Mantle syntax and semantics implemented in the current com
 
 ## 1. Types
 
-### Primitives
-- **Unsigned integers:** `u8`, `u16`, `u32`, `u64`, `usize` (64-bit on `riscv64`)
+### Primitives & Hardware Floating Point
+- **Unsigned integers:** `u8`, `u16`, `u32`, `u64`, `usize` (64-bit on `riscv64`/`aarch64`, 32-bit on `arm-cortex-m4`)
 - **Signed integers:** `i8`, `i16`, `i32`, `i64`, `isize`
+- **Optional hardware floats:** `f32`, `f64` — enabled **only** on hardware-FPU board profiles (`riscv64-qemu-virt-fp`, `aarch64-qemu-virt`, and `arm-cortex-m4f` for single-precision `f32` only) and rejected on non-FPU targets or inside `@no_fp` / `@irq` / `@irq_safe` functions (`E0304`). Non-naked `@entry` automatically enables the hardware FPU (`mstatus.FS`, `CPACR_EL1`, or `SCB->CPACR`) in `__mantle_reset`.
 - **Core scalars:** `bool`, `()` (unit), `!` (never / diverging)
+- **Type aliases:** `type PhysAddr = usize;` (works across import namespaces; cycles rejected with `E0038`).
 
-Arithmetic operators (`+`, `-`, `*`, `+=`, `-=`, `*=`, unary `-`) trap via `@llvm.trap()` (single hardware trap instruction, zero runtime calls) on integer overflow, as do `/` and `%` on division by zero or signed `INT_MIN / -1`. Use explicit wrapping or saturating operators when wrap-around or clamping is intended:
+On 32-bit targets (`arm-cortex-m4`, `arm-cortex-m4f`), 64-bit integer `/` and `%` are rejected at compile time (`E0608`) to prevent hidden `__aeabi_uldivmod` libcalls.
+
+Arithmetic operators (`+`, `-`, `*`, `+=`, `-=`, `*=`, unary `-`) trap via `@llvm.trap()` (single hardware trap instruction, zero runtime calls) on integer overflow, as do `/` and `%` on division by zero or signed `INT_MIN / -1`, and `<<` / `>>` on shift amounts `>= bitwidth` (or negative signed shifts; constant out-of-range shifts fail at compile time with `E0503`). Use explicit wrapping or saturating operators when wrap-around or clamping is intended:
 - **Wrapping (two's-complement):** `+%`, `-%`, `*%`, `+%=`, `-%=`, `*%=` (e.g., timer deltas `now -% start` or ring-buffer indices)
 - **Saturating (clamped to min/max):** `+|`, `-|`, `*|`, `+|=`, `-|=`, `*|=`, e.g., PWM duty cycles or sensor counters
 
-Implicit widening or narrowing is rejected; convert explicitly with `as`:
+Implicit narrowing or widening is rejected; convert explicitly with `as`:
 
 ```rust
 let byte: u8 = (value & 0xff) as u8;
@@ -28,7 +32,7 @@ Untyped integer literals (`42`, `0x1000_0000`, `0b1010_0101`, `0o755`, `'A'`, `'
 - Slices: `[]const T`, `[]T`, `[]volatile T`, and `[]const volatile T`, represented as `{ ptr, len: usize }`. Mutable slices implicitly widen to `const` (preserving `volatile`).
 - String literals (`"hello from mantle\n"`) have type `[]const u8` stored in `.rodata` (no implicit NUL terminator).
 - Access length with `s.len`, index with `s[i]`, iterate with `for b in s { ... }`, and sub-slice arrays, slices, or raw pointers with `buf[lo..hi]`, `buf[..hi]`, `buf[lo..]`, or `buf[..]` (pointer slicing requires an explicit upper bound `ptr[lo..hi]`).
-- Literal sub-slice bounds against `[T; N]` are checked at compile time (`E0502`); dynamic out-of-bounds slices trap via `@llvm.trap()` (single target trap instruction, zero runtime calls).
+- Literal array indices and sub-slice bounds against `[T; N]` are checked at compile time (`E0502`); dynamic out-of-bounds array/slice indexing and sub-slicing trap via `@llvm.trap()` (single target trap instruction, zero runtime calls). Raw pointer indexing (`ptr[i]`) remains unchecked.
 
 ### Pointers (`*const T`, `*T`, `*volatile T`, `*const volatile T`) & Linker Symbols
 - Take addresses with `&place` (`*const T`) and `&mut place` (`*T`, requires mutable base); dereference with `*p`.
@@ -36,14 +40,16 @@ Untyped integer literals (`42`, `0x1000_0000`, `0b1010_0101`, `0o755`, `'A'`, `'
 - **Volatile DMA pointers & slices:** Reads/writes through `*volatile T` or `[]volatile T` always emit LLVM `load volatile` / `store volatile`, satisfy `wait <cond>;`, preserve `volatile` when taking `&p.field`, and cannot silently coerce to non-volatile pointers/slices (`E0073`).
 - Pointer casts use explicit `as` (`*T` ↔ `*volatile U`, `*T` / `*const T` ↔ `usize`; `[]T as []volatile T`).
 - Taking `&` of an `mmio` block or register is a compile error (`E0114`), and directly returning `&local` or `local[..]` is rejected (`E0501`).
-- **Linker symbols (`extern static`):** Declare linker-exported symbols with `extern static __bss_start: u8;` or `extern static __stack_top: u8;` (always unmangled) and take their address via `&__bss_start as usize`.
+- **Linker address symbols (`extern symbol`):** Declare linker-script boundary markers with `extern symbol __bss_start;`, `extern symbol __bss_end;`, or `extern symbol __stack_top;` (always unmangled). Each `extern symbol` evaluates directly to its link-time `usize` address—eliminating the C/Rust footgun of accidentally dereferencing a boundary symbol like `__stack_top` (which points past the end of RAM). Taking `&` or mutating an `extern symbol` is rejected (`E0119`). When using Mantle's auto-generated linker script (without `--linker-script` or `--link-obj`), declaring a symbol name not emitted by `link.ld` produces a compile-time warning (`W0003`).
+- **External data variables (`extern static`):** Reserve `extern static` / `extern static mut` for actual typed variables defined in external C or assembly objects (e.g., `extern static SYSTEM_CORE_CLOCK: u32;`).
 
-### Fixed-Size Arrays (`[T; N]`)
-Fixed-size stack arrays have compile-time length `N >= 1`:
+### Fixed-Size Arrays (`[T; N]`) & Const Expressions
+Fixed-size stack arrays have compile-time length `N >= 1`, which may be any compile-time constant expression (named `const`, arithmetic, `size_of(T)`, etc.) in both `[T; N]` types and `[val; N]` repeat counts:
 
 ```rust
+const RING_LEN: usize = 4 * 16;
 let digits: [u8; 4] = ['0', '1', '2', '3'];
-let mut buf: [u8; 64] = [0; 64];
+let mut buf: [u8; RING_LEN] = [0; RING_LEN];
 buf[0] = digits[2];
 let n: usize = buf.len;
 
@@ -54,7 +60,7 @@ for b in digits {
 
 Repeat initializers (`[val; N]`) lower to an explicit in-place MIR loop rather than an aggregate copy, guaranteeing zero hidden `memset`/`memcpy` runtime calls even for large arrays.
 
-### Structs (`struct`)
+### Structs (`struct`), `@align(N)`, `@bitfield(T)`, `impl` Methods, & Layout Introspection
 ```rust
 @packed
 struct FrameHeader {
@@ -63,23 +69,45 @@ struct FrameHeader {
 }
 
 @repr(C)
+@align(64)
 struct Descriptor {
     addr: u64,
     flags: u32,
 }
 
-fn demo() -> u16 {
-    let mut h = FrameHeader { kind: 1, len: 10 };
-    h.len += 4;
-    return h.len;
+@bitfield(u32)
+struct DmaCtrl {
+    enable: bit 0,
+    irq_en: bit 1,
+    burst: bits 4..=7,
+    len: bits 16..=31,
 }
+
+impl Descriptor {
+    fn new(addr: u64) -> Self {
+        return Descriptor { addr: addr, flags: 0 };
+    }
+    fn is_ready(&self) -> bool {
+        return self.flags != 0;
+    }
+    fn mark_ready(&mut self) {
+        self.flags = 1;
+    }
+}
+
+static_assert(size_of(Descriptor) == 64);
+static_assert(align_of(Descriptor) == 64);
+static_assert(offset_of(Descriptor, flags) == 8);
 ```
 
-- Every field must be supplied in struct literals (no partial initialization).
-- `@packed` emits a packed LLVM struct (`<{ ... }>`) with no inter-field padding; `@repr(C)` preserves declared field order.
+- Every field must be supplied in regular struct literals (no partial initialization).
+- `@packed` emits a packed LLVM struct (`<{ ... }>`) with no inter-field padding; `@repr(C)` preserves declared field order; `@align(N)` (power-of-two `N`, `E0027`) enforces minimum alignment on `struct` and `static` declarations.
+- `@bitfield(u8|u16|u32|u64)` defines an in-memory bitfield struct backed by a single integer word (`.raw` accesses the underlying word; `.field` reads/writes bitfields while preserving `*volatile` semantics for DMA descriptors).
+- `impl Struct { ... }` defines non-generic inherent methods (`self`, `&self`, `&mut self`, or associated functions like `Struct::new(...)`) with automatic borrowing on `val.method(...)` and full call-graph/effect/IRQ-race/`.stack_sizes` checking.
+- Compile-time layout builtins `size_of(T)`, `align_of(T)`, `offset_of(S, field)` return target-accurate `usize` constants, and `static_assert(cond[, "msg"])` validates compile-time invariants at top level or inside functions (`E0504`).
 
-### Enums (`enum`)
-Enums always declare an explicit integer backing type:
+### Enums (`enum`) — Integer-Backed & Tagged Sum Types
+Unit enums declare an explicit integer backing type, while tagged enums carry per-variant payloads lowered to `{ tag, payload }` with zero-`memcpy` explicit copies:
 
 ```rust
 enum Mode: u8 {
@@ -89,12 +117,18 @@ enum Mode: u8 {
     Flush,      // 5
 }
 
-fn is_write(m: Mode) -> bool {
-    return m == Mode::Write;
+enum RxEvent {
+    Empty,
+    Byte(u8),
+    Frame(FrameHeader),
 }
 
-fn code(m: Mode) -> u8 {
-    return m as u8;
+fn handle(ev: RxEvent) -> u16 {
+    return match ev {
+        RxEvent::Empty => 0,
+        RxEvent::Byte(b) => b as u16,
+        RxEvent::Frame(hdr) => hdr.len,
+    };
 }
 ```
 
@@ -196,9 +230,37 @@ mmio Irq @ 0x2000_0000 {
 
 ---
 
-## 3. Control Flow, `match`, & `wait`
+## 3. Control Flow, `match`, `defer`, `wait`, & Hardware Intrinsics
 
-Standard statements: `let`, `let mut`, `if` / `else if` / `else`, `match`, `while`, `for x in slice_or_array`, `loop`, `break`, `continue`, `return`, and compound assignments (`+=`, `-=`, `&=`, `|=`, `^=`).
+Standard statements: `let`, `let mut`, `if` / `else if` / `else` (statement or value expression), `match`, `while`, `for x in slice_or_array`, numeric range loops `for i in lo..hi` / `for i in lo..=hi` (safe even across full-width `0..=255` on `u8`), `loop`, `break`, `continue`, `return`, lexical `defer`, and compound assignments (`+=`, `-=`, `*=`, `&=`, `|=`, `^=`, `<<=`, `>>=`).
+
+### Lexical `defer`
+`defer { ... }` or `defer stmt;` schedules deterministic cleanup statements to run in LIFO order when leaving the enclosing block via fallthrough, `return` (after evaluating the return value), `break`, or `continue`. `return` is forbidden inside `defer` (`E0057`).
+
+```rust
+fn tx_packet(u: Uart, data: []const u8) {
+    cs_assert();
+    defer cs_deassert();
+    for b in data {
+        u.thr = b;
+    }
+}
+```
+
+### Hardware Bit & Barrier Intrinsics
+Built-in zero-overhead intrinsics emit single target instructions / LLVM intrinsics (never runtime libcalls):
+- **Bit manipulation (any integer width; `bswap` requires >= 16 bits):** `clz(x)`, `ctz(x)`, `popcnt(x)`, `bswap(x)`, `bitrev(x)`, `rotl(x, k)`, `rotr(x, k)`.
+- **Memory & instruction barriers:** `fence()`, `dmb()`, `dsb()`, `isb()`.
+
+### C / Assembly FFI (`extern fn`)
+Declare external freestanding C or assembly routines with `extern fn` or `extern "C" fn` (always unmangled):
+
+```rust
+extern "C" fn c_crc32(ptr: *const u8, len: usize) -> u32;
+extern fn asm_delay(cycles: u32);
+```
+
+Link compiled `.o` / `.a` artifacts via `--link-obj <path>` (repeatable) or `[build] extra_objects` / `libs` in `mantle.toml`.
 
 ### Exhaustive `match`
 `match` works as both a statement and an expression on enums, `bool`, and integers, supporting OR patterns (`|`), inclusive ranges (`lo..=hi`), and wildcards (`_`):
@@ -293,8 +355,8 @@ fn atomic_add(x: u64) -> u64 {
 | `@entry` | Marks the program entry point (`() -> !`). Non-naked `@entry` automatically emits a target-native `__mantle_reset` startup trampoline (SP setup, `.data` copy from Flash, `.bss` zeroing, jump to entry); combine with `@naked` for a 100% manual assembly entry. |
 | `@naked` | Suppresses compiler prologue/epilogue; body may only contain `asm(...)` statements. |
 | `@irq` / `@irq(priority = N, vector = ...)` | Hardware interrupt handler: must be `() -> ()`, implies `@irq_safe` (`@no_fp` + `@no_alloc`), accounted for preemptively in `.stack_sizes` by priority group (default priority `0`), emits `"interrupt"="machine"` + `align 4` on RISC-V, and on Cortex-M installs into `.vectors` via `vector = "systick" \| "nmi" \| "hard_fault" \| "svcall" \| "pendsv" \| "irqN" \| N` (`N >= 2`). |
-| `@test` | Bare-metal unit test (`() -> ()`, cannot combine with `@entry`/`@irq`/`@naked`). Dead-stripped from normal builds; executed headlessly in QEMU via `mantle test` alongside built-in `assert(cond)` and `assert_eq(a, b)`. |
-| `@no_fp` | Statically forbids calls to non-`@no_fp` functions. |
+| `@test` / `@test(should_trap)` | Bare-metal unit test (`() -> ()`, cannot combine with `@entry`/`@irq`/`@naked`). Dead-stripped from normal builds; executed headlessly in QEMU via `mantle test [--filter <substr>]` alongside built-in `assert(cond)` and `assert_eq(a, b)`. `@test(should_trap)` expects a hardware trap and fails if the test completes normally. |
+| `@no_fp` | Statically forbids floating-point types/operations (`E0304`) and calls to non-`@no_fp` functions (`E0303`). |
 | `@irq_safe` | Implies `@no_fp` + `@no_alloc`; statically forbids calls to non-`@irq_safe` functions. |
 | `@no_alloc` | Marks no dynamic allocation (default across v1). |
 | `@no_mangle` | Preserves unmangled symbol linkage. |
@@ -327,9 +389,13 @@ name = "my_firmware"
 entry = "src/main.mantle"
 
 [target]
-board = "riscv64-qemu-virt" # or "aarch64-qemu-virt", "arm-cortex-m4", "arm-cortex-m4-qemu"
+board = "riscv64-qemu-virt" # or "riscv64-qemu-virt-fp", "aarch64-qemu-virt", "arm-cortex-m4", "arm-cortex-m4f", "arm-cortex-m4-qemu"
 opt = "2"                   # "0" | "2" | "z"
 format = "elf"              # "elf" | "bin" | "hex"
+
+[build]
+# extra_objects = ["vendor/startup.o"]
+# libs = ["vendor/libdsp.a"]
 
 [memory]
 # flash = { origin = 0x0800_0000, length = "512K" }
@@ -338,4 +404,4 @@ stack = "64K"
 # linker_script = "custom.ld"
 ```
 
-Memory sizes accept hex (`0x8000_0000`), plain bytes, or suffixes (`K`/`KiB`, `M`/`MiB`, `G`/`GiB`). Any CLI flag (`--board`, `--opt`, `--format`, `--linker-script`, `-o`) overrides the manifest value.
+Memory sizes accept hex (`0x8000_0000`), plain bytes, or suffixes (`K`/`KiB`, `M`/`MiB`, `G`/`GiB`). Any CLI flag (`--board`, `--opt`, `--format`, `--linker-script`, `--link-obj`, `--filter`, `-o`) overrides or extends the manifest value.

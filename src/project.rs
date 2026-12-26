@@ -14,6 +14,7 @@ pub struct ProjectManifest {
     pub opt: OptLevel,
     pub format: OutputFormat,
     pub linker_script: Option<PathBuf>,
+    pub extra_objects: Vec<PathBuf>,
 }
 
 /// Loads and parses a `mantle.toml` manifest file (zero external dependencies).
@@ -37,6 +38,7 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
     let mut ram_length_override: Option<u64> = None;
     let mut stack_override: Option<u64> = None;
     let mut linker_script: Option<PathBuf> = None;
+    let mut extra_objects: Vec<PathBuf> = Vec::new();
 
     let mut section = String::new();
     for (idx, raw_line) in raw.lines().enumerate() {
@@ -117,6 +119,12 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
                 let rel = parse_toml_string(val, manifest_path, line_no)?;
                 linker_script = Some(root_dir.join(rel));
             }
+            ("build" | "target", "extra_objects" | "libs") => {
+                let items = parse_toml_string_array(val, manifest_path, line_no)?;
+                for rel in items {
+                    extra_objects.push(root_dir.join(rel));
+                }
+            }
             _ => {
                 return Err(format!(
                     "{}:{}: unknown config key '[{section}].{key}'",
@@ -163,6 +171,7 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
         opt,
         format,
         linker_script,
+        extra_objects,
     })
 }
 
@@ -178,6 +187,7 @@ impl ProjectManifest {
             output: None,
             build_dir: self.root_dir.join(".mantle/build"),
             linker_script: self.linker_script.clone(),
+            extra_objects: self.extra_objects.clone(),
         }
     }
 }
@@ -252,6 +262,28 @@ fn parse_toml_string(val: &str, path: &Path, line_no: usize) -> Result<String, S
         .and_then(|s| s.strip_suffix('"'))
         .ok_or_else(|| format!("{}:{}: expected quoted string", path.display(), line_no))?;
     Ok(inner.to_owned())
+}
+
+fn parse_toml_string_array(val: &str, path: &Path, line_no: usize) -> Result<Vec<String>, String> {
+    let inner = val
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .ok_or_else(|| {
+            format!(
+                "{}:{}: expected string array '[...]'",
+                path.display(),
+                line_no
+            )
+        })?;
+    let mut out = Vec::new();
+    for part in inner.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        out.push(parse_toml_string(p, path, line_no)?);
+    }
+    Ok(out)
 }
 
 pub fn parse_size_or_int(val: &str, path: &Path, line_no: usize) -> Result<u64, String> {

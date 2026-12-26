@@ -3,13 +3,13 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::ast::{Ast, Item, MmioAccess, ModuleId, ModuleImport};
-use crate::diag::{Diagnostics, FileMap, Span};
+use crate::diag::{Diagnostics, FileMap, Severity, Span};
 use crate::fmt::format_source;
 use crate::intern::Interner;
 use crate::layout::BoardProfile;
 use crate::lexer::lex_with_offset;
 use crate::parser::parse_into;
-use crate::sema::{CheckedProgram, check};
+use crate::sema::{CheckedProgram, check_with_options};
 
 /// Minimal zero-dependency JSON value for JSON-RPC 2.0 / LSP messages.
 #[derive(Debug, Clone, PartialEq)]
@@ -497,7 +497,14 @@ impl LspServer {
             }
         }
 
-        let checked = check(&ast, &interner, self.board.ptr_bits, &mut diags);
+        let checked = check_with_options(
+            &ast,
+            &interner,
+            self.board.ptr_bits,
+            self.board.has_fpu,
+            Some(self.board.builtin_linker_symbols()),
+            &mut diags,
+        );
         Some(AnalyzedDoc {
             files,
             interner,
@@ -530,9 +537,13 @@ impl LspServer {
                         message.push_str("\nnote: ");
                         message.push_str(note);
                     }
+                    let sev = match d.severity {
+                        Severity::Error => 1,
+                        Severity::Warning => 2,
+                    };
                     diag_arr.push(JsonVal::Obj(vec![
                         ("range".into(), lsp_range(sl, sc, el, ec)),
-                        ("severity".into(), JsonVal::Num(1)),
+                        ("severity".into(), JsonVal::Num(sev)),
                         ("code".into(), JsonVal::Str(d.code.into())),
                         ("source".into(), JsonVal::Str("mantle".into())),
                         ("message".into(), JsonVal::Str(message)),
@@ -705,7 +716,11 @@ fn lookup_hover_markdown(
                 attrs.push("@naked".to_owned());
             }
             if sig.meta.is_test {
-                attrs.push("@test".to_owned());
+                if sig.meta.test_should_trap {
+                    attrs.push("@test(should_trap)".to_owned());
+                } else {
+                    attrs.push("@test".to_owned());
+                }
             }
             if sig.meta.is_irq {
                 let mut parts = Vec::new();
@@ -723,19 +738,22 @@ fn lookup_hover_markdown(
             }
             if sig.meta.effects.irq_safe && !sig.meta.is_irq {
                 attrs.push("@irq_safe".to_owned());
+            } else if sig.meta.effects.no_fp && !sig.meta.is_irq {
+                attrs.push("@no_fp".to_owned());
             }
             let attr_prefix = if attrs.is_empty() {
                 String::new()
             } else {
                 format!("{}\n", attrs.join("\n"))
             };
+            let ext_prefix = if sig.meta.is_extern { "extern " } else { "" };
             let ret = if sig.ret_ty == crate::sema::Ty::Unit {
                 String::new()
             } else {
                 format!(" -> {}", sig.ret_ty.display())
             };
             return Some(format!(
-                "```mantle\n{attr_prefix}fn {}({}){ret}\n```",
+                "```mantle\n{attr_prefix}{ext_prefix}fn {}({}){ret}\n```",
                 ident,
                 params.join(", ")
             ));
@@ -754,10 +772,43 @@ fn lookup_hover_markdown(
         }
     }
 
-    // 5. Struct / Enum / Const from AST
+    // 4b. Extern linker symbol (`extern symbol __bss_start;`)
+    for es in &doc.checked.extern_symbols {
+        if doc.interner.resolve(es.name) == ident {
+            return Some(format!(
+                "```mantle\nextern symbol {ident}: usize /* link-time address */\n```"
+            ));
+        }
+    }
+
+    // 5. Struct / Enum / TypeAlias / Const from AST
     for item in &doc.ast.items {
         match item {
             Item::Struct(s) if doc.interner.resolve(s.name) == ident => {
+                if let Some(st) = doc
+                    .checked
+                    .structs
+                    .iter()
+                    .find(|st| doc.interner.resolve(st.name) == ident)
+                    && let Some(bw) = st.bitfield_width
+                {
+                    let mut body = format!(
+                        "```mantle\n@bitfield({})\nstruct {ident} {{ /* {} bitfields */ }}\n```",
+                        width_str(bw),
+                        st.bitfields.len()
+                    );
+                    let mut bfs: Vec<_> = st.bitfields.iter().collect();
+                    bfs.sort_by_key(|(_, bf)| bf.lo);
+                    for (&sym, bf) in bfs {
+                        let range = if bf.is_single_bit {
+                            format!("bit {}", bf.lo)
+                        } else {
+                            format!("bits {}..={}", bf.lo, bf.hi)
+                        };
+                        body.push_str(&format!("\n- `{}`: `{range}`", doc.interner.resolve(sym)));
+                    }
+                    return Some(body);
+                }
                 return Some(format!(
                     "```mantle\nstruct {ident} {{ /* {} fields */ }}\n```",
                     s.fields.len()
@@ -768,6 +819,9 @@ fn lookup_hover_markdown(
                     "```mantle\nenum {ident} {{ /* {} variants */ }}\n```",
                     e.variants.len()
                 ));
+            }
+            Item::TypeAlias(ta) if doc.interner.resolve(ta.name) == ident => {
+                return Some(format!("```mantle\ntype {ident} = ...;\n```"));
             }
             Item::Const(c) if doc.interner.resolve(c.name) == ident => {
                 return Some(format!("```mantle\nconst {ident}\n```"));
@@ -848,8 +902,21 @@ fn lookup_definition_span(doc: &AnalyzedDoc, ident: &str, qualifier: Option<&str
             Item::Mmio(m) if doc.interner.resolve(m.name) == ident => return Some(m.name_span),
             Item::Struct(s) if doc.interner.resolve(s.name) == ident => return Some(s.name_span),
             Item::Enum(e) if doc.interner.resolve(e.name) == ident => return Some(e.name_span),
+            Item::TypeAlias(ta) if doc.interner.resolve(ta.name) == ident => {
+                return Some(ta.name_span);
+            }
+            Item::Impl(imp) => {
+                for m in &imp.methods {
+                    if doc.interner.resolve(m.name) == ident {
+                        return Some(m.name_span);
+                    }
+                }
+            }
             Item::Static(st) if doc.interner.resolve(st.name) == ident => {
                 return Some(st.name_span);
+            }
+            Item::ExternSymbol(es) if doc.interner.resolve(es.name) == ident => {
+                return Some(es.name_span);
             }
             Item::Const(c) if doc.interner.resolve(c.name) == ident => return Some(c.name_span),
             _ => {}

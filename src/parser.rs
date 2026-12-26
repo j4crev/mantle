@@ -190,9 +190,33 @@ impl<'a> Parser<'a> {
                 } else {
                     self.recover_item();
                 }
-            } else if self.at(TokenKind::KwStatic) || self.at(TokenKind::KwExtern) {
+            } else if self.at(TokenKind::KwStatic)
+                || (self.at(TokenKind::KwExtern) && self.peek(1).kind == TokenKind::KwStatic)
+            {
                 if let Some(decl) = self.parse_static(attrs) {
                     self.ast.push_item(self.module_id, Item::Static(decl));
+                } else {
+                    self.recover_item();
+                }
+            } else if self.at(TokenKind::KwExtern)
+                && self.peek(1).kind == TokenKind::Ident
+                && self.slice(self.peek(1)) == "symbol"
+            {
+                if !attrs.is_empty() {
+                    self.diags.error(
+                        "E0014",
+                        attrs[0].span,
+                        "attributes are not supported on 'extern symbol' declarations",
+                    );
+                }
+                if let Some(decl) = self.parse_extern_symbol() {
+                    self.ast.push_item(self.module_id, Item::ExternSymbol(decl));
+                } else {
+                    self.recover_item();
+                }
+            } else if self.at(TokenKind::KwExtern) {
+                if let Some(decl) = self.parse_extern_fn(attrs) {
+                    self.ast.push_item(self.module_id, Item::Fn(decl));
                 } else {
                     self.recover_item();
                 }
@@ -212,6 +236,45 @@ impl<'a> Parser<'a> {
                 }
                 if let Some(decl) = self.parse_enum() {
                     self.ast.push_item(self.module_id, Item::Enum(decl));
+                } else {
+                    self.recover_item();
+                }
+            } else if self.at(TokenKind::KwImpl) {
+                if !attrs.is_empty() {
+                    self.diags.error(
+                        "E0014",
+                        attrs[0].span,
+                        "attributes are not supported on 'impl' blocks",
+                    );
+                }
+                if let Some(decl) = self.parse_impl() {
+                    self.ast.push_item(self.module_id, Item::Impl(decl));
+                } else {
+                    self.recover_item();
+                }
+            } else if self.at(TokenKind::KwType) {
+                if !attrs.is_empty() {
+                    self.diags.error(
+                        "E0014",
+                        attrs[0].span,
+                        "attributes are not supported on 'type' declarations",
+                    );
+                }
+                if let Some(decl) = self.parse_type_alias() {
+                    self.ast.push_item(self.module_id, Item::TypeAlias(decl));
+                } else {
+                    self.recover_item();
+                }
+            } else if self.at(TokenKind::KwStaticAssert) {
+                if !attrs.is_empty() {
+                    self.diags.error(
+                        "E0014",
+                        attrs[0].span,
+                        "attributes are not supported on 'static_assert'",
+                    );
+                }
+                if let Some(decl) = self.parse_static_assert_item() {
+                    self.ast.push_item(self.module_id, Item::StaticAssert(decl));
                 } else {
                     self.recover_item();
                 }
@@ -254,6 +317,9 @@ impl<'a> Parser<'a> {
                     | TokenKind::KwExtern
                     | TokenKind::KwStruct
                     | TokenKind::KwEnum
+                    | TokenKind::KwImpl
+                    | TokenKind::KwType
+                    | TokenKind::KwStaticAssert
                     | TokenKind::KwImport
                     | TokenKind::At
             )
@@ -270,7 +336,28 @@ impl<'a> Parser<'a> {
         let kind = match name {
             "entry" => AttrKind::Entry,
             "naked" => AttrKind::Naked,
-            "test" => AttrKind::Test,
+            "test" => {
+                if self.eat(TokenKind::LParen).is_some() {
+                    let opt_tok = self.expect(TokenKind::Ident, "'should_trap'")?;
+                    let opt_name = self.slice(opt_tok);
+                    let rp = self.expect(TokenKind::RParen, "')'")?;
+                    span = span.merge(rp.span);
+                    if opt_name == "should_trap" {
+                        AttrKind::Test { should_trap: true }
+                    } else {
+                        self.diags.error(
+                            "E0026",
+                            opt_tok.span,
+                            format!(
+                                "unknown option '{opt_name}' for '@test' (supported: 'should_trap')"
+                            ),
+                        );
+                        return None;
+                    }
+                } else {
+                    AttrKind::Test { should_trap: false }
+                }
+            }
             "irq" => {
                 if self.at(TokenKind::LParen) {
                     let (priority, vector, end_span) = self.parse_irq_args()?;
@@ -324,6 +411,32 @@ impl<'a> Parser<'a> {
                 };
                 let sec = String::from_utf8_lossy(&bytes).into_owned();
                 AttrKind::Section(sec)
+            }
+            "align" => {
+                self.expect(TokenKind::LParen, "'('")?;
+                let (align_val, val_span) = self.parse_u64_lit("alignment value")?;
+                let rp = self.expect(TokenKind::RParen, "')'")?;
+                span = span.merge(rp.span);
+                if align_val == 0 || !align_val.is_power_of_two() || align_val > (1 << 29) {
+                    self.diags.error(
+                        "E0027",
+                        val_span,
+                        "alignment must be a power of two between 1 and 536870912",
+                    );
+                    return None;
+                }
+                AttrKind::Align(align_val)
+            }
+            "bitfield" => {
+                self.expect(TokenKind::LParen, "'('")?;
+                let w_tok = self.expect(
+                    TokenKind::Ident,
+                    "backing register width ('u8', 'u16', 'u32', 'u64')",
+                )?;
+                let w = self.parse_reg_width_tok(w_tok)?;
+                let rp = self.expect(TokenKind::RParen, "')'")?;
+                span = span.merge(rp.span);
+                AttrKind::Bitfield(w)
             }
             _ => {
                 self.diags
@@ -506,8 +619,7 @@ impl<'a> Parser<'a> {
         let kw = self.expect(TokenKind::KwMmio, "'mmio'")?;
         let (name, name_span) = self.expect_ident("MMIO block name")?;
         let base_addr = if self.eat(TokenKind::At).is_some() {
-            let (addr, _) = self.parse_u64_lit("base address")?;
-            Some(addr)
+            Some(self.parse_expr_no_struct_lit()?)
         } else {
             None
         };
@@ -568,7 +680,7 @@ impl<'a> Parser<'a> {
             )?;
             let w = self.parse_reg_width_tok(width_tok)?;
             self.expect(TokenKind::Semi, "';'")?;
-            let (len, _) = self.parse_u64_lit("register array length")?;
+            let len = self.parse_expr()?;
             self.expect(TokenKind::RBracket, "']'")?;
             (w, Some(len))
         } else {
@@ -580,19 +692,19 @@ impl<'a> Parser<'a> {
         };
 
         self.expect(TokenKind::At, "'@'")?;
-        let (offset, off_span) = self.parse_u64_lit("register offset")?;
-        let mut end_span = off_span;
+        let offset = self.parse_expr_no_struct_lit()?;
+        let mut end_span = self.ast.expr(offset).span;
 
         let array = if let Some(len) = array_len {
             let stride = if self.at(TokenKind::Ident) && self.cur_text() == "stride" {
                 self.bump();
-                let (s, s_span) = self.parse_u64_lit("register array stride")?;
-                end_span = s_span;
-                s
+                let s = self.parse_expr_no_struct_lit()?;
+                end_span = self.ast.expr(s).span;
+                Some(s)
             } else {
-                width.bytes()
+                None
             };
-            Some(MmioArraySpec { len, stride })
+            Some(MmioArrayExprSpec { len, stride })
         } else {
             None
         };
@@ -717,6 +829,51 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_type_alias(&mut self) -> Option<TypeAliasDecl> {
+        let kw = self.expect(TokenKind::KwType, "'type'")?;
+        let (name, name_span) = self.expect_ident("type alias name")?;
+        self.expect(TokenKind::Eq, "'='")?;
+        let ty = self.parse_type()?;
+        let semi = self.expect(TokenKind::Semi, "';'")?;
+        Some(TypeAliasDecl {
+            name,
+            name_span,
+            ty,
+            span: kw.span.merge(semi.span),
+        })
+    }
+
+    fn parse_static_assert_parts(&mut self) -> Option<(ExprId, Option<String>, Span)> {
+        let kw = self.expect(TokenKind::KwStaticAssert, "'static_assert'")?;
+        self.expect(TokenKind::LParen, "'('")?;
+        let cond = self.parse_expr()?;
+        let message = if self.eat(TokenKind::Comma).is_some() {
+            let s_tok = self.expect(TokenKind::StrLit, "assertion message string")?;
+            let bytes = match decode_string_literal(self.slice(s_tok)) {
+                Ok(b) => b,
+                Err(e) => {
+                    self.diags.error("E0023", s_tok.span, e);
+                    return None;
+                }
+            };
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        } else {
+            None
+        };
+        self.expect(TokenKind::RParen, "')'")?;
+        let semi = self.expect(TokenKind::Semi, "';'")?;
+        Some((cond, message, kw.span.merge(semi.span)))
+    }
+
+    fn parse_static_assert_item(&mut self) -> Option<StaticAssertDecl> {
+        let (cond, message, span) = self.parse_static_assert_parts()?;
+        Some(StaticAssertDecl {
+            cond,
+            message,
+            span,
+        })
+    }
+
     fn parse_static(&mut self, attrs: Vec<Attr>) -> Option<StaticDecl> {
         let extern_tok = self.eat(TokenKind::KwExtern);
         let is_extern = extern_tok.is_some();
@@ -748,19 +905,36 @@ impl<'a> Parser<'a> {
     fn parse_struct(&mut self, attrs: Vec<Attr>) -> Option<StructDecl> {
         let kw = self.expect(TokenKind::KwStruct, "'struct'")?;
         let (name, name_span) = self.expect_ident("struct name")?;
+        let is_bitfield = attrs
+            .iter()
+            .any(|a| matches!(a.kind, AttrKind::Bitfield(_)));
         self.expect(TokenKind::LBrace, "'{'")?;
         let mut fields = Vec::new();
+        let mut bitfields = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at_eof() {
-            let (f_name, f_span) = self.expect_ident("field name")?;
-            self.expect(TokenKind::Colon, "':'")?;
-            let f_ty = self.parse_type()?;
-            let span = f_span.merge(self.ast.ty(f_ty).span);
-            fields.push(StructField {
-                name: f_name,
-                name_span: f_span,
-                ty: f_ty,
-                span,
-            });
+            if is_bitfield {
+                if let Some(bf) = self.parse_mmio_bitfield() {
+                    bitfields.push(bf);
+                } else {
+                    while !self.at(TokenKind::Comma)
+                        && !self.at(TokenKind::RBrace)
+                        && !self.at_eof()
+                    {
+                        self.bump();
+                    }
+                }
+            } else {
+                let (f_name, f_span) = self.expect_ident("field name")?;
+                self.expect(TokenKind::Colon, "':'")?;
+                let f_ty = self.parse_type()?;
+                let span = f_span.merge(self.ast.ty(f_ty).span);
+                fields.push(StructField {
+                    name: f_name,
+                    name_span: f_span,
+                    ty: f_ty,
+                    span,
+                });
+            }
             if self.eat(TokenKind::Comma).is_none() && !self.at(TokenKind::RBrace) {
                 self.expect(TokenKind::Comma, "',' or '}'");
                 break;
@@ -772,6 +946,7 @@ impl<'a> Parser<'a> {
             name,
             name_span,
             fields,
+            bitfields,
             span: kw.span.merge(rb.span),
         })
     }
@@ -779,13 +954,24 @@ impl<'a> Parser<'a> {
     fn parse_enum(&mut self) -> Option<EnumDecl> {
         let kw = self.expect(TokenKind::KwEnum, "'enum'")?;
         let (name, name_span) = self.expect_ident("enum name")?;
-        self.expect(TokenKind::Colon, "':'")?;
-        let backing_ty = self.parse_type()?;
+        let backing_ty = if self.eat(TokenKind::Colon).is_some() {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
         self.expect(TokenKind::LBrace, "'{'")?;
         let mut variants = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at_eof() {
             let (v_name, v_span) = self.expect_ident("variant name")?;
             let mut end_span = v_span;
+            let payload = if self.eat(TokenKind::LParen).is_some() {
+                let p_ty = self.parse_type()?;
+                let rp = self.expect(TokenKind::RParen, "')'")?;
+                end_span = rp.span;
+                Some(p_ty)
+            } else {
+                None
+            };
             let value = if self.eat(TokenKind::Eq).is_some() {
                 let (v, vs) = self.parse_u64_lit("variant discriminant")?;
                 end_span = vs;
@@ -796,6 +982,7 @@ impl<'a> Parser<'a> {
             variants.push(EnumVariant {
                 name: v_name,
                 name_span: v_span,
+                payload,
                 value,
                 span: v_span.merge(end_span),
             });
@@ -810,6 +997,39 @@ impl<'a> Parser<'a> {
             name_span,
             backing_ty,
             variants,
+            span: kw.span.merge(rb.span),
+        })
+    }
+
+    fn parse_impl(&mut self) -> Option<ImplDecl> {
+        let kw = self.expect(TokenKind::KwImpl, "'impl'")?;
+        let (target, target_span) = self.expect_ident("struct name")?;
+        self.expect(TokenKind::LBrace, "'{'")?;
+        let mut methods = Vec::new();
+        while !self.at(TokenKind::RBrace) && !self.at_eof() {
+            let mut m_attrs = Vec::new();
+            while self.at(TokenKind::At) {
+                if let Some(a) = self.parse_attr() {
+                    m_attrs.push(a);
+                }
+            }
+            if let Some(m) = self.parse_fn(m_attrs) {
+                methods.push(m);
+            } else {
+                while !self.at(TokenKind::KwFn)
+                    && !self.at(TokenKind::At)
+                    && !self.at(TokenKind::RBrace)
+                    && !self.at_eof()
+                {
+                    self.bump();
+                }
+            }
+        }
+        let rb = self.expect(TokenKind::RBrace, "'}'")?;
+        Some(ImplDecl {
+            target,
+            target_span,
+            methods,
             span: kw.span.merge(rb.span),
         })
     }
@@ -858,16 +1078,46 @@ impl<'a> Parser<'a> {
 
         let mut params = Vec::new();
         while !self.at(TokenKind::RParen) && !self.at_eof() {
-            let (p_name, p_span) = self.expect_ident("parameter name")?;
-            self.expect(TokenKind::Colon, "':'")?;
-            let p_ty = self.parse_type()?;
-            let full_span = p_span.merge(self.ast.ty(p_ty).span);
-            params.push(Param {
-                name: p_name,
-                name_span: p_span,
-                ty: p_ty,
-                span: full_span,
-            });
+            if params.is_empty() && self.at(TokenKind::Amp) {
+                let amp = self.bump();
+                let mutable = self.eat(TokenKind::KwMut).is_some();
+                let (p_name, p_span) = self.expect_ident("'self'")?;
+                let full_span = amp.span.merge(p_span);
+                let p_ty = self
+                    .ast
+                    .alloc_type(TypeKind::SelfRef { mutable }, full_span);
+                params.push(Param {
+                    name: p_name,
+                    name_span: p_span,
+                    ty: p_ty,
+                    span: full_span,
+                });
+            } else if params.is_empty()
+                && self.at(TokenKind::Ident)
+                && self.cur_text() == "self"
+                && self.peek(1).kind != TokenKind::Colon
+            {
+                let tok = self.bump();
+                let p_name = self.interner.intern("self");
+                let p_ty = self.ast.alloc_type(TypeKind::SelfVal, tok.span);
+                params.push(Param {
+                    name: p_name,
+                    name_span: tok.span,
+                    ty: p_ty,
+                    span: tok.span,
+                });
+            } else {
+                let (p_name, p_span) = self.expect_ident("parameter name")?;
+                self.expect(TokenKind::Colon, "':'")?;
+                let p_ty = self.parse_type()?;
+                let full_span = p_span.merge(self.ast.ty(p_ty).span);
+                params.push(Param {
+                    name: p_name,
+                    name_span: p_span,
+                    ty: p_ty,
+                    span: full_span,
+                });
+            }
             if self.eat(TokenKind::Comma).is_none() {
                 break;
             }
@@ -883,12 +1133,79 @@ impl<'a> Parser<'a> {
         let (body, body_span) = self.parse_block()?;
         Some(FnDecl {
             attrs,
+            is_extern: false,
             name,
             name_span,
             params,
             ret_ty,
             body,
             span: kw.span.merge(body_span),
+        })
+    }
+
+    fn parse_extern_symbol(&mut self) -> Option<ExternSymbolDecl> {
+        let ext_kw = self.expect(TokenKind::KwExtern, "'extern'")?;
+        let sym_kw = self.bump(); // contextual 'symbol'
+        debug_assert_eq!(self.slice(sym_kw), "symbol");
+        let (name, name_span) = self.expect_ident("extern symbol name")?;
+        let semi = self.expect(TokenKind::Semi, "';'")?;
+        Some(ExternSymbolDecl {
+            name,
+            name_span,
+            span: ext_kw.span.merge(semi.span),
+        })
+    }
+
+    fn parse_extern_fn(&mut self, attrs: Vec<Attr>) -> Option<FnDecl> {
+        let ext_kw = self.expect(TokenKind::KwExtern, "'extern'")?;
+        if self.at(TokenKind::StrLit) {
+            let abi_tok = self.bump();
+            let abi = decode_string_literal(self.slice(abi_tok))
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default();
+            if abi != "C" {
+                self.diags.error(
+                    "E0017",
+                    abi_tok.span,
+                    format!("unsupported extern ABI \"{abi}\" (only \"C\" is supported)"),
+                );
+            }
+        }
+        self.expect(TokenKind::KwFn, "'fn'")?;
+        let (name, name_span) = self.expect_ident("extern function name")?;
+        self.expect(TokenKind::LParen, "'('")?;
+        let mut params = Vec::new();
+        while !self.at(TokenKind::RParen) && !self.at_eof() {
+            let (p_name, p_span) = self.expect_ident("parameter name")?;
+            self.expect(TokenKind::Colon, "':'")?;
+            let p_ty = self.parse_type()?;
+            let full_span = p_span.merge(self.ast.ty(p_ty).span);
+            params.push(Param {
+                name: p_name,
+                name_span: p_span,
+                ty: p_ty,
+                span: full_span,
+            });
+            if self.eat(TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+        self.expect(TokenKind::RParen, "')'")?;
+        let ret_ty = if self.eat(TokenKind::Arrow).is_some() {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        let semi = self.expect(TokenKind::Semi, "';'")?;
+        Some(FnDecl {
+            attrs,
+            is_extern: true,
+            name,
+            name_span,
+            params,
+            ret_ty,
+            body: Vec::new(),
+            span: ext_kw.span.merge(semi.span),
         })
     }
 
@@ -927,7 +1244,7 @@ impl<'a> Parser<'a> {
                 } else {
                     let elem = self.parse_type()?;
                     self.expect(TokenKind::Semi, "';'")?;
-                    let (len, _) = self.parse_u64_lit("array length")?;
+                    let len = self.parse_expr()?;
                     let rb = self.expect(TokenKind::RBracket, "']'")?;
                     Some(
                         self.ast
@@ -1007,11 +1324,19 @@ impl<'a> Parser<'a> {
             TokenKind::KwReturn => self.parse_return_stmt(),
             TokenKind::KwWait => self.parse_wait_stmt(),
             TokenKind::KwCritical => self.parse_critical_stmt(),
+            TokenKind::KwDefer => self.parse_defer_stmt(),
             TokenKind::KwIf => self.parse_if_stmt(),
             TokenKind::KwMatch => self.parse_match_stmt(),
             TokenKind::KwWhile => self.parse_while_stmt(),
             TokenKind::KwLoop => self.parse_loop_stmt(),
             TokenKind::KwFor => self.parse_for_stmt(),
+            TokenKind::KwStaticAssert => {
+                let (cond, message, span) = self.parse_static_assert_parts()?;
+                Some(
+                    self.ast
+                        .alloc_stmt(StmtKind::StaticAssert { cond, message }, span),
+                )
+            }
             TokenKind::KwBreak => {
                 let kw = self.bump();
                 let semi = self.expect(TokenKind::Semi, "';'")?;
@@ -1146,6 +1471,52 @@ impl<'a> Parser<'a> {
         )
     }
 
+    fn parse_defer_stmt(&mut self) -> Option<StmtId> {
+        let kw = self.expect(TokenKind::KwDefer, "'defer'")?;
+        if self.at(TokenKind::LBrace) {
+            let (body, end_span) = self.parse_block()?;
+            Some(
+                self.ast
+                    .alloc_stmt(StmtKind::Defer { body }, kw.span.merge(end_span)),
+            )
+        } else {
+            let stmt = self.parse_stmt()?;
+            let end_span = self.ast.stmt(stmt).span;
+            Some(self.ast.alloc_stmt(
+                StmtKind::Defer { body: vec![stmt] },
+                kw.span.merge(end_span),
+            ))
+        }
+    }
+
+    fn parse_if_expr(&mut self) -> Option<ExprId> {
+        let kw = self.expect(TokenKind::KwIf, "'if'")?;
+        let cond = self.parse_expr_no_struct_lit()?;
+        let (then_stmts, then_tail, mut end_span) = self.parse_match_block()?;
+        let else_branch = if self.eat(TokenKind::KwElse).is_some() {
+            if self.at(TokenKind::KwIf) {
+                let nested = self.parse_if_expr()?;
+                end_span = self.ast.expr(nested).span;
+                Some(IfElseExpr::If(nested))
+            } else {
+                let (stmts, tail, es) = self.parse_match_block()?;
+                end_span = es;
+                Some(IfElseExpr::Block { stmts, tail })
+            }
+        } else {
+            None
+        };
+        Some(self.ast.alloc_expr(
+            ExprKind::If {
+                cond,
+                then_stmts,
+                then_tail,
+                else_branch,
+            },
+            kw.span.merge(end_span),
+        ))
+    }
+
     fn parse_if_stmt(&mut self) -> Option<StmtId> {
         let kw = self.expect(TokenKind::KwIf, "'if'")?;
         let cond = self.parse_expr_no_struct_lit()?;
@@ -1196,17 +1567,40 @@ impl<'a> Parser<'a> {
         let kw = self.expect(TokenKind::KwFor, "'for'")?;
         let (var, var_span) = self.expect_ident("loop variable name")?;
         self.expect(TokenKind::KwIn, "'in'")?;
-        let iter = self.parse_expr()?;
-        let (body, end_span) = self.parse_block()?;
-        Some(self.ast.alloc_stmt(
-            StmtKind::For {
-                var,
-                var_span,
-                iter,
-                body,
-            },
-            kw.span.merge(end_span),
-        ))
+        let first = self.parse_expr_no_struct_lit()?;
+        let inclusive = if self.eat(TokenKind::DotDotEq).is_some() {
+            Some(true)
+        } else if self.eat(TokenKind::DotDot).is_some() {
+            Some(false)
+        } else {
+            None
+        };
+        if let Some(inc) = inclusive {
+            let end = self.parse_expr_no_struct_lit()?;
+            let (body, end_span) = self.parse_block()?;
+            Some(self.ast.alloc_stmt(
+                StmtKind::ForRange {
+                    var,
+                    var_span,
+                    start: first,
+                    end,
+                    inclusive: inc,
+                    body,
+                },
+                kw.span.merge(end_span),
+            ))
+        } else {
+            let (body, end_span) = self.parse_block()?;
+            Some(self.ast.alloc_stmt(
+                StmtKind::For {
+                    var,
+                    var_span,
+                    iter: first,
+                    body,
+                },
+                kw.span.merge(end_span),
+            ))
+        }
     }
 
     fn parse_expr_no_struct_lit(&mut self) -> Option<ExprId> {
@@ -1332,7 +1726,8 @@ impl<'a> Parser<'a> {
                 | TokenKind::KwReturn
                 | TokenKind::KwWait
                 | TokenKind::KwCritical
-                | TokenKind::KwIf
+                | TokenKind::KwDefer
+                | TokenKind::KwStaticAssert
                 | TokenKind::KwWhile
                 | TokenKind::KwLoop
                 | TokenKind::KwFor
@@ -1349,6 +1744,17 @@ impl<'a> Parser<'a> {
                             self.bump();
                         }
                         self.eat(TokenKind::Semi);
+                    }
+                }
+                TokenKind::KwIf => {
+                    let if_expr = self.parse_if_expr()?;
+                    if self.at(TokenKind::RBrace) {
+                        tail = Some(if_expr);
+                        break;
+                    } else {
+                        self.eat(TokenKind::Semi);
+                        let sp = self.ast.expr(if_expr).span;
+                        stmts.push(self.ast.alloc_stmt(StmtKind::Expr(if_expr), sp));
                     }
                 }
                 TokenKind::KwMatch => {
@@ -1510,24 +1916,44 @@ impl<'a> Parser<'a> {
                     let (base, base_span) = self.expect_ident("enum name")?;
                     self.expect(TokenKind::ColonColon, "'::'")?;
                     let (member, member_span) = self.expect_ident("variant name")?;
+                    let mut end_span = member_span;
+                    let binding = if self.eat(TokenKind::LParen).is_some() {
+                        let (bname, bspan) = self.expect_ident("payload binding name or '_'")?;
+                        let rp = self.expect(TokenKind::RParen, "')'")?;
+                        end_span = rp.span;
+                        Some((bname, bspan))
+                    } else {
+                        None
+                    };
                     Some(Pattern::EnumVariant {
                         ns: Some((first_sym, tok.span)),
                         base,
                         base_span,
                         member,
                         member_span,
-                        span: tok.span.merge(member_span),
+                        binding,
+                        span: tok.span.merge(end_span),
                     })
                 } else {
                     self.expect(TokenKind::ColonColon, "'::'")?;
                     let (member, member_span) = self.expect_ident("variant name")?;
+                    let mut end_span = member_span;
+                    let binding = if self.eat(TokenKind::LParen).is_some() {
+                        let (bname, bspan) = self.expect_ident("payload binding name or '_'")?;
+                        let rp = self.expect(TokenKind::RParen, "')'")?;
+                        end_span = rp.span;
+                        Some((bname, bspan))
+                    } else {
+                        None
+                    };
                     Some(Pattern::EnumVariant {
                         ns: None,
                         base: first_sym,
                         base_span: tok.span,
                         member,
                         member_span,
-                        span: tok.span.merge(member_span),
+                        binding,
+                        span: tok.span.merge(end_span),
                     })
                 }
             }
@@ -1915,17 +2341,39 @@ impl<'a> Parser<'a> {
                         continue;
                     }
                     if self.eat(TokenKind::ColonColon).is_some() {
-                        let (member, member_span) = self.expect_ident("variant name")?;
-                        expr = self.ast.alloc_expr(
-                            ExprKind::Path {
-                                ns: Some((ns_sym, base_node.span)),
-                                base: field,
-                                base_span: field_span,
-                                member,
-                                member_span,
-                            },
-                            base_node.span.merge(member_span),
-                        );
+                        let (member, member_span) = self.expect_ident("variant or method name")?;
+                        if self.eat(TokenKind::LParen).is_some() {
+                            let mut args = Vec::new();
+                            while !self.at(TokenKind::RParen) && !self.at_eof() {
+                                args.push(self.parse_expr()?);
+                                if self.eat(TokenKind::Comma).is_none() {
+                                    break;
+                                }
+                            }
+                            let rp = self.expect(TokenKind::RParen, "')'")?;
+                            expr = self.ast.alloc_expr(
+                                ExprKind::PathCall {
+                                    ns: Some((ns_sym, base_node.span)),
+                                    base: field,
+                                    base_span: field_span,
+                                    member,
+                                    member_span,
+                                    args,
+                                },
+                                base_node.span.merge(rp.span),
+                            );
+                        } else {
+                            expr = self.ast.alloc_expr(
+                                ExprKind::Path {
+                                    ns: Some((ns_sym, base_node.span)),
+                                    base: field,
+                                    base_span: field_span,
+                                    member,
+                                    member_span,
+                                },
+                                base_node.span.merge(member_span),
+                            );
+                        }
                         continue;
                     }
                     if !self.no_struct_lit
@@ -2055,6 +2503,21 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
+            TokenKind::FloatLit => {
+                self.bump();
+                let cleaned: String = self.slice(tok).chars().filter(|&c| c != '_').collect();
+                match cleaned.parse::<f64>() {
+                    Ok(v) => Some(self.ast.alloc_expr(ExprKind::FloatLit(v), tok.span)),
+                    Err(_) => {
+                        self.diags.error(
+                            "E0013",
+                            tok.span,
+                            format!("invalid floating-point literal '{}'", self.slice(tok)),
+                        );
+                        None
+                    }
+                }
+            }
             TokenKind::CharLit => {
                 self.bump();
                 match decode_char_literal(self.slice(tok)) {
@@ -2076,6 +2539,7 @@ impl<'a> Parser<'a> {
                 }
             }
             TokenKind::KwMatch => self.parse_match_expr(),
+            TokenKind::KwIf => self.parse_if_expr(),
             TokenKind::KwTrue => {
                 self.bump();
                 Some(self.ast.alloc_expr(ExprKind::BoolLit(true), tok.span))
@@ -2085,20 +2549,66 @@ impl<'a> Parser<'a> {
                 Some(self.ast.alloc_expr(ExprKind::BoolLit(false), tok.span))
             }
             TokenKind::Ident => {
+                let text = self.slice(tok);
+                if matches!(text, "size_of" | "align_of" | "offset_of")
+                    && self.peek(1).kind == TokenKind::LParen
+                {
+                    self.bump(); // ident
+                    self.bump(); // '('
+                    let ty = self.parse_type()?;
+                    let kind = match text {
+                        "size_of" => ExprKind::SizeOf(ty),
+                        "align_of" => ExprKind::AlignOf(ty),
+                        "offset_of" => {
+                            self.expect(TokenKind::Comma, "','")?;
+                            let (field, field_span) = self.expect_ident("field name")?;
+                            ExprKind::OffsetOf {
+                                ty,
+                                field,
+                                field_span,
+                            }
+                        }
+                        _ => unreachable!(),
+                    };
+                    let rp = self.expect(TokenKind::RParen, "')'")?;
+                    return Some(self.ast.alloc_expr(kind, tok.span.merge(rp.span)));
+                }
                 self.bump();
-                let sym = self.interner.intern(self.slice(tok));
+                let sym = self.interner.intern(text);
                 if self.eat(TokenKind::ColonColon).is_some() {
-                    let (member, member_span) = self.expect_ident("variant name")?;
-                    Some(self.ast.alloc_expr(
-                        ExprKind::Path {
-                            ns: None,
-                            base: sym,
-                            base_span: tok.span,
-                            member,
-                            member_span,
-                        },
-                        tok.span.merge(member_span),
-                    ))
+                    let (member, member_span) = self.expect_ident("variant or method name")?;
+                    if self.eat(TokenKind::LParen).is_some() {
+                        let mut args = Vec::new();
+                        while !self.at(TokenKind::RParen) && !self.at_eof() {
+                            args.push(self.parse_expr()?);
+                            if self.eat(TokenKind::Comma).is_none() {
+                                break;
+                            }
+                        }
+                        let rp = self.expect(TokenKind::RParen, "')'")?;
+                        Some(self.ast.alloc_expr(
+                            ExprKind::PathCall {
+                                ns: None,
+                                base: sym,
+                                base_span: tok.span,
+                                member,
+                                member_span,
+                                args,
+                            },
+                            tok.span.merge(rp.span),
+                        ))
+                    } else {
+                        Some(self.ast.alloc_expr(
+                            ExprKind::Path {
+                                ns: None,
+                                base: sym,
+                                base_span: tok.span,
+                                member,
+                                member_span,
+                            },
+                            tok.span.merge(member_span),
+                        ))
+                    }
                 } else if self.peek(0).kind == TokenKind::LParen {
                     self.bump();
                     let mut args = Vec::new();
@@ -2162,7 +2672,7 @@ impl<'a> Parser<'a> {
                 }
                 let first = self.parse_expr()?;
                 if self.eat(TokenKind::Semi).is_some() {
-                    let (len, _) = self.parse_u64_lit("array repeat length")?;
+                    let len = self.parse_expr()?;
                     let rb = self.expect(TokenKind::RBracket, "']'")?;
                     Some(self.ast.alloc_expr(
                         ExprKind::ArrayRepeat { value: first, len },

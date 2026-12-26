@@ -52,6 +52,16 @@ impl Diagnostic {
         }
     }
 
+    pub fn warning(code: &'static str, span: Span, message: impl Into<String>) -> Self {
+        Self {
+            severity: Severity::Warning,
+            code,
+            message: message.into(),
+            span,
+            note: None,
+        }
+    }
+
     pub fn with_note(mut self, note: impl Into<String>) -> Self {
         self.note = Some(note.into());
         self
@@ -113,8 +123,16 @@ impl Diagnostics {
         self.items.push(Diagnostic::error(code, span, message));
     }
 
+    pub fn warning(&mut self, code: &'static str, span: Span, message: impl Into<String>) {
+        self.items.push(Diagnostic::warning(code, span, message));
+    }
+
     pub fn has_errors(&self) -> bool {
         self.items.iter().any(|d| d.severity == Severity::Error)
+    }
+
+    pub fn has_warnings(&self) -> bool {
+        self.items.iter().any(|d| d.severity == Severity::Warning)
     }
 
     pub fn items(&self) -> &[Diagnostic] {

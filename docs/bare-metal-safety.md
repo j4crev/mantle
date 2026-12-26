@@ -21,7 +21,7 @@ Enforced at compile time:
 ### Why `w1c` (Write-1-to-Clear) Is First-Class
 Interrupt status registers on real hardware clear latched flags when software writes `1` to a bit. A naive C read-modify-write (`*IRQ_STATUS |= (1 << 3)`) accidentally writes `1` back to *every other pending interrupt bit*, silently dropping interrupts.
 
-In Mantle, writing a bitfield on a `w1c` register (`Irq.status.tx_done = true;`) emits a **direct volatile store** of `(1 << 3)` with **no prior load**.
+In Mantle, writing a bitfield on a `w1c` register (`Irq.status.tx_done = true;`) emits a **direct volatile store** of `(1 << 3)` with **no prior load**. Full-register compound assignment (`Irq.status |= mask;`) on a `w1c` register emits a compiler warning (`W0002`) advising a direct `=` mask write or bitfield assignment.
 
 ---
 
@@ -31,7 +31,7 @@ In Mantle, writing a bitfield on a `w1c` register (`Irq.status.tx_done = true;`)
 
 - **`E0201`:** Rejected if `<cond>` only reads plain non-volatile locals/constants, preventing accidental infinite loops caused by missing `volatile` qualifiers.
 - **Type-enforced volatile DMA (`*volatile T`, `*const volatile T`, `[]volatile T`, `[]const volatile T`):** All loads and stores through volatile pointers/slices emit LLVM `load volatile` / `store volatile`, taking `&p.field` preserves `volatile`, and implicit coercions cannot silently drop `volatile` (`E0073`).
-- **Linker symbols (`extern static`):** Typed, unmangled access to linker-script symbols (`extern static __bss_start: u8;`, `&__stack_top as usize`) without inline assembly hacks.
+- **Linker address symbols (`extern symbol`) & `E0119`:** Linker-script boundary markers (`extern symbol __bss_start;`, `extern symbol __stack_top;`) evaluate directly to their link-time `usize` address (lowering to zero-sized `external global [0 x i8]` + `ptrtoint`) so they can never be accidentally dereferenced or mutated (`E0119`). Reserve `extern static` for real typed C/assembly globals.
 
 ---
 
@@ -40,8 +40,8 @@ In Mantle, writing a bitfield on a `w1c` register (`Irq.status.tx_done = true;`)
 - **`E0301` (`@naked`):** A `@naked` function must contain only operand-free `asm(...)` statements and emits zero `alloca` or frame setup in LLVM IR.
 - **`E0310`–`E0313` (Typed inline `asm` validation):** Validates options, clobbers, scalar/pointer operand types, mutable output targets, compile-time constant `in(imm)` operands, and `{placeholder}` names at compile time; `out(reg)` defaults to early-clobber (`=&r`).
 - **`E0501` (No dangling stack returns):** Returning `&local`, `&mut local`, or `local_arr[lo..hi]` directly from a function is rejected at compile time.
-- **`E0502` (Sub-slice bounds):** Literal slice bounds against `[T; N]` are checked at compile time; dynamic out-of-bounds slices trap via `@llvm.trap()` (single hardware trap instruction, zero runtime calls).
-- **Checked-by-default integer arithmetic:** `+`, `-`, `*`, unary `-`, `/`, and `%` trap via `@llvm.trap()` on overflow, divide-by-zero, or signed `INT_MIN / -1` (zero runtime calls). Intentional wrap-around uses `+%`/`-%`/`*%` (`+%=`/`-%=`/`*%=`) and clamping uses `+|`/`-|`/`*|` (`+|=`/`-|=`/`*|=`).
+- **`E0502` / `E0503` (Bounds-checked indexing, sub-slicing, & shifts):** Literal array indices and sub-slice bounds against `[T; N]` are checked at compile time (`E0502`), and constant out-of-range shifts (`>= bitwidth` or negative) fail at compile time (`E0503`). Dynamic out-of-bounds array/slice indexing, sub-slicing, and bit shifts trap via `@llvm.trap()` (single hardware trap instruction, zero runtime calls); raw pointer indexing (`ptr[i]`) remains unchecked.
+- **Checked-by-default integer arithmetic:** `+`, `-`, `*`, unary `-`, `/`, `%`, `<<`, and `>>` trap via `@llvm.trap()` on overflow, divide-by-zero, signed `INT_MIN / -1`, or out-of-range shift amounts (zero runtime calls). Intentional wrap-around uses `+%`/`-%`/`*%` (`+%=`/`-%=`/`*%=`) and clamping uses `+|`/`-|`/`*|` (`+|=`/`-|=`/`*|=`).
 - **`E0601` (Cross-context IRQ race detection):** Mantle partitions the static call graph (including `asm` `tail`/`call` edges) into `Main` (`@entry`) and each distinct `@irq` handler. Any `static mut` written in one context and accessed in another must be synchronized via `critical { ... }`, an atomic type (`AtomicBool`/`AtomicU8`–`AtomicU64`/`AtomicUsize`), or explicitly opted out with `@allow(irq_race)`. A single owning `@irq` needs no `critical` block, while two distinct `@irq` handlers sharing a written `static mut` must guard against nested preemption.
 - **`E0603` (No unbounded `wait` in `critical`):** Unbounded `wait <cond>;` inside `critical { ... }` is rejected to prevent deadlocking while interrupts are masked.
 - **`E0604` (No escaping shared pointers from `critical`):** Pointers or slices to IRQ-shared statics cannot escape a `critical { ... }` block via `return` or assignment to an outer variable.
@@ -53,7 +53,12 @@ In Mantle, writing a bitfield on a `w1c` register (`Irq.status.tx_done = true;`)
   - An `@irq` or `@irq_safe` function may only call `@irq_safe` functions.
   - A `@no_fp` function may only call `@no_fp` functions.
 - **`E0305`–`E0307` (`@irq` & Cortex-M vector table):** Must take zero parameters and return `()` (`E0305`). On RISC-V targets, emits `"interrupt"="machine"` + `align 4` so LLVM saves/restores all caller-saved registers and returns with `mret`. On Cortex-M (`arm-cortex-m4` / `arm-cortex-m4-qemu`), Mantle automatically emits `.vectors` at Flash origin (`[__stack_top, <reset_handler>, ...]`) populated from `@irq(vector = ...)` (rejecting reserved slots `0`–`1` with `E0306` and duplicate slots with `E0307`, filling unused slots with `__mantle_default_irq`). Also registered as a call-graph root in `.stack_sizes` stack-budget verification.
-- **`E0308` (`@test` & `assert`/`assert_eq`):** `@test` functions must be `() -> ()` and cannot combine with `@entry`, `@irq`, or `@naked`. In normal builds, `assert(cond)` / `assert_eq(a, b)` lower to `@llvm.trap()` (zero runtime calls); under `mantle test`, failures and hardware traps report exact `file:line` diagnostics in QEMU and continue running remaining `@test` functions.
+- **`E0504` (`static_assert`):** Compile-time assertions (`static_assert(size_of(Desc) == 64, "...")`) fail compilation if the constant boolean condition evaluates to `false`.
+- **`E0057` (`defer` safety):** `return` is forbidden inside `defer` blocks; lexical `defer` actions always execute in LIFO order before leaving scope (including before returning from a function or breaking out of a loop).
+- **`E0304` (Hardware FP & `@no_fp` enforcement):** `f32`/`f64` are rejected on non-FPU targets (`riscv64-qemu-virt`, `arm-cortex-m4`), `f64` is rejected on single-precision 32-bit FPU targets (`arm-cortex-m4f`) to prevent hidden software-float libcalls, and all FP types/operations are rejected inside `@no_fp`, `@irq`, and `@irq_safe` functions.
+- **`E0608` (32-bit 64-bit integer division guard):** `u64`/`i64` `/` and `%` on 32-bit targets (`arm-cortex-m4`, `arm-cortex-m4f`) are rejected at compile time because they would require hidden `__aeabi_uldivmod` / `__udivdi3` runtime libcalls.
+- **Compiler Warnings (`W0001`, `W0002`, `W0003`):** Non-fatal warnings are printed to stderr and published as LSP severity `2` for unused local variables (`W0001`, silence with leading `_`), read-modify-write compound assignments on `w1c` MMIO registers (`W0002`), and `extern symbol` declarations that do not match any symbol in Mantle's auto-generated `link.ld` (`W0003`, suppressed automatically when `--linker-script` or `--link-obj` / `extra_objects` is configured).
+- **`E0308` (`@test` / `@test(should_trap)` & `assert`/`assert_eq`):** `@test` functions must be `() -> ()` and cannot combine with `@entry`, `@irq`, or `@naked`. In normal builds, `assert(cond)` / `assert_eq(a, b)` lower to `@llvm.trap()` (zero runtime calls); under `mantle test [--filter <substr>]`, failures and hardware traps report exact `file:line` diagnostics in QEMU and cleanly recover to continue running remaining `@test` functions across `riscv64-qemu-virt` (`mret`), `aarch64-qemu-virt` (`VBAR_EL1`/`eret` + PSCI shutdown), and `arm-cortex-m4-qemu` (fault-vector exception return + semihosting `SYS_EXIT`). `@test(should_trap)` passes only if the test triggers a hardware trap (`NO_TRAP` otherwise).
 
 ---
 
@@ -97,4 +102,4 @@ All emitted LLVM functions carry `nounwind nobuiltin`, `clang` runs with `-ffree
 
 After linking, Mantle inspects the ELF64 `.symtab` and fails the build if:
 - Any undefined external symbol (`SHN_UNDEF`) remains.
-- Any banned runtime helper (`memcpy`, `memset`, `memmove`, `memcmp`, `bcmp`, `__muldi3`, `__divdi3`, `__udivdi3`, `__moddi3`, `__umoddi3`, soft-float helpers) appears in the binary.
+- Any banned runtime helper (`memcpy`, `memset`, `memmove`, `memcmp`, `bcmp`, `__muldi3`, `__divdi3`, `__udivdi3`, `__moddi3`, `__umoddi3`, soft-float helpers, ARM `__aeabi_*` helpers, or `__atomic_*` libcalls) appears in the binary.

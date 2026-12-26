@@ -155,6 +155,15 @@ fn classify_token(text: &str) -> Option<TokenKind> {
         return Some(TokenKind::CharLit);
     }
     if b.is_ascii_digit() {
+        let is_radix = text.starts_with("0x")
+            || text.starts_with("0X")
+            || text.starts_with("0b")
+            || text.starts_with("0B")
+            || text.starts_with("0o")
+            || text.starts_with("0O");
+        if !is_radix && (text.contains('.') || text.contains('e') || text.contains('E')) {
+            return Some(TokenKind::FloatLit);
+        }
         return Some(TokenKind::IntLit);
     }
     if b.is_ascii_alphabetic() || b == b'_' {
@@ -185,6 +194,10 @@ fn classify_token(text: &str) -> Option<TokenKind> {
             "asm" => TokenKind::KwAsm,
             "struct" => TokenKind::KwStruct,
             "enum" => TokenKind::KwEnum,
+            "type" => TokenKind::KwType,
+            "static_assert" => TokenKind::KwStaticAssert,
+            "defer" => TokenKind::KwDefer,
+            "impl" => TokenKind::KwImpl,
             "import" => TokenKind::KwImport,
             _ => TokenKind::Ident,
         });
@@ -262,7 +275,7 @@ fn next_token_end(src: &str, start: usize) -> usize {
         }
         return p;
     }
-    // Int literal
+    // Int or float literal
     if b.is_ascii_digit() {
         let mut p = start + 1;
         if b == b'0' && p < len && matches!(bytes[p], b'x' | b'X' | b'b' | b'B' | b'o' | b'O') {
@@ -273,6 +286,24 @@ fn next_token_end(src: &str, start: usize) -> usize {
         } else {
             while p < len && (bytes[p].is_ascii_digit() || bytes[p] == b'_') {
                 p += 1;
+            }
+            if p + 1 < len && bytes[p] == b'.' && bytes[p + 1].is_ascii_digit() {
+                p += 1;
+                while p < len && (bytes[p].is_ascii_digit() || bytes[p] == b'_') {
+                    p += 1;
+                }
+            }
+            if p < len && matches!(bytes[p], b'e' | b'E') {
+                let mut ep = p + 1;
+                if ep < len && matches!(bytes[ep], b'+' | b'-') {
+                    ep += 1;
+                }
+                if ep < len && bytes[ep].is_ascii_digit() {
+                    p = ep;
+                    while p < len && (bytes[p].is_ascii_digit() || bytes[p] == b'_') {
+                        p += 1;
+                    }
+                }
             }
         }
         return p;
@@ -447,6 +478,7 @@ fn is_word_like(k: TokenKind) -> bool {
         k,
         TokenKind::Ident
             | TokenKind::IntLit
+            | TokenKind::FloatLit
             | TokenKind::StrLit
             | TokenKind::CharLit
             | TokenKind::KwMmio
@@ -475,6 +507,10 @@ fn is_word_like(k: TokenKind) -> bool {
             | TokenKind::KwAsm
             | TokenKind::KwStruct
             | TokenKind::KwEnum
+            | TokenKind::KwType
+            | TokenKind::KwStaticAssert
+            | TokenKind::KwDefer
+            | TokenKind::KwImpl
             | TokenKind::KwImport
     )
 }

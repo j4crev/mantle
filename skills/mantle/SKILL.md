@@ -14,12 +14,13 @@ mantle check <target>                     # millisecond lex/parse/type/MMIO/wait
 mantle build <target> --emit-ll --emit-ld # compile, link, audit ELF + .stack_sizes, print IR & link.ld
 mantle build <target> --format bin        # emit flat binary (.bin) or Intel HEX (--format hex)
 mantle run   <target>                     # build + boot in qemu-system-riscv64 (UART on stdout)
+mantle test  <target> [--filter <substr>] # build + run @test / @test(should_trap) functions in QEMU
 mantle svd   <chip.svd> -o regs.mantle    # generate Mantle `mmio` blocks from CMSIS-SVD XML
 ```
 
 `<target>` may be a `.mantle` file, a project directory containing `mantle.toml`, a `mantle.toml` path, or omitted (auto-loads `./mantle.toml`).
 
-Options: `--board riscv64-qemu-virt|aarch64-qemu-virt|arm-cortex-m4`, `--opt 0|2|z` (default `2`), `--format elf|bin|hex` (default `elf`), `--linker-script <path>`, `-o <path>`.
+Options: `--board riscv64-qemu-virt|riscv64-qemu-virt-fp|aarch64-qemu-virt|arm-cortex-m4|arm-cortex-m4f|arm-cortex-m4-qemu`, `--opt 0|2|z` (default `2`), `--format elf|bin|hex` (default `elf`), `--linker-script <path>`, `--link-obj <path>` (repeatable), `--filter <substr>`, `-o <path>`.
 
 ## 2. Core Mantle Patterns
 
@@ -134,6 +135,32 @@ fn demo(h: *Header, n: usize) -> u8 {
 }
 ```
 
+### Layout, Tagged Enums, `impl`, `@bitfield`, `defer`, Intrinsics, & FFI
+```rust
+const N: usize = 4 * 2;
+type Byte = u8;
+
+@align(64)
+struct Line { tag: u32, buf: [Byte; N] }
+static_assert(size_of(Line) == 64 && offset_of(Line, buf) == 4);
+
+@bitfield(u32)
+struct DmaCtrl { valid: bit 0, prio: bits 4..=7, len: bits 16..=31 }
+
+enum Rx { Empty, Byte(u8) }
+impl Line { fn tag(&self) -> u32 { return self.tag; } }
+
+extern "C" fn c_crc32(ptr: *const u8, len: usize) -> u32;
+
+fn work(d: *volatile DmaCtrl, ev: Rx) -> u32 {
+    defer dsb();                                  // runs in LIFO order on every exit path
+    let mut sum: u32 = 0;
+    for i in 0..=3 { sum +%= rotl(i as u32, 1); } // range for + bit intrinsics
+    let v: u32 = if d.valid { bswap(d.len) } else { 0 };
+    return sum + v + match ev { Rx::Empty => 0, Rx::Byte(b) => b as u32 };
+}
+```
+
 ## 3. Common Pitfalls (C & Rust Muscle Memory)
 
 Avoid these frequent first-try errors:
@@ -142,15 +169,17 @@ Avoid these frequent first-try errors:
 - **No reading `wo` registers or updating `wo` bitfields (`E0102` / `E0103`):** Write the full register value to a `wo` register; bitfield assignment requires RMW, which is illegal on `wo` hardware.
 - **`w1c` writes do NOT read-modify-write:** Writing `Irq.status.tx_done = true;` on a `w1c` register emits a direct volatile store of `1 << bit` so other latched interrupt bits aren't accidentally cleared.
 - **No `wait` on plain locals (`E0201`):** `wait <cond>;` statically requires `<cond>` to read an `mmio` register, an atomic, or a `*volatile`/`[]volatile` DMA pointer/slice (directly or via a helper function). Use `while` for ordinary non-hardware loops.
-- **DMA & linker symbols:** Use `*volatile T` / `*const volatile T` / `[]volatile T` (e.g. `(addr as *volatile u8)[0..64]`) for DMA descriptor rings and hardware buffers (never silently drops `volatile`), and `extern static __bss_start: u8;` + `&__bss_start as usize` for linker-script symbols.
+- **DMA & linker symbols:** Use `*volatile T` / `*const volatile T` / `[]volatile T` (e.g. `(addr as *volatile u8)[0..64]`) for DMA descriptor rings and hardware buffers (never silently drops `volatile`). Use `extern symbol __bss_start;` (evaluates directly to `usize`, cannot be dereferenced or mutated — `E0119`) for linker-script addresses, and reserve `extern static` for actual external C/assembly data variables.
 - **IRQ-shared `static mut` race checking (`E0601` / `E0603` / `E0604`):** Any `static mut` shared between `Main` and `@irq` (or between two distinct `@irq` handlers) must be guarded with `critical { ... }`, converted to an atomic (`AtomicBool`/`AtomicU8`–`AtomicU64`/`AtomicUsize` with `.load()`, `.store()`, `.swap()`, `.cas()`, `.add()`, `.sub()`, `.or()`, `.and()`), or opted out with `@allow(irq_race)`. Never put unbounded `wait` inside `critical` (`E0603`) or let `&mut SHARED` escape `critical` (`E0604`). On 32-bit `arm-cortex-m4`, `AtomicU64` is rejected (`E0605`).
 - **No `&mmio` (`E0114`) or returning `&local`/`local[..]` (`E0501`):** Raw pointers cannot alias MMIO registers, and stack references cannot be returned directly.
 - **Exhaustive `match` (`E0091` / `E0092`):** Every enum variant (or `_`) must be covered; duplicate/unreachable arms are compile errors.
 - **Named `asm(...)` syntax:** Use `asm("la sp, __stack_top; tail kmain", options(noreturn));` and `asm("csrr {v}, mstatus", v = out(reg) val);` (no `: : :` GCC colons).
 - **No non-`asm` code or `asm` operands inside `@naked` (`E0301`):** `@naked` functions may only contain operand-free `asm(...)` statements; put setup/logic in `kmain` and `tail kmain` from `_start`.
 - **`@entry` signature (`E0302`) & turnkey startup:** Must take zero parameters and return `-> !`. Write plain `@entry fn kmain() -> !` to let Mantle automatically emit `__mantle_reset` (sets `sp`, copies `.data` on Flash targets, zeroes `.bss`, jumps to `kmain`)—or combine `@entry @naked` for manual assembly boot. On Cortex-M (`arm-cortex-m4`, `arm-cortex-m4-qemu`), Mantle also generates `.vectors` at Flash origin from `@irq(vector = "systick" | "irq0" | N, priority = P)` (`E0306` rejects slots 0–1; `E0307` rejects duplicates).
-- **No implicit integer casts (`E0073`) & checked arithmetic:** `u8`, `u16`, `u32`, `u64`, `usize`, and signed types never implicitly widen or narrow (use explicit `as`). Standard `+`, `-`, `*`, `/`, `%` always trap via `@llvm.trap()` on overflow or divide-by-zero; use `+%`/`-%`/`*%` (`+%=`/`-%=`/`*%=`) for intentional wrap-around (like timer deltas) and `+|`/`-|`/`*|` (`+|=`/`-|=`/`*|=`) for saturating math.
+- **No implicit integer casts (`E0073`) & checked arithmetic/indexing/shifts:** `u8`, `u16`, `u32`, `u64`, `usize`, and signed types never implicitly widen or narrow (use explicit `as`). Standard `+`, `-`, `*`, `/`, `%`, `<<`, `>>`, and array/slice indexing (`arr[i]`, `s[i]`, `s[lo..hi]`) trap via `@llvm.trap()` on overflow, divide-by-zero, out-of-range shifts (`E0503` for constants), or out-of-bounds indices (`E0502` for constants); raw pointer indexing (`ptr[i]`) remains unchecked. Use `+%`/`-%`/`*%` (`+%=`/`-%=`/`*%=`) for intentional wrap-around (like timer deltas) and `+|`/`-|`/`*|` (`+|=`/`-|=`/`*|=`) for saturating math.
 - **Effect propagation (`E0303`):** `@irq_safe` implies `@no_fp` + `@no_alloc`. An `@irq_safe` caller can only call `@irq_safe` callees; a `@no_fp` caller can only call `@no_fp` callees.
 - **Recursion rejected by default (`E0401`):** Direct and mutual recursion fail the static stack-bound check unless opted out with `@allow(recursion)` or bounded `@allow(recursion; max_depth = N)`. Multiple `@allow(...)` attributes can be stacked on one function.
 - **Stack budget failures (preemptive):** Large stack arrays (e.g. `[u8; 4096]`) count directly against `[memory].stack` via LLVM's `.stack_sizes` section, and `@irq` handlers are added **preemptively** on top of `main` (`main_worst + sum over distinct @irq(priority = N) levels of max(hw_frame + irq_worst)`, including `36 B` hardware exception stacking on `arm-cortex-m4`). Either reduce frame sizes or raise `stack = "..."` in `mantle.toml`.
-- **Debugging, testing & formatting:** Run `mantle size <target>` for Flash/RAM section totals and a call-graph `.stack_sizes` tree, `mantle test <target>` to run `@test` functions (with `assert(cond)` / `assert_eq(a, b)`) headlessly in QEMU, `mantle fmt [--check] <paths...>` to format `.mantle` source files, `mantle lsp` for editor diagnostics/hover/go-to-def, `mantle build -g <target>` for DWARF debug info, `mantle run --gdb <target>` to pause QEMU for GDB on `tcp::1234`, and `mantle build <target> --emit-ll --emit-ld` to inspect LLVM IR and `link.ld`.
+- **Hardware FP (`E0304`) & 32-bit 64-bit div (`E0608`):** `f32`/`f64` require a hardware-FPU board (`riscv64-qemu-virt-fp`, `aarch64-qemu-virt`, or `arm-cortex-m4f` for `f32` only) and are forbidden inside `@no_fp`/`@irq`/`@irq_safe` (`E0304`). On 32-bit targets, `u64`/`i64` `/` and `%` are rejected (`E0608`) to avoid hidden `__aeabi_uldivmod` libcalls.
+- **Warnings (`W0001`/`W0002`/`W0003`):** Prefix intentionally unused local variables with `_` to silence `W0001`; avoid `|=`/`&=` on `w1c` MMIO registers (`W0002`)—assign a bitmask with `=` or write the specific bitfield; `W0003` flags `extern symbol` names that aren't in Mantle's auto-generated `link.ld` (pass `--linker-script` or `--link-obj` if defined externally).
+- **Debugging, testing & formatting:** Run `mantle size <target>` for Flash/RAM section totals and a call-graph `.stack_sizes` tree, `mantle test <target> [--filter <substr>]` to run `@test` and `@test(should_trap)` functions (with `assert(cond)` / `assert_eq(a, b)`) headlessly in QEMU, `mantle fmt [--check] <paths...>` to format `.mantle` source files, `mantle lsp` for editor diagnostics/hover/go-to-def, `mantle build -g <target>` for DWARF debug info, `mantle run --gdb <target>` to pause QEMU for GDB on `tcp::1234`, and `mantle build <target> --emit-ll --emit-ld` to inspect LLVM IR and `link.ld`.

@@ -66,6 +66,8 @@ pub enum Ty {
     I32,
     I64,
     Isize,
+    F32,
+    F64,
     Bool,
     Atomic(AtomicKind),
     Unit,
@@ -88,6 +90,8 @@ pub enum Ty {
     Enum(usize),
     /// Untyped integer literal prior to contextual coercion.
     IntLit,
+    /// Untyped floating-point literal prior to contextual coercion.
+    FloatLit,
     /// Sentinel type for a singleton MMIO block name (e.g. `Power`).
     MmioBlock(usize),
     /// First-class handle type for a reusable MMIO layout (e.g. `u: Uart`).
@@ -145,6 +149,10 @@ impl Ty {
         matches!(self, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::Isize)
     }
 
+    pub fn is_float(&self) -> bool {
+        matches!(self, Ty::F32 | Ty::F64 | Ty::FloatLit)
+    }
+
     pub fn int_bits_for(&self, ptr_bits: u8) -> Option<u32> {
         Some(match self {
             Ty::U8 | Ty::I8 => 8,
@@ -176,6 +184,8 @@ impl Ty {
             Ty::I32 => "i32".into(),
             Ty::I64 => "i64".into(),
             Ty::Isize => "isize".into(),
+            Ty::F32 => "f32".into(),
+            Ty::F64 => "f64".into(),
             Ty::Bool => "bool".into(),
             Ty::Atomic(ak) => ak.display().into(),
             Ty::Unit => "()".into(),
@@ -204,6 +214,7 @@ impl Ty {
             Ty::Struct(id) => format!("struct#{id}"),
             Ty::Enum(id) => format!("enum#{id}"),
             Ty::IntLit => "{integer}".into(),
+            Ty::FloatLit => "{float}".into(),
             Ty::MmioBlock(_) => "{mmio}".into(),
             Ty::MmioHandle(id) => format!("mmio#{id}"),
             Ty::MmioRegRef { .. } | Ty::MmioElemRef { .. } => "{mmio_reg}".into(),
@@ -221,11 +232,13 @@ pub struct Effects {
     pub no_alloc: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct FnEffects {
     pub is_entry: bool,
     pub is_naked: bool,
+    pub is_extern: bool,
     pub is_test: bool,
+    pub test_should_trap: bool,
     pub is_irq: bool,
     pub irq_priority: u32,
     pub irq_vector: Option<u32>,
@@ -289,10 +302,37 @@ pub struct FnSig {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BitIntrinsicOp {
+    Clz,
+    Ctz,
+    Popcnt,
+    Bswap,
+    Bitrev,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RotIntrinsicOp {
+    Rotl,
+    Rotr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarrierIntrinsicOp {
+    Fence,
+    Dmb,
+    Dsb,
+    Isb,
+}
+
 #[derive(Debug, Clone)]
 pub struct ResolvedStruct {
     pub name: SymbolId,
     pub packed: bool,
+    pub align: Option<u64>,
+    pub tail_pad: u64,
+    pub bitfield_width: Option<RegWidth>,
+    pub bitfields: HashMap<SymbolId, ResolvedBitfield>,
     pub fields: Vec<(SymbolId, Ty)>,
     pub field_index: HashMap<SymbolId, usize>,
 }
@@ -301,12 +341,25 @@ pub struct ResolvedStruct {
 pub struct ResolvedEnum {
     pub name: SymbolId,
     pub backing_ty: Ty,
+    pub is_tagged: bool,
+    pub payload_size: u64,
+    pub payload_align: u64,
     pub variants: HashMap<SymbolId, u128>,
+    pub variant_payloads: HashMap<SymbolId, Ty>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MethodReceiver {
+    None,
+    Value,
+    RefConst,
+    RefMut,
 }
 
 #[derive(Debug, Clone)]
 pub enum ConstValue {
     Int(u128, Ty),
+    Float(f64, Ty),
     Bool(bool),
     Str(Vec<u8>),
     Struct {
@@ -328,6 +381,7 @@ impl ConstValue {
     pub fn is_zero(&self) -> bool {
         match self {
             ConstValue::Int(v, _) => *v == 0,
+            ConstValue::Float(v, _) => *v == 0.0 && v.is_sign_positive(),
             ConstValue::Bool(b) => !*b,
             ConstValue::Str(_) => false,
             ConstValue::Struct { fields, .. } => fields.iter().all(ConstValue::is_zero),
@@ -349,6 +403,7 @@ pub struct ResolvedStatic {
     pub ty: Ty,
     pub init: Option<ConstValue>,
     pub section: Option<String>,
+    pub align: Option<u64>,
     pub is_no_mangle: bool,
     pub span: Span,
 }
@@ -413,6 +468,7 @@ pub enum ResolvedPattern {
 #[derive(Debug, Clone)]
 pub struct ResolvedMatchArm {
     pub patterns: Vec<ResolvedPattern>,
+    pub binding: Option<(SymbolId, Ty)>,
 }
 
 #[derive(Debug, Clone)]
@@ -473,6 +529,16 @@ pub enum ExprResolution {
         enum_idx: usize,
         value: u128,
     },
+    TaggedEnumInit {
+        enum_idx: usize,
+        tag: u128,
+        payload_ty: Ty,
+    },
+    ImplMethodCall {
+        fn_id: usize,
+        receiver_place: Option<ResolvedPlace>,
+        take_addr: bool,
+    },
     StructField {
         struct_idx: usize,
         field_idx: usize,
@@ -481,6 +547,22 @@ pub enum ExprResolution {
         struct_idx: usize,
         field_idx: usize,
     },
+    StructBitfieldRead {
+        struct_idx: usize,
+        width: RegWidth,
+        lo: u8,
+        hi: u8,
+        is_single_bit: bool,
+        deref: bool,
+    },
+    BitfieldLit {
+        struct_idx: usize,
+        width: RegWidth,
+        is_raw: bool,
+    },
+    BitIntrinsic(BitIntrinsicOp),
+    RotIntrinsic(RotIntrinsicOp),
+    Barrier(BarrierIntrinsicOp),
     AddrOf(ResolvedPlace),
     Slice {
         base_place: Option<ResolvedPlace>,
@@ -496,6 +578,7 @@ pub enum ExprResolution {
     },
     Assert,
     AssertEq,
+    ExternSymbol(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -513,16 +596,37 @@ pub enum AssignTarget {
         hi: u8,
         is_single_bit: bool,
     },
+    StructBitfield {
+        place: ResolvedPlace,
+        width: RegWidth,
+        lo: u8,
+        hi: u8,
+        is_single_bit: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedExternSymbol {
+    pub id: usize,
+    pub module: ModuleId,
+    pub name: SymbolId,
+    pub link_name: String,
+    pub name_span: Span,
+    pub span: Span,
 }
 
 #[derive(Debug)]
 pub struct CheckedProgram {
+    pub ptr_bits: u8,
     pub mmio_blocks: Vec<ResolvedMmio>,
     pub structs: Vec<ResolvedStruct>,
     pub enums: Vec<ResolvedEnum>,
     pub statics: Vec<ResolvedStatic>,
+    pub extern_symbols: Vec<ResolvedExternSymbol>,
     pub fn_sigs: Vec<FnSig>,
     pub item_fn_ids: HashMap<usize, usize>,
+    pub item_impl_fn_ids: HashMap<(usize, usize), usize>,
+    pub impl_methods: HashMap<(usize, SymbolId), usize>,
     pub call_targets: HashMap<ExprId, usize>,
     pub entry_fn: Option<usize>,
     pub expr_types: Vec<Ty>,
@@ -530,10 +634,12 @@ pub struct CheckedProgram {
     pub assign_targets: HashMap<StmtId, AssignTarget>,
     pub match_stmts: HashMap<StmtId, ResolvedMatch>,
     pub match_exprs: HashMap<ExprId, ResolvedMatch>,
+    pub for_range_tys: HashMap<StmtId, Ty>,
     pub resolved_asms: HashMap<StmtId, ResolvedAsm>,
     pub static_reads: HashMap<usize, HashSet<usize>>,
     pub static_writes: HashMap<usize, HashSet<usize>>,
     pub call_graph: HashMap<usize, Vec<(usize, Span)>>,
+    pub has_fpu: bool,
 }
 
 pub fn check(
@@ -542,10 +648,33 @@ pub fn check(
     ptr_bits: u8,
     diags: &mut Diagnostics,
 ) -> CheckedProgram {
+    check_with_target(ast, interner, ptr_bits, false, diags)
+}
+
+pub fn check_with_target(
+    ast: &Ast,
+    interner: &Interner,
+    ptr_bits: u8,
+    has_fpu: bool,
+    diags: &mut Diagnostics,
+) -> CheckedProgram {
+    check_with_options(ast, interner, ptr_bits, has_fpu, None, diags)
+}
+
+pub fn check_with_options(
+    ast: &Ast,
+    interner: &Interner,
+    ptr_bits: u8,
+    has_fpu: bool,
+    builtin_linker_symbols: Option<&[&str]>,
+    diags: &mut Diagnostics,
+) -> CheckedProgram {
     let mut checker = Checker {
         ast,
         interner,
         ptr_bits,
+        has_fpu,
+        builtin_linker_symbols,
         diags,
         mmio_blocks: Vec::new(),
         mmio_by_mod: HashMap::new(),
@@ -555,11 +684,23 @@ pub fn check(
         enum_by_mod: HashMap::new(),
         statics: Vec::new(),
         static_by_mod: HashMap::new(),
+        extern_symbols: Vec::new(),
+        extern_symbol_by_mod: HashMap::new(),
         fn_sigs: Vec::new(),
         fn_by_mod: HashMap::new(),
         item_fn_ids: HashMap::new(),
+        item_impl_fn_ids: HashMap::new(),
+        impl_methods: HashMap::new(),
+        method_receivers: HashMap::new(),
+        current_impl_struct: None,
         call_targets: HashMap::new(),
         consts_by_mod: HashMap::new(),
+        const_decls_by_mod: HashMap::new(),
+        const_visiting: HashSet::new(),
+        type_alias_decls: HashMap::new(),
+        type_aliases: HashMap::new(),
+        type_alias_visiting: HashSet::new(),
+        struct_layout_visiting: HashSet::new(),
         entry_fn: None,
         expr_types: vec![Ty::Error; ast.exprs.len()],
         expr_res: vec![ExprResolution::None; ast.exprs.len()],
@@ -567,6 +708,7 @@ pub fn check(
         assign_targets: HashMap::new(),
         match_stmts: HashMap::new(),
         match_exprs: HashMap::new(),
+        for_range_tys: HashMap::new(),
         resolved_asms: HashMap::new(),
         static_reads: HashMap::new(),
         static_writes: HashMap::new(),
@@ -582,6 +724,7 @@ pub fn check(
         current_ret_ty: Ty::Unit,
         loop_depth: 0,
         critical_depth: 0,
+        defer_depth: 0,
     };
 
     checker.collect_items();
@@ -591,12 +734,16 @@ pub fn check(
     checker.check_irq_shared_state();
 
     CheckedProgram {
+        ptr_bits: checker.ptr_bits,
         mmio_blocks: checker.mmio_blocks,
         structs: checker.structs,
         enums: checker.enums,
         statics: checker.statics,
+        extern_symbols: checker.extern_symbols,
         fn_sigs: checker.fn_sigs,
         item_fn_ids: checker.item_fn_ids,
+        item_impl_fn_ids: checker.item_impl_fn_ids,
+        impl_methods: checker.impl_methods,
         call_targets: checker.call_targets,
         entry_fn: checker.entry_fn,
         expr_types: checker.expr_types,
@@ -604,17 +751,23 @@ pub fn check(
         assign_targets: checker.assign_targets,
         match_stmts: checker.match_stmts,
         match_exprs: checker.match_exprs,
+        for_range_tys: checker.for_range_tys,
         resolved_asms: checker.resolved_asms,
         static_reads: checker.static_reads,
         static_writes: checker.static_writes,
         call_graph: checker.call_graph,
+        has_fpu: checker.has_fpu,
     }
 }
 
+#[derive(Clone)]
 struct VarInfo {
     ty: Ty,
     mutable: bool,
     decl_critical_depth: usize,
+    decl_span: Span,
+    used: bool,
+    warn_unused: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -629,6 +782,8 @@ struct Checker<'a> {
     ast: &'a Ast,
     interner: &'a Interner,
     ptr_bits: u8,
+    has_fpu: bool,
+    builtin_linker_symbols: Option<&'a [&'a str]>,
     diags: &'a mut Diagnostics,
     mmio_blocks: Vec<ResolvedMmio>,
     mmio_by_mod: HashMap<(ModuleId, SymbolId), usize>,
@@ -638,11 +793,23 @@ struct Checker<'a> {
     enum_by_mod: HashMap<(ModuleId, SymbolId), usize>,
     statics: Vec<ResolvedStatic>,
     static_by_mod: HashMap<(ModuleId, SymbolId), usize>,
+    extern_symbols: Vec<ResolvedExternSymbol>,
+    extern_symbol_by_mod: HashMap<(ModuleId, SymbolId), usize>,
     fn_sigs: Vec<FnSig>,
     fn_by_mod: HashMap<(ModuleId, SymbolId), usize>,
     item_fn_ids: HashMap<usize, usize>,
+    item_impl_fn_ids: HashMap<(usize, usize), usize>,
+    impl_methods: HashMap<(usize, SymbolId), usize>,
+    method_receivers: HashMap<usize, MethodReceiver>,
+    current_impl_struct: Option<usize>,
     call_targets: HashMap<ExprId, usize>,
     consts_by_mod: HashMap<(ModuleId, SymbolId), (Ty, u128)>,
+    const_decls_by_mod: HashMap<(ModuleId, SymbolId), usize>,
+    const_visiting: HashSet<(ModuleId, SymbolId)>,
+    type_alias_decls: HashMap<(ModuleId, SymbolId), (TypeId, Span)>,
+    type_aliases: HashMap<(ModuleId, SymbolId), Ty>,
+    type_alias_visiting: HashSet<(ModuleId, SymbolId)>,
+    struct_layout_visiting: HashSet<usize>,
     entry_fn: Option<usize>,
     expr_types: Vec<Ty>,
     expr_res: Vec<ExprResolution>,
@@ -650,6 +817,7 @@ struct Checker<'a> {
     assign_targets: HashMap<StmtId, AssignTarget>,
     match_stmts: HashMap<StmtId, ResolvedMatch>,
     match_exprs: HashMap<ExprId, ResolvedMatch>,
+    for_range_tys: HashMap<StmtId, Ty>,
     resolved_asms: HashMap<StmtId, ResolvedAsm>,
     static_reads: HashMap<usize, HashSet<usize>>,
     static_writes: HashMap<usize, HashSet<usize>>,
@@ -665,6 +833,7 @@ struct Checker<'a> {
     current_ret_ty: Ty,
     loop_depth: usize,
     critical_depth: usize,
+    defer_depth: usize,
 }
 
 impl<'a> Checker<'a> {
@@ -715,16 +884,166 @@ impl<'a> Checker<'a> {
         None
     }
 
-    fn lookup_const(&self, target_mod: Option<ModuleId>, sym: SymbolId) -> Option<(Ty, u128)> {
-        if let Some(m) = target_mod {
-            return self.consts_by_mod.get(&(m, sym)).cloned();
-        }
-        for m in self.visible_modules() {
+    fn lookup_const(&mut self, target_mod: Option<ModuleId>, sym: SymbolId) -> Option<(Ty, u128)> {
+        let mods = match target_mod {
+            Some(m) => vec![m],
+            None => self.visible_modules(),
+        };
+        for m in mods {
             if let Some(v) = self.consts_by_mod.get(&(m, sym)) {
                 return Some(v.clone());
             }
+            if let Some(&item_idx) = self.const_decls_by_mod.get(&(m, sym)) {
+                if !self.const_visiting.insert((m, sym)) {
+                    let span = match &self.ast.items[item_idx] {
+                        Item::Const(c) => c.span,
+                        _ => Span::default(),
+                    };
+                    self.diags.error(
+                        "E0042",
+                        span,
+                        format!(
+                            "cyclic constant definition '{}'",
+                            self.interner.resolve(sym)
+                        ),
+                    );
+                    return None;
+                }
+                let prev_mod = self.current_mod;
+                self.current_mod = m;
+                if let Item::Const(c) = &self.ast.items[item_idx] {
+                    self.collect_const(m, c);
+                }
+                self.current_mod = prev_mod;
+                self.const_visiting.remove(&(m, sym));
+                return self.consts_by_mod.get(&(m, sym)).cloned();
+            }
         }
         None
+    }
+
+    fn lookup_type_alias(&mut self, target_mod: Option<ModuleId>, sym: SymbolId) -> Option<Ty> {
+        let mods = match target_mod {
+            Some(m) => vec![m],
+            None => self.visible_modules(),
+        };
+        for m in mods {
+            if let Some(t) = self.type_aliases.get(&(m, sym)) {
+                return Some(t.clone());
+            }
+            if let Some(&(ty_id, span)) = self.type_alias_decls.get(&(m, sym)) {
+                if !self.type_alias_visiting.insert((m, sym)) {
+                    self.diags.error(
+                        "E0038",
+                        span,
+                        format!("cyclic type alias '{}'", self.interner.resolve(sym)),
+                    );
+                    self.type_aliases.insert((m, sym), Ty::Error);
+                    return Some(Ty::Error);
+                }
+                let prev_mod = self.current_mod;
+                self.current_mod = m;
+                let resolved = self.resolve_type(ty_id);
+                self.current_mod = prev_mod;
+                self.type_alias_visiting.remove(&(m, sym));
+                self.type_aliases.insert((m, sym), resolved.clone());
+                return Some(resolved);
+            }
+        }
+        None
+    }
+
+    fn layout_of(&mut self, ty: &Ty, span: Span) -> (u64, u64) {
+        let ptr_bytes = (self.ptr_bits / 8) as u64;
+        match ty {
+            Ty::Unit | Ty::Never | Ty::Error | Ty::IntLit => (0, 1),
+            Ty::Bool | Ty::U8 | Ty::I8 | Ty::Atomic(AtomicKind::Bool | AtomicKind::U8) => (1, 1),
+            Ty::U16 | Ty::I16 | Ty::Atomic(AtomicKind::U16) => (2, 2),
+            Ty::U32 | Ty::I32 | Ty::F32 | Ty::Atomic(AtomicKind::U32) => (4, 4),
+            Ty::U64 | Ty::I64 | Ty::F64 | Ty::FloatLit | Ty::Atomic(AtomicKind::U64) => (8, 8),
+            Ty::Usize
+            | Ty::Isize
+            | Ty::Ptr { .. }
+            | Ty::MmioHandle(_)
+            | Ty::Atomic(AtomicKind::Usize) => (ptr_bytes, ptr_bytes),
+            Ty::Slice { .. } => (ptr_bytes * 2, ptr_bytes),
+            Ty::Enum(idx) => {
+                let backing = self.enums[*idx].backing_ty.clone();
+                let (tag_sz, tag_al) = self.layout_of(&backing, span);
+                if !self.enums[*idx].is_tagged {
+                    return (tag_sz, tag_al);
+                }
+                let p_sz = self.enums[*idx].payload_size;
+                let p_al = self.enums[*idx].payload_align;
+                let total_al = tag_al.max(p_al);
+                let p_off = align_up(tag_sz, p_al);
+                (align_up(p_off.saturating_add(p_sz), total_al), total_al)
+            }
+            Ty::Array { elem, len } => {
+                let (es, ea) = self.layout_of(elem, span);
+                (es.saturating_mul(*len), ea)
+            }
+            Ty::Struct(idx) => {
+                if !self.struct_layout_visiting.insert(*idx) {
+                    self.diags.error(
+                        "E0038",
+                        span,
+                        format!(
+                            "recursive struct '{}' has infinite size",
+                            self.interner.resolve(self.structs[*idx].name)
+                        ),
+                    );
+                    return (0, 1);
+                }
+                let packed = self.structs[*idx].packed;
+                let forced_align = self.structs[*idx].align.unwrap_or(1);
+                let fields: Vec<Ty> = self.structs[*idx]
+                    .fields
+                    .iter()
+                    .map(|(_, t)| t.clone())
+                    .collect();
+                let mut offset = 0u64;
+                let mut max_align = if packed { 1 } else { forced_align.max(1) };
+                for ft in &fields {
+                    let (fs, fa) = self.layout_of(ft, span);
+                    if !packed {
+                        max_align = max_align.max(fa);
+                        offset = align_up(offset, fa);
+                    }
+                    offset = offset.saturating_add(fs);
+                }
+                let size = if packed {
+                    offset
+                } else {
+                    align_up(offset, max_align)
+                };
+                self.struct_layout_visiting.remove(idx);
+                (size, max_align)
+            }
+            _ => (0, 1),
+        }
+    }
+
+    fn field_offset_of(&mut self, struct_idx: usize, field_idx: usize, span: Span) -> u64 {
+        let packed = self.structs[struct_idx].packed;
+        let fields: Vec<Ty> = self.structs[struct_idx]
+            .fields
+            .iter()
+            .take(field_idx + 1)
+            .map(|(_, t)| t.clone())
+            .collect();
+        let mut offset = 0u64;
+        for (i, ft) in fields.iter().enumerate() {
+            let (fs, fa) = self.layout_of(ft, span);
+            if !packed {
+                offset = align_up(offset, fa);
+            }
+            if i == field_idx {
+                return offset;
+            }
+            offset = offset.saturating_add(fs);
+        }
+        offset
     }
 
     fn lookup_struct(&self, target_mod: Option<ModuleId>, sym: SymbolId) -> Option<usize> {
@@ -775,6 +1094,18 @@ impl<'a> Checker<'a> {
         None
     }
 
+    fn lookup_extern_symbol(&self, target_mod: Option<ModuleId>, sym: SymbolId) -> Option<usize> {
+        if let Some(m) = target_mod {
+            return self.extern_symbol_by_mod.get(&(m, sym)).copied();
+        }
+        for m in self.visible_modules() {
+            if let Some(&idx) = self.extern_symbol_by_mod.get(&(m, sym)) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
     fn record_static_read(&mut self, static_id: usize, span: Span) {
         if let Some(fid) = self.current_fn {
             self.static_reads.entry(fid).or_default().insert(static_id);
@@ -817,6 +1148,8 @@ impl<'a> Checker<'a> {
                 Item::Struct(s) => {
                     if self.struct_by_mod.contains_key(&(m, s.name))
                         || self.enum_by_mod.contains_key(&(m, s.name))
+                        || self.mmio_by_mod.contains_key(&(m, s.name))
+                        || self.type_alias_decls.contains_key(&(m, s.name))
                     {
                         self.diags.error(
                             "E0033",
@@ -826,10 +1159,42 @@ impl<'a> Checker<'a> {
                     } else {
                         let idx = self.structs.len();
                         let packed = s.attrs.iter().any(|a| matches!(a.kind, AttrKind::Packed));
+                        let mut forced_align: Option<u64> = None;
+                        let mut bitfield_width: Option<RegWidth> = None;
+                        for a in &s.attrs {
+                            match a.kind {
+                                AttrKind::Packed | AttrKind::ReprC => {}
+                                AttrKind::Align(al) => {
+                                    forced_align =
+                                        Some(forced_align.map_or(al, |prev| prev.max(al)));
+                                }
+                                AttrKind::Bitfield(w) => {
+                                    bitfield_width = Some(w);
+                                }
+                                _ => {
+                                    self.diags.error(
+                                        "E0014",
+                                        a.span,
+                                        "only '@packed', '@repr(C)', '@align(N)', and '@bitfield(T)' are supported on 'struct' declarations",
+                                    );
+                                }
+                            }
+                        }
+                        if packed && forced_align.is_some_and(|a| a > 1) {
+                            self.diags.error(
+                                "E0014",
+                                s.name_span,
+                                "'@packed' cannot be combined with '@align(N)' where N > 1",
+                            );
+                        }
                         self.struct_by_mod.insert((m, s.name), idx);
                         self.structs.push(ResolvedStruct {
                             name: s.name,
                             packed,
+                            align: forced_align,
+                            tail_pad: 0,
+                            bitfield_width,
+                            bitfields: HashMap::new(),
                             fields: Vec::new(),
                             field_index: HashMap::new(),
                         });
@@ -839,6 +1204,7 @@ impl<'a> Checker<'a> {
                     if self.struct_by_mod.contains_key(&(m, e.name))
                         || self.enum_by_mod.contains_key(&(m, e.name))
                         || self.mmio_by_mod.contains_key(&(m, e.name))
+                        || self.type_alias_decls.contains_key(&(m, e.name))
                     {
                         self.diags.error(
                             "E0033",
@@ -851,14 +1217,34 @@ impl<'a> Checker<'a> {
                         self.enums.push(ResolvedEnum {
                             name: e.name,
                             backing_ty: Ty::U8,
+                            is_tagged: false,
+                            payload_size: 0,
+                            payload_align: 1,
                             variants: HashMap::new(),
+                            variant_payloads: HashMap::new(),
                         });
+                    }
+                }
+                Item::TypeAlias(ta) => {
+                    if self.struct_by_mod.contains_key(&(m, ta.name))
+                        || self.enum_by_mod.contains_key(&(m, ta.name))
+                        || self.mmio_by_mod.contains_key(&(m, ta.name))
+                        || self.type_alias_decls.contains_key(&(m, ta.name))
+                    {
+                        self.diags.error(
+                            "E0033",
+                            ta.name_span,
+                            format!("duplicate type '{}'", self.interner.resolve(ta.name)),
+                        );
+                    } else {
+                        self.type_alias_decls.insert((m, ta.name), (ta.ty, ta.span));
                     }
                 }
                 Item::Mmio(mm) => {
                     if self.mmio_by_mod.contains_key(&(m, mm.name))
                         || self.struct_by_mod.contains_key(&(m, mm.name))
                         || self.enum_by_mod.contains_key(&(m, mm.name))
+                        || self.type_alias_decls.contains_key(&(m, mm.name))
                     {
                         self.diags.error(
                             "E0100",
@@ -870,7 +1256,7 @@ impl<'a> Checker<'a> {
                         self.mmio_by_mod.insert((m, mm.name), idx);
                         self.mmio_blocks.push(ResolvedMmio {
                             name: mm.name,
-                            base_addr: mm.base_addr,
+                            base_addr: mm.base_addr.map(|_| 0),
                             max_align: 1,
                             max_end_offset: 0,
                             regs: Vec::new(),
@@ -878,15 +1264,21 @@ impl<'a> Checker<'a> {
                         });
                     }
                 }
+                Item::Const(c) => {
+                    self.const_decls_by_mod.insert((m, c.name), item_idx);
+                }
                 _ => {}
             }
         }
 
-        // Pass 2a: resolve struct fields, enum variants, and mmio layouts first so consts/fns see full MMIO alignment.
+        // Pass 2a: resolve type aliases, struct fields, enum variants, and mmio layouts first.
         for (item_idx, item) in self.ast.items.iter().enumerate() {
             let m = self.item_mod(item_idx);
             self.current_mod = m;
             match item {
+                Item::TypeAlias(ta) => {
+                    let _ = self.lookup_type_alias(Some(m), ta.name);
+                }
                 Item::Struct(s) => self.collect_struct(m, s),
                 Item::Enum(e) => self.collect_enum(m, e),
                 Item::Mmio(mm) => self.collect_mmio(m, mm),
@@ -894,31 +1286,172 @@ impl<'a> Checker<'a> {
             }
         }
 
-        // Pass 2b: resolve consts and fn signatures (can now reference MMIO types and consts).
+        // Compute tagged enum payload sizes/alignments now that all struct fields & enum payloads are resolved.
+        for idx in 0..self.enums.len() {
+            if self.enums[idx].is_tagged {
+                let payloads: Vec<Ty> =
+                    self.enums[idx].variant_payloads.values().cloned().collect();
+                let mut max_sz = 1u64;
+                let mut max_al = 1u64;
+                for pt in &payloads {
+                    let (sz, al) = self.layout_of(pt, Span::default());
+                    max_sz = max_sz.max(sz);
+                    max_al = max_al.max(al);
+                }
+                self.enums[idx].payload_size = max_sz;
+                self.enums[idx].payload_align = max_al;
+            }
+        }
+
+        // Compute tail padding for `@align(N)` structs now that all struct fields are resolved.
+        for idx in 0..self.structs.len() {
+            if !self.structs[idx].packed
+                && let Some(forced) = self.structs[idx].align
+            {
+                let fields: Vec<Ty> = self.structs[idx]
+                    .fields
+                    .iter()
+                    .map(|(_, t)| t.clone())
+                    .collect();
+                let mut offset = 0u64;
+                let mut nat_align = 1u64;
+                for ft in &fields {
+                    let (fs, fa) = self.layout_of(ft, Span::default());
+                    nat_align = nat_align.max(fa);
+                    offset = align_up(offset, fa).saturating_add(fs);
+                }
+                let nat_size = align_up(offset, nat_align);
+                let final_align = nat_align.max(forced);
+                let final_size = align_up(offset, final_align);
+                self.structs[idx].tail_pad = final_size.saturating_sub(nat_size);
+            }
+        }
+
+        // Pass 2b: resolve remaining consts and fn signatures (can now reference MMIO types, layout queries, and consts).
         for (item_idx, item) in self.ast.items.iter().enumerate() {
             let m = self.item_mod(item_idx);
             self.current_mod = m;
             match item {
-                Item::Const(c) => self.collect_const(m, c),
+                Item::Const(c) => {
+                    if !self.consts_by_mod.contains_key(&(m, c.name)) {
+                        self.collect_const(m, c);
+                    }
+                }
                 Item::Fn(f) => self.collect_fn(item_idx, m, f),
+                Item::Impl(imp) => self.collect_impl(item_idx, m, imp),
                 _ => {}
             }
         }
 
-        // Pass 3: resolve static globals (after structs, enums, and consts are ready).
+        // Pass 3: resolve static globals, extern linker symbols, and evaluate top-level static_asserts.
         for (item_idx, item) in self.ast.items.iter().enumerate() {
-            if let Item::Static(st) = item {
-                let m = self.item_mod(item_idx);
-                self.current_mod = m;
-                self.collect_static(m, st);
+            let m = self.item_mod(item_idx);
+            self.current_mod = m;
+            match item {
+                Item::Static(st) => self.collect_static(m, st),
+                Item::ExternSymbol(es) => self.collect_extern_symbol(m, es),
+                Item::StaticAssert(sa) => {
+                    self.check_static_assert(sa.cond, sa.message.as_deref(), sa.span);
+                }
+                _ => {}
             }
         }
+    }
+
+    fn collect_extern_symbol(&mut self, mod_id: ModuleId, es: &ExternSymbolDecl) {
+        let name_str = self.interner.resolve(es.name).to_owned();
+        if self.extern_symbol_by_mod.contains_key(&(mod_id, es.name))
+            || self.static_by_mod.contains_key(&(mod_id, es.name))
+            || self.consts_by_mod.contains_key(&(mod_id, es.name))
+        {
+            self.diags.error(
+                "E0030",
+                es.name_span,
+                format!("duplicate symbol/value definition '{name_str}'"),
+            );
+            return;
+        }
+        if let Some(known) = self.builtin_linker_symbols
+            && !known.contains(&name_str.as_str())
+        {
+            self.diags.warning(
+                "W0003",
+                es.name_span,
+                format!(
+                    "extern symbol '{name_str}' is not one of Mantle's auto-generated linker symbols ({}); pass '--linker-script' or '--link-obj' if defined externally",
+                    known.join(", ")
+                ),
+            );
+        }
+        let id = self.extern_symbols.len();
+        self.extern_symbol_by_mod.insert((mod_id, es.name), id);
+        self.extern_symbols.push(ResolvedExternSymbol {
+            id,
+            module: mod_id,
+            name: es.name,
+            link_name: name_str,
+            name_span: es.name_span,
+            span: es.span,
+        });
     }
 
     fn collect_struct(&mut self, m: ModuleId, s: &StructDecl) {
         let Some(&idx) = self.struct_by_mod.get(&(m, s.name)) else {
             return;
         };
+        if let Some(bw) = self.structs[idx].bitfield_width {
+            let width_bits = bw.bits();
+            let mut bitfields = HashMap::new();
+            for bf in &s.bitfields {
+                if self.interner.resolve(bf.name) == "raw" {
+                    self.diags.error(
+                        "E0034",
+                        bf.name_span,
+                        "bitfield name 'raw' is reserved for the underlying integer value",
+                    );
+                    continue;
+                }
+                if bitfields.contains_key(&bf.name) {
+                    self.diags.error(
+                        "E0108",
+                        bf.name_span,
+                        format!(
+                            "duplicate bitfield '{}' in struct '{}'",
+                            self.interner.resolve(bf.name),
+                            self.interner.resolve(s.name)
+                        ),
+                    );
+                    continue;
+                }
+                if bf.lo > bf.hi || bf.hi >= width_bits {
+                    self.diags.error(
+                        "E0109",
+                        bf.span,
+                        format!(
+                            "bitfield '{}' range {}..={} is out of bounds for {}-bit bitfield struct '{}'",
+                            self.interner.resolve(bf.name),
+                            bf.lo,
+                            bf.hi,
+                            width_bits,
+                            self.interner.resolve(s.name)
+                        ),
+                    );
+                    continue;
+                }
+                bitfields.insert(
+                    bf.name,
+                    ResolvedBitfield {
+                        lo: bf.lo,
+                        hi: bf.hi,
+                        is_single_bit: bf.is_single_bit,
+                    },
+                );
+            }
+            self.structs[idx].bitfields = bitfields;
+            self.structs[idx].fields = vec![(s.name, Ty::from_reg_width(bw))];
+            self.structs[idx].field_index = HashMap::new();
+            return;
+        }
         let mut fields = Vec::with_capacity(s.fields.len());
         let mut field_index = HashMap::new();
         for f in &s.fields {
@@ -947,20 +1480,31 @@ impl<'a> Checker<'a> {
         let Some(&idx) = self.enum_by_mod.get(&(m, e.name)) else {
             return;
         };
-        let backing_ty = self.resolve_type(e.backing_ty);
-        if !backing_ty.is_int() || backing_ty == Ty::IntLit {
-            self.diags.error(
-                "E0035",
-                self.ast.ty(e.backing_ty).span,
-                format!(
-                    "enum '{}' backing type must be a fixed integer type, found '{}'",
-                    self.interner.resolve(e.name),
-                    backing_ty.display()
-                ),
-            );
-            return;
-        }
+        let is_tagged = e.variants.iter().any(|v| v.payload.is_some());
+        let backing_ty = if let Some(bty_id) = e.backing_ty {
+            let bty = self.resolve_type(bty_id);
+            if !bty.is_int() || bty == Ty::IntLit {
+                self.diags.error(
+                    "E0035",
+                    self.ast.ty(bty_id).span,
+                    format!(
+                        "enum '{}' backing type must be a fixed integer type, found '{}'",
+                        self.interner.resolve(e.name),
+                        bty.display()
+                    ),
+                );
+                Ty::U8
+            } else {
+                bty
+            }
+        } else if e.variants.len() > 256 {
+            Ty::U16
+        } else {
+            Ty::U8
+        };
+
         let mut variants = HashMap::new();
+        let mut variant_payloads = HashMap::new();
         let mut next_val: u128 = 0;
         for v in &e.variants {
             if variants.contains_key(&v.name) {
@@ -988,17 +1532,163 @@ impl<'a> Checker<'a> {
                     ),
                 );
             }
+            if let Some(p_ty_id) = v.payload {
+                let pty = self.resolve_type(p_ty_id);
+                variant_payloads.insert(v.name, pty);
+            }
             variants.insert(v.name, val);
             next_val = val.saturating_add(1);
         }
         self.enums[idx].backing_ty = backing_ty;
+        self.enums[idx].is_tagged = is_tagged;
         self.enums[idx].variants = variants;
+        self.enums[idx].variant_payloads = variant_payloads;
+    }
+
+    fn collect_impl(&mut self, item_idx: usize, mod_id: ModuleId, imp: &ImplDecl) {
+        let Some(sidx) = self.lookup_struct(Some(mod_id), imp.target) else {
+            self.diags.error(
+                "E0076",
+                imp.target_span,
+                format!(
+                    "'impl' target '{}' is not a struct defined in this module",
+                    self.interner.resolve(imp.target)
+                ),
+            );
+            return;
+        };
+        let struct_name = self.interner.resolve(self.structs[sidx].name).to_owned();
+        self.current_impl_struct = Some(sidx);
+        for (m_idx, f) in imp.methods.iter().enumerate() {
+            if self.impl_methods.contains_key(&(sidx, f.name)) {
+                self.diags.error(
+                    "E0030",
+                    f.name_span,
+                    format!(
+                        "duplicate method '{}' in 'impl {}'",
+                        self.interner.resolve(f.name),
+                        struct_name
+                    ),
+                );
+                continue;
+            }
+            let fn_id = self.fn_sigs.len();
+            let raw_name = self.interner.resolve(f.name);
+            let mut meta = FnEffects::default();
+            for attr in &f.attrs {
+                match &attr.kind {
+                    AttrKind::NoFp => meta.effects.no_fp = true,
+                    AttrKind::IrqSafe => {
+                        meta.effects.irq_safe = true;
+                        meta.effects.no_fp = true;
+                        meta.effects.no_alloc = true;
+                    }
+                    AttrKind::NoAlloc => meta.effects.no_alloc = true,
+                    AttrKind::NoMangle => meta.is_no_mangle = true,
+                    AttrKind::Allow(AllowRule::Recursion { max_depth }) => {
+                        meta.allow_recursion = true;
+                        if let Some(d) = max_depth {
+                            meta.recursion_max_depth = Some(*d);
+                        }
+                    }
+                    AttrKind::Allow(AllowRule::IrqRace) => meta.allow_irq_race = true,
+                    AttrKind::Section(s) => {
+                        if !s.is_empty() {
+                            meta.section = Some(s.clone());
+                        }
+                    }
+                    _ => {
+                        self.diags.error(
+                            "E0014",
+                            attr.span,
+                            "unsupported attribute on 'impl' method",
+                        );
+                    }
+                }
+            }
+            let receiver = if let Some(first) = f.params.first() {
+                match self.ast.ty(first.ty).kind {
+                    TypeKind::SelfVal => MethodReceiver::Value,
+                    TypeKind::SelfRef { mutable: false } => MethodReceiver::RefConst,
+                    TypeKind::SelfRef { mutable: true } => MethodReceiver::RefMut,
+                    _ => MethodReceiver::None,
+                }
+            } else {
+                MethodReceiver::None
+            };
+            let mut params = Vec::with_capacity(f.params.len());
+            for p in &f.params {
+                let p_ty = self.resolve_type(p.ty);
+                if meta.effects.no_fp && self.ty_contains_float(&p_ty) {
+                    self.diags.error(
+                        "E0304",
+                        p.span,
+                        format!(
+                            "floating-point parameter type '{}' is forbidden in '@no_fp' / '@irq_safe' method '{}'",
+                            p_ty.display(),
+                            raw_name
+                        ),
+                    );
+                }
+                params.push((p.name, p_ty));
+            }
+            let ret_ty = f.ret_ty.map(|id| self.resolve_type(id)).unwrap_or(Ty::Unit);
+            if meta.effects.no_fp && self.ty_contains_float(&ret_ty) {
+                self.diags.error(
+                    "E0304",
+                    f.name_span,
+                    format!(
+                        "floating-point return type '{}' is forbidden in '@no_fp' / '@irq_safe' method '{}'",
+                        ret_ty.display(),
+                        raw_name
+                    ),
+                );
+            }
+            let link_name = if meta.is_no_mangle {
+                raw_name.to_owned()
+            } else if mod_id == ModuleId(0) {
+                format!("{struct_name}__{raw_name}")
+            } else {
+                format!("m{}__{struct_name}__{raw_name}", mod_id.0)
+            };
+            self.impl_methods.insert((sidx, f.name), fn_id);
+            self.item_impl_fn_ids.insert((item_idx, m_idx), fn_id);
+            self.method_receivers.insert(fn_id, receiver);
+            self.fn_sigs.push(FnSig {
+                id: fn_id,
+                module: mod_id,
+                name: f.name,
+                link_name,
+                params,
+                ret_ty,
+                meta,
+                span: f.span,
+            });
+        }
+        self.current_impl_struct = None;
     }
 
     fn collect_mmio(&mut self, mod_id: ModuleId, m: &MmioDecl) {
         let Some(&block_idx) = self.mmio_by_mod.get(&(mod_id, m.name)) else {
             return;
         };
+
+        let resolved_base = if let Some(base_expr) = m.base_addr {
+            match self.eval_const_int(base_expr, &Ty::U64) {
+                Some(v) => Some(v as u64),
+                None => {
+                    self.diags.error(
+                        "E0042",
+                        self.ast.expr(base_expr).span,
+                        "MMIO base address must be a compile-time constant integer expression",
+                    );
+                    Some(0)
+                }
+            }
+        } else {
+            None
+        };
+        self.mmio_blocks[block_idx].base_addr = resolved_base;
 
         let mut regs = Vec::new();
         let mut reg_by_name = HashMap::new();
@@ -1021,11 +1711,21 @@ impl<'a> Checker<'a> {
                 continue;
             }
 
+            let Some(reg_offset) = self.eval_const_int(reg.offset, &Ty::U64).map(|v| v as u64)
+            else {
+                self.diags.error(
+                    "E0042",
+                    self.ast.expr(reg.offset).span,
+                    "MMIO register offset must be a compile-time constant integer expression",
+                );
+                continue;
+            };
+
             let align = reg.width.bytes();
             max_align = max_align.max(align);
 
             // Check offset alignment (relative to layout start)
-            if reg.offset % align != 0 {
+            if reg_offset % align != 0 {
                 self.diags.error(
                     "E0106",
                     reg.span,
@@ -1033,13 +1733,48 @@ impl<'a> Checker<'a> {
                         "MMIO register '{}.{}' offset 0x{:x} is not {}-byte aligned",
                         self.interner.resolve(m.name),
                         self.interner.resolve(reg.name),
-                        reg.offset,
+                        reg_offset,
                         align
                     ),
                 );
             }
 
-            let end_offset = if let Some(arr) = reg.array {
+            let resolved_array = if let Some(arr_expr) = reg.array {
+                let Some(arr_len) = self
+                    .eval_const_int(arr_expr.len, &Ty::U64)
+                    .map(|v| v as u64)
+                else {
+                    self.diags.error(
+                        "E0042",
+                        self.ast.expr(arr_expr.len).span,
+                        "MMIO register array length must be a compile-time constant integer expression",
+                    );
+                    continue;
+                };
+                let arr_stride = if let Some(stride_expr) = arr_expr.stride {
+                    match self.eval_const_int(stride_expr, &Ty::U64) {
+                        Some(v) => v as u64,
+                        None => {
+                            self.diags.error(
+                                "E0042",
+                                self.ast.expr(stride_expr).span,
+                                "MMIO register array stride must be a compile-time constant integer expression",
+                            );
+                            continue;
+                        }
+                    }
+                } else {
+                    align
+                };
+                Some(MmioArraySpec {
+                    len: arr_len,
+                    stride: arr_stride,
+                })
+            } else {
+                None
+            };
+
+            let end_offset = if let Some(arr) = resolved_array {
                 if arr.len == 0 {
                     self.diags.error(
                         "E0032",
@@ -1063,7 +1798,7 @@ impl<'a> Checker<'a> {
                 match (arr.len - 1)
                     .checked_mul(arr.stride)
                     .and_then(|s| s.checked_add(align))
-                    .and_then(|s| reg.offset.checked_add(s))
+                    .and_then(|s| reg_offset.checked_add(s))
                 {
                     Some(e) => e,
                     None => {
@@ -1076,7 +1811,7 @@ impl<'a> Checker<'a> {
                     }
                 }
             } else {
-                match reg.offset.checked_add(align) {
+                match reg_offset.checked_add(align) {
                     Some(e) => e,
                     None => {
                         self.diags.error(
@@ -1090,8 +1825,8 @@ impl<'a> Checker<'a> {
             };
             max_end_offset = max_end_offset.max(end_offset);
 
-            if let Some(base) = m.base_addr {
-                let Some(addr) = base.checked_add(reg.offset) else {
+            if let Some(base) = resolved_base {
+                let Some(addr) = base.checked_add(reg_offset) else {
                     self.diags.error(
                         "E0105",
                         reg.span,
@@ -1122,15 +1857,15 @@ impl<'a> Checker<'a> {
                 }
             }
 
-            let is_single = reg.array.is_none();
+            let is_single = resolved_array.is_none();
             let conflict = ranges.iter().any(|&(ps, pe, pacc, psingle)| {
-                let overlaps = reg.offset < pe && ps < end_offset;
+                let overlaps = reg_offset < pe && ps < end_offset;
                 if !overlaps {
                     return false;
                 }
                 let exact_same_ro_wo = is_single
                     && psingle
-                    && ps == reg.offset
+                    && ps == reg_offset
                     && pe == end_offset
                     && matches!(
                         (pacc, reg.access),
@@ -1144,13 +1879,13 @@ impl<'a> Checker<'a> {
                     reg.span,
                     format!(
                         "overlapping register offset 0x{:x} in '{}' with incompatible access mode '{}'",
-                        reg.offset,
+                        reg_offset,
                         self.interner.resolve(m.name),
                         reg.access.as_str()
                     ),
                 );
             }
-            ranges.push((reg.offset, end_offset, reg.access, is_single));
+            ranges.push((reg_offset, end_offset, reg.access, is_single));
 
             let width_bits = reg.width.bits();
             let mut bitfields = HashMap::new();
@@ -1199,8 +1934,8 @@ impl<'a> Checker<'a> {
                 name: reg.name,
                 access: reg.access,
                 width: reg.width,
-                offset: reg.offset,
-                array: reg.array,
+                offset: reg_offset,
+                array: resolved_array,
                 bitfields,
             });
         }
@@ -1349,6 +2084,7 @@ impl<'a> Checker<'a> {
         }
 
         let mut section = None;
+        let mut align = None;
         let mut is_no_mangle = false;
         let mut allow_irq_race = false;
         for attr in &s.attrs {
@@ -1361,13 +2097,16 @@ impl<'a> Checker<'a> {
                         section = Some(sec.clone());
                     }
                 }
+                AttrKind::Align(al) => {
+                    align = Some(align.map_or(*al, |prev: u64| prev.max(*al)));
+                }
                 AttrKind::NoMangle => is_no_mangle = true,
                 AttrKind::Allow(AllowRule::IrqRace) => allow_irq_race = true,
                 _ => {
                     self.diags.error(
                         "E0014",
                         attr.span,
-                        "only '@section(...)', '@no_mangle', and '@allow(irq_race)' attributes are supported on 'static' declarations",
+                        "only '@section(...)', '@align(N)', '@no_mangle', and '@allow(irq_race)' attributes are supported on 'static' declarations",
                     );
                 }
             }
@@ -1428,25 +2167,43 @@ impl<'a> Checker<'a> {
             ty,
             init,
             section,
+            align,
             is_no_mangle,
             span: s.span,
         });
     }
 
     fn eval_const_int(&mut self, id: ExprId, expected: &Ty) -> Option<u128> {
+        self.eval_const_int_inner(id, expected, true)
+    }
+
+    fn try_eval_const_int(&mut self, id: ExprId, expected: &Ty) -> Option<u128> {
+        self.eval_const_int_inner(id, expected, false)
+    }
+
+    fn eval_const_int_inner(&mut self, id: ExprId, expected: &Ty, emit_diag: bool) -> Option<u128> {
         let node = self.ast.expr(id);
         let span = node.span;
+        let bits = expected.int_bits_for(self.ptr_bits).unwrap_or(64);
+        let mask = if bits == 64 {
+            u64::MAX as u128
+        } else {
+            (1u128 << bits) - 1
+        };
         match &node.kind {
             ExprKind::IntLit(v) => {
                 if !self.int_fits(*v, expected) {
-                    self.diags.error(
-                        "E0041",
-                        span,
-                        format!(
-                            "constant value {v} does not fit in type '{}'",
-                            expected.display()
-                        ),
-                    );
+                    if emit_diag {
+                        self.diags.error(
+                            "E0041",
+                            span,
+                            format!(
+                                "constant value {v} does not fit in type '{}'",
+                                expected.display()
+                            ),
+                        );
+                    }
+                    return None;
                 }
                 Some(*v)
             }
@@ -1455,45 +2212,38 @@ impl<'a> Checker<'a> {
                 expr,
             } => {
                 if let ExprKind::IntLit(val) = self.ast.expr(*expr).kind {
-                    let bits = expected.int_bits().unwrap_or(64);
                     let max_neg = 1u128 << (bits - 1);
                     if expected.is_signed() && val > max_neg {
-                        self.diags.error(
-                            "E0041",
-                            span,
-                            format!(
-                                "constant value -{val} does not fit in type '{}'",
-                                expected.display()
-                            ),
-                        );
+                        if emit_diag {
+                            self.diags.error(
+                                "E0041",
+                                span,
+                                format!(
+                                    "constant value -{val} does not fit in type '{}'",
+                                    expected.display()
+                                ),
+                            );
+                        }
+                        return None;
                     }
-                    let mask = if bits == 64 {
-                        u64::MAX as u128
-                    } else {
-                        (1u128 << bits) - 1
-                    };
                     return Some(0u128.wrapping_sub(val) & mask);
                 }
-                let inner = self.eval_const_int(*expr, expected)?;
-                let bits = expected.int_bits().unwrap_or(64);
-                let mask = if bits == 64 {
-                    u64::MAX as u128
-                } else {
-                    (1u128 << bits) - 1
-                };
-                Some((0u128.wrapping_sub(inner)) & mask)
+                let inner = self.eval_const_int_inner(*expr, expected, emit_diag)?;
+                if expected.is_signed() {
+                    let s = raw_bits_to_i128(inner, bits);
+                    let min_s = -(1i128 << (bits - 1));
+                    if s == min_s {
+                        return None;
+                    }
+                    return Some(((-s) as u128) & mask);
+                }
+                Some(0u128.wrapping_sub(inner) & mask)
             }
             ExprKind::Unary {
                 op: UnaryOp::BitNot,
                 expr,
             } => {
-                let inner = self.eval_const_int(*expr, expected)?;
-                let bits = expected.int_bits().unwrap_or(64);
-                let mask = if bits == 64 {
-                    u64::MAX as u128
-                } else {
-                    (1u128 << bits) - 1
-                };
+                let inner = self.eval_const_int_inner(*expr, expected, emit_diag)?;
                 Some((!inner) & mask)
             }
             ExprKind::Ident(sym) => self.lookup_const(None, *sym).map(|(_, v)| v),
@@ -1506,18 +2256,85 @@ impl<'a> Checker<'a> {
                 None
             }
             ExprKind::Binary { op, lhs, rhs } => {
-                let l = self.eval_const_int(*lhs, expected)?;
-                let r = self.eval_const_int(*rhs, expected)?;
-                let bits = expected.int_bits().unwrap_or(64);
-                let mask = if bits == 64 {
-                    u64::MAX as u128
-                } else {
-                    (1u128 << bits) - 1
-                };
+                let l = self.eval_const_int_inner(*lhs, expected, emit_diag)?;
+                let r = self.eval_const_int_inner(*rhs, expected, emit_diag)?;
+                if expected.is_signed() {
+                    let ls = raw_bits_to_i128(l, bits);
+                    let rs = raw_bits_to_i128(r, bits);
+                    let min_s = -(1i128 << (bits - 1));
+                    let max_s = (1i128 << (bits - 1)) - 1;
+                    let res_u = match op {
+                        BinaryOp::Add => {
+                            let v = ls.checked_add(rs)?;
+                            if v < min_s || v > max_s {
+                                return None;
+                            }
+                            (v as u128) & mask
+                        }
+                        BinaryOp::Sub => {
+                            let v = ls.checked_sub(rs)?;
+                            if v < min_s || v > max_s {
+                                return None;
+                            }
+                            (v as u128) & mask
+                        }
+                        BinaryOp::Mul => {
+                            let v = ls.checked_mul(rs)?;
+                            if v < min_s || v > max_s {
+                                return None;
+                            }
+                            (v as u128) & mask
+                        }
+                        BinaryOp::WrapAdd => (ls.wrapping_add(rs) as u128) & mask,
+                        BinaryOp::WrapSub => (ls.wrapping_sub(rs) as u128) & mask,
+                        BinaryOp::WrapMul => (ls.wrapping_mul(rs) as u128) & mask,
+                        BinaryOp::SatAdd => {
+                            (ls.saturating_add(rs).clamp(min_s, max_s) as u128) & mask
+                        }
+                        BinaryOp::SatSub => {
+                            (ls.saturating_sub(rs).clamp(min_s, max_s) as u128) & mask
+                        }
+                        BinaryOp::SatMul => {
+                            (ls.saturating_mul(rs).clamp(min_s, max_s) as u128) & mask
+                        }
+                        BinaryOp::Div => {
+                            if rs == 0 || (ls == min_s && rs == -1) {
+                                return None;
+                            }
+                            ((ls / rs) as u128) & mask
+                        }
+                        BinaryOp::Rem => {
+                            if rs == 0 || (ls == min_s && rs == -1) {
+                                return None;
+                            }
+                            ((ls % rs) as u128) & mask
+                        }
+                        BinaryOp::BitAnd => (l & r) & mask,
+                        BinaryOp::BitOr => (l | r) & mask,
+                        BinaryOp::BitXor => (l ^ r) & mask,
+                        BinaryOp::Shl => {
+                            if r >= bits as u128 {
+                                return None;
+                            }
+                            l.wrapping_shl(r as u32) & mask
+                        }
+                        BinaryOp::Shr => {
+                            if r >= bits as u128 {
+                                return None;
+                            }
+                            ((ls >> (r as u32)) as u128) & mask
+                        }
+                        _ => return None,
+                    };
+                    return Some(res_u);
+                }
                 let res = match op {
-                    BinaryOp::Add | BinaryOp::WrapAdd => l.wrapping_add(r),
-                    BinaryOp::Sub | BinaryOp::WrapSub => l.wrapping_sub(r),
-                    BinaryOp::Mul | BinaryOp::WrapMul => l.wrapping_mul(r),
+                    BinaryOp::Add => l.checked_add(r).filter(|&v| v <= mask)?,
+                    BinaryOp::Sub => l.checked_sub(r)?,
+                    BinaryOp::Mul => l.checked_mul(r).filter(|&v| v <= mask)?,
+                    BinaryOp::WrapAdd => l.wrapping_add(r),
+                    BinaryOp::WrapSub => l.wrapping_sub(r),
+                    BinaryOp::WrapMul => l.wrapping_mul(r),
                     BinaryOp::SatAdd => l.saturating_add(r).min(mask),
                     BinaryOp::SatSub => l.saturating_sub(r),
                     BinaryOp::SatMul => l.saturating_mul(r).min(mask),
@@ -1526,14 +2343,132 @@ impl<'a> Checker<'a> {
                     BinaryOp::BitAnd => l & r,
                     BinaryOp::BitOr => l | r,
                     BinaryOp::BitXor => l ^ r,
-                    BinaryOp::Shl => l.wrapping_shl(r as u32),
-                    BinaryOp::Shr => l.wrapping_shr(r as u32),
+                    BinaryOp::Shl => {
+                        if r >= bits as u128 {
+                            return None;
+                        }
+                        l.wrapping_shl(r as u32)
+                    }
+                    BinaryOp::Shr => {
+                        if r >= bits as u128 {
+                            return None;
+                        }
+                        l.wrapping_shr(r as u32)
+                    }
                     _ => return None,
                 };
                 Some(res & mask)
             }
-            ExprKind::Cast { expr, .. } => self.eval_const_int(*expr, expected),
+            ExprKind::SizeOf(ty_id) => {
+                let ty = self.resolve_type(*ty_id);
+                let (sz, _) = self.layout_of(&ty, span);
+                Some(sz as u128 & mask)
+            }
+            ExprKind::AlignOf(ty_id) => {
+                let ty = self.resolve_type(*ty_id);
+                let (_, al) = self.layout_of(&ty, span);
+                Some(al as u128 & mask)
+            }
+            ExprKind::OffsetOf {
+                ty: ty_id,
+                field,
+                field_span,
+            } => {
+                let ty = self.resolve_type(*ty_id);
+                let Ty::Struct(sidx) = ty else {
+                    if emit_diag && ty != Ty::Error {
+                        self.diags.error(
+                            "E0063",
+                            span,
+                            format!(
+                                "'offset_of' requires a struct type, found '{}'",
+                                ty.display()
+                            ),
+                        );
+                    }
+                    return None;
+                };
+                let Some(&fidx) = self.structs[sidx].field_index.get(field) else {
+                    if emit_diag {
+                        self.diags.error(
+                            "E0063",
+                            *field_span,
+                            format!(
+                                "struct '{}' has no field '{}'",
+                                self.interner.resolve(self.structs[sidx].name),
+                                self.interner.resolve(*field)
+                            ),
+                        );
+                    }
+                    return None;
+                };
+                let off = self.field_offset_of(sidx, fidx, span);
+                Some(off as u128 & mask)
+            }
+            ExprKind::Cast { expr, .. } => self.eval_const_int_inner(*expr, expected, emit_diag),
             _ => None,
+        }
+    }
+
+    fn eval_const_bool(&mut self, id: ExprId) -> Option<bool> {
+        let node = self.ast.expr(id);
+        match &node.kind {
+            ExprKind::BoolLit(b) => Some(*b),
+            ExprKind::Unary {
+                op: UnaryOp::Not,
+                expr,
+            } => Some(!self.eval_const_bool(*expr)?),
+            ExprKind::Binary { op, lhs, rhs } => match op {
+                BinaryOp::And => Some(self.eval_const_bool(*lhs)? && self.eval_const_bool(*rhs)?),
+                BinaryOp::Or => Some(self.eval_const_bool(*lhs)? || self.eval_const_bool(*rhs)?),
+                BinaryOp::Eq | BinaryOp::Ne => {
+                    if let (Some(lb), Some(rb)) =
+                        (self.eval_const_bool(*lhs), self.eval_const_bool(*rhs))
+                    {
+                        return Some(if *op == BinaryOp::Eq {
+                            lb == rb
+                        } else {
+                            lb != rb
+                        });
+                    }
+                    let l = self.try_eval_const_int(*lhs, &Ty::Usize)?;
+                    let r = self.try_eval_const_int(*rhs, &Ty::Usize)?;
+                    Some(if *op == BinaryOp::Eq { l == r } else { l != r })
+                }
+                BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                    let l = self.try_eval_const_int(*lhs, &Ty::Usize)?;
+                    let r = self.try_eval_const_int(*rhs, &Ty::Usize)?;
+                    Some(match op {
+                        BinaryOp::Lt => l < r,
+                        BinaryOp::Le => l <= r,
+                        BinaryOp::Gt => l > r,
+                        BinaryOp::Ge => l >= r,
+                        _ => unreachable!(),
+                    })
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn check_static_assert(&mut self, cond: ExprId, message: Option<&str>, span: Span) {
+        match self.eval_const_bool(cond) {
+            Some(true) => {}
+            Some(false) => {
+                let msg = match message {
+                    Some(m) => format!("static assertion failed: {m}"),
+                    None => "static assertion failed".to_owned(),
+                };
+                self.diags.error("E0504", span, msg);
+            }
+            None => {
+                self.diags.error(
+                    "E0042",
+                    self.ast.expr(cond).span,
+                    "'static_assert' condition must be a compile-time constant boolean expression",
+                );
+            }
         }
     }
 
@@ -1559,6 +2494,41 @@ impl<'a> Checker<'a> {
             Ty::MmioHandle(block_idx) => self
                 .eval_const_mmio_at(id, *block_idx)
                 .map(|addr| ConstValue::Int(addr as u128, Ty::MmioHandle(*block_idx))),
+            Ty::F32 | Ty::F64 => {
+                self.check_fp_allowed(expected, span);
+                match &node.kind {
+                    ExprKind::FloatLit(v) => Some(ConstValue::Float(*v, expected.clone())),
+                    ExprKind::Unary {
+                        op: UnaryOp::Neg,
+                        expr,
+                    } => {
+                        if let ExprKind::FloatLit(v) = self.ast.expr(*expr).kind {
+                            Some(ConstValue::Float(-v, expected.clone()))
+                        } else {
+                            self.diags.error(
+                                "E0042",
+                                span,
+                                format!(
+                                    "static initializer must be a compile-time constant of type '{}'",
+                                    expected.display()
+                                ),
+                            );
+                            None
+                        }
+                    }
+                    _ => {
+                        self.diags.error(
+                            "E0042",
+                            span,
+                            format!(
+                                "static initializer must be a compile-time constant of type '{}'",
+                                expected.display()
+                            ),
+                        );
+                        None
+                    }
+                }
+            }
             Ty::Bool => {
                 if let ExprKind::BoolLit(b) = node.kind {
                     Some(ConstValue::Bool(b))
@@ -1708,6 +2678,71 @@ impl<'a> Checker<'a> {
                     );
                     return None;
                 }
+                if let Some(bw) = self.structs[found_idx].bitfield_width {
+                    let reg_ty = Ty::from_reg_width(bw);
+                    let width_mask = if bw.bits() == 64 {
+                        u64::MAX as u128
+                    } else {
+                        (1u128 << bw.bits()) - 1
+                    };
+                    if fields.len() == 1 && self.interner.resolve(fields[0].0) == "raw" {
+                        let fval = self.eval_const_value(fields[0].2, &reg_ty)?;
+                        return Some(ConstValue::Struct {
+                            struct_idx: found_idx,
+                            fields: vec![fval],
+                        });
+                    }
+                    let bfs = self.structs[found_idx].bitfields.clone();
+                    let mut packed_val: u128 = 0;
+                    let mut seen_bf: HashSet<SymbolId> = HashSet::new();
+                    for &(f_sym, f_span, f_expr) in fields {
+                        let Some(bf) = bfs.get(&f_sym) else {
+                            self.diags.error(
+                                "E0063",
+                                f_span,
+                                format!(
+                                    "bitfield struct '{}' has no field '{}'",
+                                    self.interner.resolve(*name),
+                                    self.interner.resolve(f_sym)
+                                ),
+                            );
+                            return None;
+                        };
+                        if !seen_bf.insert(f_sym) {
+                            self.diags.error(
+                                "E0077",
+                                f_span,
+                                format!(
+                                    "duplicate field '{}' in bitfield struct literal",
+                                    self.interner.resolve(f_sym)
+                                ),
+                            );
+                            return None;
+                        }
+                        let fval_u = if bf.is_single_bit {
+                            match self.eval_const_value(f_expr, &Ty::Bool)? {
+                                ConstValue::Bool(b) => u128::from(b),
+                                _ => return None,
+                            }
+                        } else {
+                            match self.eval_const_value(f_expr, &reg_ty)? {
+                                ConstValue::Int(v, _) => v,
+                                _ => return None,
+                            }
+                        };
+                        let bf_width = (bf.hi - bf.lo) as u32 + 1;
+                        let bf_mask = if bf_width >= 64 {
+                            u64::MAX as u128
+                        } else {
+                            (1u128 << bf_width) - 1
+                        };
+                        packed_val |= ((fval_u & bf_mask) << bf.lo) & width_mask;
+                    }
+                    return Some(ConstValue::Struct {
+                        struct_idx: found_idx,
+                        fields: vec![ConstValue::Int(packed_val, reg_ty)],
+                    });
+                }
                 let st_fields = self.structs[found_idx].fields.clone();
                 let st_index = self.structs[found_idx].field_index.clone();
                 let mut resolved: Vec<Option<ConstValue>> = vec![None; st_fields.len()];
@@ -1781,8 +2816,20 @@ impl<'a> Checker<'a> {
                         elems: out,
                     })
                 }
-                ExprKind::ArrayRepeat { value, len: rlen } => {
-                    if *rlen != *len {
+                ExprKind::ArrayRepeat {
+                    value,
+                    len: rlen_expr,
+                } => {
+                    let Some(rlen_val) = self.eval_const_int(*rlen_expr, &Ty::Usize) else {
+                        self.diags.error(
+                            "E0042",
+                            self.ast.expr(*rlen_expr).span,
+                            "array repeat length must be a compile-time constant integer expression",
+                        );
+                        return None;
+                    };
+                    let rlen = rlen_val as u64;
+                    if rlen != *len {
                         self.diags.error(
                             "E0073",
                             span,
@@ -1847,11 +2894,13 @@ impl<'a> Checker<'a> {
         let mut meta = FnEffects {
             is_entry: false,
             is_naked: false,
+            is_extern: f.is_extern,
             is_test: false,
+            test_should_trap: false,
             is_irq: false,
             irq_priority: 0,
             irq_vector: None,
-            is_no_mangle: false,
+            is_no_mangle: f.is_extern,
             allow_recursion: false,
             allow_irq_race: false,
             recursion_max_depth: None,
@@ -1867,7 +2916,10 @@ impl<'a> Checker<'a> {
             match &attr.kind {
                 AttrKind::Entry => meta.is_entry = true,
                 AttrKind::Naked => meta.is_naked = true,
-                AttrKind::Test => meta.is_test = true,
+                AttrKind::Test { should_trap } => {
+                    meta.is_test = true;
+                    meta.test_should_trap = *should_trap;
+                }
                 AttrKind::Irq { priority, vector } => {
                     meta.is_irq = true;
                     meta.irq_priority = *priority;
@@ -1903,11 +2955,11 @@ impl<'a> Checker<'a> {
                         meta.section = Some(s.clone());
                     }
                 }
-                AttrKind::Packed | AttrKind::ReprC => {
+                AttrKind::Packed | AttrKind::ReprC | AttrKind::Align(_) | AttrKind::Bitfield(_) => {
                     self.diags.error(
                         "E0014",
                         attr.span,
-                        "'@packed' and '@repr(C)' are only valid on 'struct' declarations",
+                        "'@packed', '@repr(C)', '@align(N)', and '@bitfield(T)' are not valid on 'fn' declarations",
                     );
                 }
             }
@@ -1916,9 +2968,31 @@ impl<'a> Checker<'a> {
         let mut params = Vec::with_capacity(f.params.len());
         for p in &f.params {
             let p_ty = self.resolve_type(p.ty);
+            if meta.effects.no_fp && self.ty_contains_float(&p_ty) {
+                self.diags.error(
+                    "E0304",
+                    p.span,
+                    format!(
+                        "floating-point parameter type '{}' is forbidden in '@no_fp' / '@irq' / '@irq_safe' function '{}'",
+                        p_ty.display(),
+                        self.interner.resolve(f.name)
+                    ),
+                );
+            }
             params.push((p.name, p_ty));
         }
         let ret_ty = f.ret_ty.map(|id| self.resolve_type(id)).unwrap_or(Ty::Unit);
+        if meta.effects.no_fp && self.ty_contains_float(&ret_ty) {
+            self.diags.error(
+                "E0304",
+                f.name_span,
+                format!(
+                    "floating-point return type '{}' is forbidden in '@no_fp' / '@irq' / '@irq_safe' function '{}'",
+                    ret_ty.display(),
+                    self.interner.resolve(f.name)
+                ),
+            );
+        }
 
         let fn_id = self.fn_sigs.len();
         let raw_name = self.interner.resolve(f.name);
@@ -1928,6 +3002,14 @@ impl<'a> Checker<'a> {
             } else {
                 format!("m{}__{raw_name}", mod_id.0)
             };
+
+        if f.is_extern && (meta.is_entry || meta.is_naked || meta.is_test || meta.is_irq) {
+            self.diags.error(
+                "E0014",
+                f.name_span,
+                "'extern fn' cannot be combined with '@entry', '@naked', '@test', or '@irq'",
+            );
+        }
 
         if meta.is_test {
             if !params.is_empty() {
@@ -2043,13 +3125,24 @@ impl<'a> Checker<'a> {
                 elem: Box::new(self.resolve_type(*elem)),
             },
             TypeKind::Array { elem, len } => {
-                if *len == 0 {
+                let resolved_len = match self.eval_const_int(*len, &Ty::Usize) {
+                    Some(v) => v as u64,
+                    None => {
+                        self.diags.error(
+                            "E0042",
+                            self.ast.expr(*len).span,
+                            "array length must be a compile-time constant integer expression",
+                        );
+                        1
+                    }
+                };
+                if resolved_len == 0 {
                     self.diags
                         .error("E0032", node.span, "array length must be at least 1");
                 }
                 Ty::Array {
                     elem: Box::new(self.resolve_type(*elem)),
-                    len: *len,
+                    len: resolved_len,
                 }
             }
             TypeKind::Ptr {
@@ -2060,6 +3153,32 @@ impl<'a> Checker<'a> {
                 mutable: *mutable,
                 volatile: *volatile,
                 elem: Box::new(self.resolve_type(*elem)),
+            },
+            TypeKind::SelfVal => match self.current_impl_struct {
+                Some(sidx) => Ty::Struct(sidx),
+                None => {
+                    self.diags.error(
+                        "E0031",
+                        node.span,
+                        "'self' is only valid inside 'impl' methods",
+                    );
+                    Ty::Error
+                }
+            },
+            TypeKind::SelfRef { mutable } => match self.current_impl_struct {
+                Some(sidx) => Ty::Ptr {
+                    mutable: *mutable,
+                    volatile: false,
+                    elem: Box::new(Ty::Struct(sidx)),
+                },
+                None => {
+                    self.diags.error(
+                        "E0031",
+                        node.span,
+                        "'&self' / '&mut self' is only valid inside 'impl' methods",
+                    );
+                    Ty::Error
+                }
             },
             TypeKind::Qualified {
                 ns,
@@ -2075,7 +3194,9 @@ impl<'a> Checker<'a> {
                     );
                     return Ty::Error;
                 };
-                if let Some(idx) = self.lookup_struct(Some(target_mod), *name) {
+                if let Some(alias_ty) = self.lookup_type_alias(Some(target_mod), *name) {
+                    alias_ty
+                } else if let Some(idx) = self.lookup_struct(Some(target_mod), *name) {
                     Ty::Struct(idx)
                 } else if let Some(idx) = self.lookup_enum(Some(target_mod), *name) {
                     Ty::Enum(idx)
@@ -2117,6 +3238,14 @@ impl<'a> Checker<'a> {
                 "i32" => Ty::I32,
                 "i64" => Ty::I64,
                 "isize" => Ty::Isize,
+                "f32" => {
+                    self.check_fp_allowed(&Ty::F32, node.span);
+                    Ty::F32
+                }
+                "f64" => {
+                    self.check_fp_allowed(&Ty::F64, node.span);
+                    Ty::F64
+                }
                 "bool" => Ty::Bool,
                 "AtomicBool" => Ty::Atomic(AtomicKind::Bool),
                 "AtomicU8" => Ty::Atomic(AtomicKind::U8),
@@ -2138,8 +3267,21 @@ impl<'a> Checker<'a> {
                     }
                 }
                 "AtomicUsize" => Ty::Atomic(AtomicKind::Usize),
+                "Self" => match self.current_impl_struct {
+                    Some(sidx) => Ty::Struct(sidx),
+                    None => {
+                        self.diags.error(
+                            "E0031",
+                            node.span,
+                            "'Self' is only valid inside an 'impl' block",
+                        );
+                        Ty::Error
+                    }
+                },
                 other => {
-                    if let Some(idx) = self.lookup_struct(None, *sym) {
+                    if let Some(alias_ty) = self.lookup_type_alias(None, *sym) {
+                        alias_ty
+                    } else if let Some(idx) = self.lookup_struct(None, *sym) {
                         Ty::Struct(idx)
                     } else if let Some(idx) = self.lookup_enum(None, *sym) {
                         Ty::Enum(idx)
@@ -2169,13 +3311,33 @@ impl<'a> Checker<'a> {
     fn check_functions(&mut self) {
         let items_len = self.ast.items.len();
         for i in 0..items_len {
-            let f = match &self.ast.items[i] {
-                Item::Fn(f) => f,
+            match &self.ast.items[i] {
+                Item::Fn(f) => {
+                    let Some(&fn_id) = self.item_fn_ids.get(&i) else {
+                        continue;
+                    };
+                    self.check_single_fn(f, fn_id);
+                }
+                Item::Impl(imp) => {
+                    let m = self.item_mod(i);
+                    self.current_impl_struct = self.lookup_struct(Some(m), imp.target);
+                    for (m_idx, f) in imp.methods.iter().enumerate() {
+                        if let Some(&fn_id) = self.item_impl_fn_ids.get(&(i, m_idx)) {
+                            self.check_single_fn(f, fn_id);
+                        }
+                    }
+                    self.current_impl_struct = None;
+                }
                 _ => continue,
-            };
-            let Some(&fn_id) = self.item_fn_ids.get(&i) else {
-                continue;
-            };
+            }
+        }
+    }
+
+    fn check_single_fn(&mut self, f: &FnDecl, fn_id: usize) {
+        if f.is_extern {
+            return;
+        }
+        {
             let sig = self.fn_sigs[fn_id].clone();
 
             self.current_mod = sig.module;
@@ -2266,7 +3428,26 @@ impl<'a> Checker<'a> {
     }
 
     fn pop_scope(&mut self) {
-        self.scopes.pop();
+        if let Some(scope) = self.scopes.pop() {
+            let mut unused: Vec<(Span, SymbolId)> = scope
+                .into_iter()
+                .filter(|(sym, info)| {
+                    info.warn_unused && !info.used && !self.interner.resolve(*sym).starts_with('_')
+                })
+                .map(|(sym, info)| (info.decl_span, sym))
+                .collect();
+            unused.sort_by_key(|(sp, _)| sp.start);
+            for (sp, sym) in unused {
+                self.diags.warning(
+                    "W0001",
+                    sp,
+                    format!(
+                        "unused local variable '{}' (prefix with '_' to silence)",
+                        self.interner.resolve(sym)
+                    ),
+                );
+            }
+        }
     }
 
     fn define_var(&mut self, name: SymbolId, ty: Ty, mutable: bool) {
@@ -2277,7 +3458,117 @@ impl<'a> Checker<'a> {
                     ty,
                     mutable,
                     decl_critical_depth: self.critical_depth,
+                    decl_span: Span::new(0, 0),
+                    used: false,
+                    warn_unused: false,
                 },
+            );
+        }
+    }
+
+    fn define_local_var(&mut self, name: SymbolId, name_span: Span, ty: Ty, mutable: bool) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(
+                name,
+                VarInfo {
+                    ty,
+                    mutable,
+                    decl_critical_depth: self.critical_depth,
+                    decl_span: name_span,
+                    used: false,
+                    warn_unused: true,
+                },
+            );
+        }
+    }
+
+    fn mark_var_used(&mut self, name: SymbolId) {
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(v) = scope.get_mut(&name) {
+                v.used = true;
+                return;
+            }
+        }
+    }
+
+    fn ty_contains_float(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::F32 | Ty::F64 | Ty::FloatLit => true,
+            Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Ptr { elem, .. } => {
+                self.ty_contains_float(elem)
+            }
+            Ty::Struct(idx) => self.structs[*idx]
+                .fields
+                .iter()
+                .any(|(_, fty)| self.ty_contains_float(fty)),
+            Ty::Enum(idx) => self.enums[*idx]
+                .variant_payloads
+                .values()
+                .any(|pty| self.ty_contains_float(pty)),
+            _ => false,
+        }
+    }
+
+    fn ty_contains_f64(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::F64 => true,
+            Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Ptr { elem, .. } => {
+                self.ty_contains_f64(elem)
+            }
+            Ty::Struct(idx) => self.structs[*idx]
+                .fields
+                .iter()
+                .any(|(_, fty)| self.ty_contains_f64(fty)),
+            Ty::Enum(idx) => self.enums[*idx]
+                .variant_payloads
+                .values()
+                .any(|pty| self.ty_contains_f64(pty)),
+            _ => false,
+        }
+    }
+
+    fn check_fp_allowed(&mut self, ty: &Ty, span: Span) {
+        if !self.ty_contains_float(ty) {
+            return;
+        }
+        if !self.has_fpu {
+            self.diags.push(
+                Diagnostic::error(
+                    "E0304",
+                    span,
+                    format!(
+                        "floating-point type '{}' requires a hardware FPU target (software float is forbidden)",
+                        ty.display()
+                    ),
+                )
+                .with_note(
+                    "select a hardware-FPU board such as 'riscv64-qemu-virt-fp', 'aarch64-qemu-virt', or 'arm-cortex-m4f'",
+                ),
+            );
+            return;
+        }
+        if self.ptr_bits < 64 && self.ty_contains_f64(ty) {
+            self.diags.push(
+                Diagnostic::error(
+                    "E0304",
+                    span,
+                    "double-precision 'f64' is not supported in hardware on 32-bit FPU targets (would require software-float libcalls)",
+                )
+                .with_note("use single-precision 'f32' on 32-bit FPU boards such as 'arm-cortex-m4f'"),
+            );
+            return;
+        }
+        if let Some(fid) = self.current_fn
+            && self.fn_sigs[fid].meta.effects.no_fp
+        {
+            let fname = self.interner.resolve(self.fn_sigs[fid].name).to_owned();
+            self.diags.error(
+                "E0304",
+                span,
+                format!(
+                    "floating-point usage ('{}') is forbidden inside '@no_fp' / '@irq' / '@irq_safe' function '{fname}'",
+                    ty.display()
+                ),
             );
         }
     }
@@ -2308,28 +3599,36 @@ impl<'a> Checker<'a> {
         match &node.kind {
             StmtKind::Let {
                 name,
+                name_span,
                 mutable,
                 ty,
                 init,
-                ..
             } => {
                 let annotated = ty.map(|id| self.resolve_type(id));
                 let init_ty = self.check_expr(*init, annotated.as_ref());
                 let final_ty = match annotated {
                     Some(ann) => {
                         self.expect_assignable(&ann, &init_ty, self.ast.expr(*init).span);
+                        if init_ty == Ty::FloatLit && ann.is_float() {
+                            self.expr_types[init.0 as usize] = ann.clone();
+                        }
                         ann
                     }
                     None => {
                         if init_ty == Ty::IntLit {
                             self.expr_types[init.0 as usize] = Ty::U64;
                             Ty::U64
+                        } else if init_ty == Ty::FloatLit {
+                            let def_fp = if self.ptr_bits < 64 { Ty::F32 } else { Ty::F64 };
+                            self.expr_types[init.0 as usize] = def_fp.clone();
+                            def_fp
                         } else {
                             init_ty
                         }
                     }
                 };
-                self.define_var(*name, final_ty, *mutable);
+                self.check_fp_allowed(&final_ty, span);
+                self.define_local_var(*name, *name_span, final_ty, *mutable);
                 false
             }
             StmtKind::Assign { target, op, value } => {
@@ -2341,6 +3640,13 @@ impl<'a> Checker<'a> {
                 ty == Ty::Never
             }
             StmtKind::Return(opt) => {
+                if self.defer_depth > 0 {
+                    self.diags.error(
+                        "E0057",
+                        span,
+                        "'return' is not allowed inside a 'defer' block",
+                    );
+                }
                 match opt {
                     Some(e) => {
                         let ty = self.check_expr(*e, Some(ret_ty));
@@ -2496,6 +3802,61 @@ impl<'a> Checker<'a> {
                 self.check_block(body, ret_ty);
                 self.pop_scope();
                 self.loop_depth -= 1;
+                false
+            }
+            StmtKind::ForRange {
+                var,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                let st = self.check_expr(*start, None);
+                let hint = if st != Ty::IntLit && st != Ty::Error {
+                    Some(&st)
+                } else {
+                    None
+                };
+                let et = self.check_expr(*end, hint);
+                let mut elem_ty = self.unify_numeric(&st, &et, *start, *end);
+                if elem_ty == Ty::IntLit {
+                    elem_ty = Ty::Usize;
+                    self.expr_types[start.0 as usize] = Ty::Usize;
+                    self.expr_types[end.0 as usize] = Ty::Usize;
+                } else if !elem_ty.is_int() && elem_ty != Ty::Error {
+                    self.diags.error(
+                        "E0056",
+                        span,
+                        format!(
+                            "range 'for' bounds must be integers, found '{}' and '{}'",
+                            st.display(),
+                            et.display()
+                        ),
+                    );
+                    elem_ty = Ty::Error;
+                }
+                self.for_range_tys.insert(stmt_id, elem_ty.clone());
+                self.loop_depth += 1;
+                self.push_scope();
+                self.define_var(*var, elem_ty, false);
+                self.check_block(body, ret_ty);
+                self.pop_scope();
+                self.loop_depth -= 1;
+                false
+            }
+            StmtKind::Defer { body } => {
+                let saved_loop = self.loop_depth;
+                self.loop_depth = 0;
+                self.defer_depth += 1;
+                self.push_scope();
+                self.check_block(body, ret_ty);
+                self.pop_scope();
+                self.defer_depth -= 1;
+                self.loop_depth = saved_loop;
+                false
+            }
+            StmtKind::StaticAssert { cond, message } => {
+                self.check_static_assert(*cond, message.as_deref(), span);
                 false
             }
             StmtKind::Break | StmtKind::Continue => {
@@ -2865,6 +4226,7 @@ impl<'a> Checker<'a> {
                 if let Some(info) = self.lookup_var(*sym) {
                     let ty = info.ty.clone();
                     let mutable = info.mutable;
+                    self.mark_var_used(*sym);
                     if require_mut && !mutable {
                         self.diags.error(
                             "E0061",
@@ -2909,6 +4271,17 @@ impl<'a> Checker<'a> {
                         volatile: false,
                         is_local_root: false,
                     });
+                }
+                if self.lookup_extern_symbol(None, *sym).is_some() {
+                    self.diags.error(
+                        "E0119",
+                        span,
+                        format!(
+                            "cannot take address of or mutate 'extern symbol' '{}' (it already evaluates to its link-time 'usize' address)",
+                            self.interner.resolve(*sym)
+                        ),
+                    );
+                    return None;
                 }
                 if self.lookup_mmio(None, *sym).is_some() {
                     self.diags.error(
@@ -3004,6 +4377,20 @@ impl<'a> Checker<'a> {
                             is_local_root: false,
                         });
                     }
+                    if self
+                        .lookup_extern_symbol(Some(target_mod), *field)
+                        .is_some()
+                    {
+                        self.diags.error(
+                            "E0119",
+                            span,
+                            format!(
+                                "cannot take address of or mutate 'extern symbol' '{}' (it already evaluates to its link-time 'usize' address)",
+                                self.interner.resolve(*field)
+                            ),
+                        );
+                        return None;
+                    }
                     if self.lookup_mmio(Some(target_mod), *field).is_some() {
                         self.diags.error(
                             "E0114",
@@ -3028,7 +4415,13 @@ impl<'a> Checker<'a> {
                 match place.ty.clone() {
                     Ty::Struct(struct_idx) => {
                         let st = &self.structs[struct_idx];
-                        let Some(&field_idx) = st.field_index.get(field) else {
+                        let field_idx = if st.bitfield_width.is_some()
+                            && self.interner.resolve(*field) == "raw"
+                        {
+                            0
+                        } else if let Some(&fi) = st.field_index.get(field) {
+                            fi
+                        } else {
                             self.diags.error(
                                 "E0063",
                                 *field_span,
@@ -3064,7 +4457,13 @@ impl<'a> Checker<'a> {
                                 );
                             }
                             let st = &self.structs[struct_idx];
-                            let Some(&field_idx) = st.field_index.get(field) else {
+                            let field_idx = if st.bitfield_width.is_some()
+                                && self.interner.resolve(*field) == "raw"
+                            {
+                                0
+                            } else if let Some(&fi) = st.field_index.get(field) {
+                                fi
+                            } else {
                                 self.diags.error(
                                     "E0063",
                                     *field_span,
@@ -3132,6 +4531,15 @@ impl<'a> Checker<'a> {
                                     "E0061",
                                     span,
                                     "cannot mutate element of immutable array",
+                                );
+                            }
+                            if let Some(cidx) = self.try_eval_const_int(*index, &Ty::Usize)
+                                && cidx >= len as u128
+                            {
+                                self.diags.error(
+                                    "E0502",
+                                    self.ast.expr(*index).span,
+                                    format!("array index {cidx} out of bounds for length {len}"),
                                 );
                             }
                             place.projs.push(PlaceProj::Index {
@@ -3327,6 +4735,22 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn lookup_const_resolved(
+        &self,
+        target_mod: Option<ModuleId>,
+        sym: SymbolId,
+    ) -> Option<(Ty, u128)> {
+        if let Some(m) = target_mod {
+            return self.consts_by_mod.get(&(m, sym)).cloned();
+        }
+        for m in self.visible_modules() {
+            if let Some(v) = self.consts_by_mod.get(&(m, sym)) {
+                return Some(v.clone());
+            }
+        }
+        None
+    }
+
     fn is_mmio_expr(&self, id: ExprId) -> bool {
         match &self.ast.expr(id).kind {
             ExprKind::Ident(sym) => {
@@ -3336,7 +4760,7 @@ impl<'a> Checker<'a> {
                 if let Some(sid) = self.lookup_static(None, *sym) {
                     return matches!(self.statics[sid].ty, Ty::MmioHandle(_));
                 }
-                if let Some((cty, _)) = self.lookup_const(None, *sym) {
+                if let Some((cty, _)) = self.lookup_const_resolved(None, *sym) {
                     return matches!(cty, Ty::MmioHandle(_));
                 }
                 self.lookup_mmio(None, *sym).is_some()
@@ -3349,7 +4773,7 @@ impl<'a> Checker<'a> {
                     if self.lookup_mmio(Some(target_mod), *field).is_some() {
                         return true;
                     }
-                    if let Some((cty, _)) = self.lookup_const(Some(target_mod), *field)
+                    if let Some((cty, _)) = self.lookup_const_resolved(Some(target_mod), *field)
                         && matches!(cty, Ty::MmioHandle(_))
                     {
                         return true;
@@ -3477,6 +4901,15 @@ impl<'a> Checker<'a> {
                                 ),
                             );
                             return;
+                        }
+                        if op != AssignOp::Assign && reg.access == MmioAccess::W1c {
+                            self.diags.warning(
+                                "W0002",
+                                stmt_span,
+                                format!(
+                                    "read-modify-write on 'w1c' register '{reg_name}' may clear unrelated status bits; write a mask directly with '=' or assign a specific bitfield"
+                                ),
+                            );
                         }
                         let reg_ty = Ty::from_reg_width(reg.width);
                         let width = reg.width;
@@ -3617,6 +5050,15 @@ impl<'a> Checker<'a> {
                         );
                         return;
                     }
+                    if op != AssignOp::Assign && r.access == MmioAccess::W1c {
+                        self.diags.warning(
+                            "W0002",
+                            stmt_span,
+                            format!(
+                                "read-modify-write on 'w1c' register '{reg_name}' may clear unrelated status bits; write a mask directly with '=' or assign a specific bitfield"
+                            ),
+                        );
+                    }
                     let reg_ty = Ty::from_reg_width(r.width);
                     let width = r.width;
                     let loc = self.build_mmio_location(target, block, reg);
@@ -3625,6 +5067,112 @@ impl<'a> Checker<'a> {
                     self.assign_targets
                         .insert(stmt_id, AssignTarget::MmioReg { loc, width });
                     return;
+                }
+            }
+            ExprKind::Field {
+                base,
+                field,
+                field_span,
+            } if !self.is_mmio_expr(*base) => {
+                // Check for assignment to a bitfield on an in-memory `@bitfield(T)` struct
+                if let Some(mut bp) = self.try_resolve_place_or_ptr(*base, false) {
+                    let sidx_opt = match &bp.ty {
+                        Ty::Struct(si) if self.structs[*si].bitfield_width.is_some() => {
+                            Some((*si, false))
+                        }
+                        Ty::Ptr { elem, .. } => match elem.as_ref() {
+                            Ty::Struct(si) if self.structs[*si].bitfield_width.is_some() => {
+                                Some((*si, true))
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some((sidx, is_ptr)) = sidx_opt
+                        && self.interner.resolve(*field) != "raw"
+                    {
+                        let width = self.structs[sidx].bitfield_width.unwrap();
+                        let bf_opt = self.structs[sidx].bitfields.get(field).copied();
+                        if let Some(bf) = bf_opt {
+                            if is_ptr {
+                                let Ty::Ptr {
+                                    mutable, volatile, ..
+                                } = bp.ty
+                                else {
+                                    unreachable!();
+                                };
+                                if !mutable {
+                                    self.diags.error(
+                                        "E0061",
+                                        target_node.span,
+                                        "cannot mutate bitfield through immutable pointer '*const ...'",
+                                    );
+                                }
+                                self.check_expr(*base, None);
+                                bp = ResolvedPlace {
+                                    base: PlaceBase::Deref(*base, Ty::Struct(sidx)),
+                                    projs: Vec::new(),
+                                    ty: Ty::Struct(sidx),
+                                    mutable,
+                                    volatile,
+                                    is_local_root: false,
+                                };
+                            } else if !bp.mutable {
+                                self.diags.error(
+                                    "E0061",
+                                    target_node.span,
+                                    "cannot mutate bitfield of immutable struct",
+                                );
+                            } else if let PlaceBase::Static(sid) = bp.base {
+                                self.record_static_read(sid, target_node.span);
+                                self.record_static_write(sid, target_node.span);
+                            }
+                            if op != AssignOp::Assign {
+                                self.diags.error(
+                                    "E0112",
+                                    stmt_span,
+                                    "compound assignment is not supported on bitfields; use '='",
+                                );
+                                return;
+                            }
+                            let reg_ty = Ty::from_reg_width(width);
+                            bp.projs.push(PlaceProj::Field {
+                                struct_idx: sidx,
+                                field_idx: 0,
+                                field_ty: reg_ty.clone(),
+                            });
+                            bp.ty = reg_ty.clone();
+                            let expected_ty = if bf.is_single_bit { Ty::Bool } else { reg_ty };
+                            let val_ty = self.check_expr(value, Some(&expected_ty));
+                            self.expect_assignable(
+                                &expected_ty,
+                                &val_ty,
+                                self.ast.expr(value).span,
+                            );
+                            self.assign_targets.insert(
+                                stmt_id,
+                                AssignTarget::StructBitfield {
+                                    place: bp,
+                                    width,
+                                    lo: bf.lo,
+                                    hi: bf.hi,
+                                    is_single_bit: bf.is_single_bit,
+                                },
+                            );
+                            return;
+                        } else {
+                            self.diags.error(
+                                "E0063",
+                                *field_span,
+                                format!(
+                                    "bitfield struct '{}' has no field '{}'",
+                                    self.interner.resolve(self.structs[sidx].name),
+                                    self.interner.resolve(*field)
+                                ),
+                            );
+                            return;
+                        }
+                    }
                 }
             }
             _ => {}
@@ -3642,18 +5190,31 @@ impl<'a> Checker<'a> {
             }
         }
         let target_ty = place.ty.clone();
-        if op != AssignOp::Assign && !target_ty.is_int() && target_ty != Ty::Error {
+        self.check_fp_allowed(&target_ty, stmt_span);
+        let float_compound_ok = target_ty.is_float()
+            && matches!(
+                op,
+                AssignOp::AddAssign | AssignOp::SubAssign | AssignOp::MulAssign
+            );
+        if op != AssignOp::Assign
+            && !target_ty.is_int()
+            && !float_compound_ok
+            && target_ty != Ty::Error
+        {
             self.diags.error(
                 "E0071",
                 stmt_span,
                 format!(
-                    "compound assignment requires integer target, found '{}'",
+                    "compound assignment requires numeric target, found '{}'",
                     target_ty.display()
                 ),
             );
         }
         let val_ty = self.check_expr(value, Some(&target_ty));
         self.expect_assignable(&target_ty, &val_ty, self.ast.expr(value).span);
+        if val_ty == Ty::FloatLit && target_ty.is_float() {
+            self.expr_types[value.0 as usize] = target_ty.clone();
+        }
         // Check if a pointer/slice to a `static mut` is escaping a `critical` block into an outer local
         if self.critical_depth > 0
             && let PlaceBase::Local(sym) = place.base
@@ -3753,6 +5314,16 @@ impl<'a> Checker<'a> {
                     Ty::IntLit
                 }
             }
+            ExprKind::FloatLit(_) => {
+                if let Some(exp) = expected.filter(|t| t.is_float() && **t != Ty::FloatLit) {
+                    self.check_fp_allowed(exp, span);
+                    exp.clone()
+                } else {
+                    let def = if self.ptr_bits < 64 { Ty::F32 } else { Ty::F64 };
+                    self.check_fp_allowed(&def, span);
+                    Ty::FloatLit
+                }
+            }
             ExprKind::BoolLit(_) => Ty::Bool,
             ExprKind::StrLit(_) => Ty::Slice {
                 mutable: false,
@@ -3761,11 +5332,17 @@ impl<'a> Checker<'a> {
             },
             ExprKind::Ident(sym) => {
                 if let Some(v) = self.lookup_var(*sym) {
-                    v.ty.clone()
+                    let ty = v.ty.clone();
+                    self.mark_var_used(*sym);
+                    self.check_fp_allowed(&ty, span);
+                    ty
                 } else if let Some(sid) = self.lookup_static(None, *sym) {
                     self.record_static_read(sid, span);
                     self.expr_res[id.0 as usize] = ExprResolution::Static(sid);
                     self.statics[sid].ty.clone()
+                } else if let Some(esid) = self.lookup_extern_symbol(None, *sym) {
+                    self.expr_res[id.0 as usize] = ExprResolution::ExternSymbol(esid);
+                    Ty::Usize
                 } else if let Some(target_mod) = self.resolve_ns_alias(*sym) {
                     Ty::Module(target_mod)
                 } else if let Some(block_idx) = self.lookup_mmio(None, *sym) {
@@ -3796,6 +5373,11 @@ impl<'a> Checker<'a> {
                             self.record_static_read(sid, span);
                             self.expr_res[id.0 as usize] = ExprResolution::Static(sid);
                             self.statics[sid].ty.clone()
+                        } else if let Some(esid) =
+                            self.lookup_extern_symbol(Some(target_mod), *field)
+                        {
+                            self.expr_res[id.0 as usize] = ExprResolution::ExternSymbol(esid);
+                            Ty::Usize
                         } else if let Some((cty, cval)) =
                             self.lookup_const(Some(target_mod), *field)
                         {
@@ -3911,7 +5493,44 @@ impl<'a> Checker<'a> {
                     }
                     Ty::Struct(struct_idx) => {
                         let st = &self.structs[struct_idx];
-                        if let Some(&field_idx) = st.field_index.get(field) {
+                        if let Some(bw) = st.bitfield_width {
+                            if self.interner.resolve(*field) == "raw" {
+                                self.expr_res[id.0 as usize] = ExprResolution::StructField {
+                                    struct_idx,
+                                    field_idx: 0,
+                                };
+                                self.expr_volatile[id.0 as usize] =
+                                    self.expr_volatile[base.0 as usize];
+                                Ty::from_reg_width(bw)
+                            } else if let Some(&bf) = st.bitfields.get(field) {
+                                self.expr_res[id.0 as usize] = ExprResolution::StructBitfieldRead {
+                                    struct_idx,
+                                    width: bw,
+                                    lo: bf.lo,
+                                    hi: bf.hi,
+                                    is_single_bit: bf.is_single_bit,
+                                    deref: false,
+                                };
+                                self.expr_volatile[id.0 as usize] =
+                                    self.expr_volatile[base.0 as usize];
+                                if bf.is_single_bit {
+                                    Ty::Bool
+                                } else {
+                                    Ty::from_reg_width(bw)
+                                }
+                            } else {
+                                self.diags.error(
+                                    "E0063",
+                                    *field_span,
+                                    format!(
+                                        "bitfield struct '{}' has no field '{}'",
+                                        self.interner.resolve(st.name),
+                                        self.interner.resolve(*field)
+                                    ),
+                                );
+                                Ty::Error
+                            }
+                        } else if let Some(&field_idx) = st.field_index.get(field) {
                             self.expr_res[id.0 as usize] = ExprResolution::StructField {
                                 struct_idx,
                                 field_idx,
@@ -3934,12 +5553,55 @@ impl<'a> Checker<'a> {
                     Ty::Ptr { volatile, elem, .. } => match *elem {
                         Ty::Struct(struct_idx) => {
                             let st = &self.structs[struct_idx];
-                            if let Some(&field_idx) = st.field_index.get(field) {
+                            let is_vol = volatile || self.expr_volatile[base.0 as usize];
+                            if let Some(bw) = st.bitfield_width {
+                                if self.interner.resolve(*field) == "raw" {
+                                    self.expr_res[id.0 as usize] =
+                                        ExprResolution::DerefStructField {
+                                            struct_idx,
+                                            field_idx: 0,
+                                        };
+                                    self.expr_volatile[id.0 as usize] = is_vol;
+                                    if is_vol && let Some(cur) = self.current_fn {
+                                        self.fn_reads_volatile.insert(cur, true);
+                                    }
+                                    Ty::from_reg_width(bw)
+                                } else if let Some(&bf) = st.bitfields.get(field) {
+                                    self.expr_res[id.0 as usize] =
+                                        ExprResolution::StructBitfieldRead {
+                                            struct_idx,
+                                            width: bw,
+                                            lo: bf.lo,
+                                            hi: bf.hi,
+                                            is_single_bit: bf.is_single_bit,
+                                            deref: true,
+                                        };
+                                    self.expr_volatile[id.0 as usize] = is_vol;
+                                    if is_vol && let Some(cur) = self.current_fn {
+                                        self.fn_reads_volatile.insert(cur, true);
+                                    }
+                                    if bf.is_single_bit {
+                                        Ty::Bool
+                                    } else {
+                                        Ty::from_reg_width(bw)
+                                    }
+                                } else {
+                                    self.diags.error(
+                                        "E0063",
+                                        *field_span,
+                                        format!(
+                                            "bitfield struct '{}' has no field '{}'",
+                                            self.interner.resolve(st.name),
+                                            self.interner.resolve(*field)
+                                        ),
+                                    );
+                                    Ty::Error
+                                }
+                            } else if let Some(&field_idx) = st.field_index.get(field) {
                                 self.expr_res[id.0 as usize] = ExprResolution::DerefStructField {
                                     struct_idx,
                                     field_idx,
                                 };
-                                let is_vol = volatile || self.expr_volatile[base.0 as usize];
                                 self.expr_volatile[id.0 as usize] = is_vol;
                                 if is_vol && let Some(cur) = self.current_fn {
                                     self.fn_reads_volatile.insert(cur, true);
@@ -3999,7 +5661,7 @@ impl<'a> Checker<'a> {
                 match base_ty {
                     Ty::MmioArrayRef { block, reg } => {
                         let arr = self.mmio_blocks[block].regs[reg].array.unwrap();
-                        if let Some(cidx) = self.eval_const_int(*index, &Ty::Usize)
+                        if let Some(cidx) = self.try_eval_const_int(*index, &Ty::Usize)
                             && cidx >= arr.len as u128
                         {
                             self.diags.error(
@@ -4022,7 +5684,18 @@ impl<'a> Checker<'a> {
                         }
                         *elem
                     }
-                    Ty::Array { elem, .. } => *elem,
+                    Ty::Array { elem, len } => {
+                        if let Some(cidx) = self.try_eval_const_int(*index, &Ty::Usize)
+                            && cidx >= len as u128
+                        {
+                            self.diags.error(
+                                "E0502",
+                                self.ast.expr(*index).span,
+                                format!("array index {cidx} out of bounds for length {len}"),
+                            );
+                        }
+                        *elem
+                    }
                     Ty::Error => Ty::Error,
                     other => {
                         self.diags.error(
@@ -4081,7 +5754,7 @@ impl<'a> Checker<'a> {
                 }
                 let max_align = self.mmio_blocks[block_idx].max_align;
                 let max_end = self.mmio_blocks[block_idx].max_end_offset;
-                if let Some(cval) = self.eval_const_int(*addr, &Ty::Usize) {
+                if let Some(cval) = self.try_eval_const_int(*addr, &Ty::Usize) {
                     let base_u64 = cval as u64;
                     if !base_u64.is_multiple_of(max_align) {
                         self.diags.error(
@@ -4115,7 +5788,7 @@ impl<'a> Checker<'a> {
                     let st = self.check_expr(s, Some(&Ty::Usize));
                     self.expect_assignable(&Ty::Usize, &st, self.ast.expr(s).span);
                     any_vol |= self.expr_volatile[s.0 as usize];
-                    self.eval_const_int(s, &Ty::Usize)
+                    self.try_eval_const_int(s, &Ty::Usize)
                 } else {
                     Some(0)
                 };
@@ -4123,7 +5796,7 @@ impl<'a> Checker<'a> {
                     let et = self.check_expr(e, Some(&Ty::Usize));
                     self.expect_assignable(&Ty::Usize, &et, self.ast.expr(e).span);
                     any_vol |= self.expr_volatile[e.0 as usize];
-                    self.eval_const_int(e, &Ty::Usize)
+                    self.try_eval_const_int(e, &Ty::Usize)
                 } else {
                     None
                 };
@@ -4271,6 +5944,20 @@ impl<'a> Checker<'a> {
                 self.match_exprs.insert(id, resolved);
                 res_ty
             }
+            ExprKind::If {
+                cond,
+                then_stmts,
+                then_tail,
+                else_branch,
+            } => self.check_if_expr(
+                id,
+                *cond,
+                then_stmts,
+                *then_tail,
+                else_branch.as_ref(),
+                expected,
+                span,
+            ),
             ExprKind::Call {
                 callee,
                 callee_span,
@@ -4302,6 +5989,135 @@ impl<'a> Checker<'a> {
                             );
                         }
                         self.expr_res[id.0 as usize] = ExprResolution::Assert;
+                        self.expr_types[id.0 as usize] = Ty::Unit;
+                        return Ty::Unit;
+                    }
+                    // Built-in bit manipulation intrinsics
+                    let bit_op = match cname {
+                        "clz" => Some(BitIntrinsicOp::Clz),
+                        "ctz" => Some(BitIntrinsicOp::Ctz),
+                        "popcnt" => Some(BitIntrinsicOp::Popcnt),
+                        "bswap" => Some(BitIntrinsicOp::Bswap),
+                        "bitrev" => Some(BitIntrinsicOp::Bitrev),
+                        _ => None,
+                    };
+                    if let Some(bop) = bit_op {
+                        if args.len() != 1 {
+                            self.diags.error(
+                                "E0066",
+                                span,
+                                format!("'{cname}' expects 1 argument, found {}", args.len()),
+                            );
+                            for a in args {
+                                self.check_expr(*a, None);
+                            }
+                            return Ty::Error;
+                        }
+                        let mut arg_ty = self.check_expr(args[0], expected);
+                        if arg_ty == Ty::IntLit {
+                            arg_ty = expected
+                                .filter(|t| t.is_int() && **t != Ty::IntLit)
+                                .cloned()
+                                .unwrap_or(Ty::U64);
+                            self.expr_types[args[0].0 as usize] = arg_ty.clone();
+                        }
+                        if !arg_ty.is_int() && arg_ty != Ty::Error {
+                            self.diags.error(
+                                "E0071",
+                                self.ast.expr(args[0]).span,
+                                format!(
+                                    "'{cname}' requires an integer operand, found '{}'",
+                                    arg_ty.display()
+                                ),
+                            );
+                            return Ty::Error;
+                        }
+                        if bop == BitIntrinsicOp::Bswap
+                            && arg_ty.int_bits_for(self.ptr_bits).unwrap_or(64) < 16
+                        {
+                            self.diags.error(
+                                "E0071",
+                                self.ast.expr(args[0]).span,
+                                "'bswap' requires an integer type of at least 16 bits",
+                            );
+                            return Ty::Error;
+                        }
+                        self.expr_volatile[id.0 as usize] = self.expr_volatile[args[0].0 as usize];
+                        self.expr_res[id.0 as usize] = ExprResolution::BitIntrinsic(bop);
+                        self.expr_types[id.0 as usize] = arg_ty.clone();
+                        return arg_ty;
+                    }
+                    // Built-in bit rotation intrinsics (`rotl`, `rotr`)
+                    let rot_op = match cname {
+                        "rotl" => Some(RotIntrinsicOp::Rotl),
+                        "rotr" => Some(RotIntrinsicOp::Rotr),
+                        _ => None,
+                    };
+                    if let Some(rop) = rot_op {
+                        if args.len() != 2 {
+                            self.diags.error(
+                                "E0066",
+                                span,
+                                format!("'{cname}' expects 2 arguments, found {}", args.len()),
+                            );
+                            for a in args {
+                                self.check_expr(*a, None);
+                            }
+                            return Ty::Error;
+                        }
+                        let lt = self.check_expr(args[0], expected);
+                        let hint = if lt != Ty::IntLit && lt != Ty::Error {
+                            Some(&lt)
+                        } else {
+                            expected
+                        };
+                        let rt = self.check_expr(args[1], hint);
+                        let mut resolved = self.unify_numeric(&lt, &rt, args[0], args[1]);
+                        if resolved == Ty::IntLit {
+                            resolved = Ty::U64;
+                            self.expr_types[args[0].0 as usize] = Ty::U64;
+                            self.expr_types[args[1].0 as usize] = Ty::U64;
+                        }
+                        if !resolved.is_int() && resolved != Ty::Error {
+                            self.diags.error(
+                                "E0071",
+                                span,
+                                format!(
+                                    "'{cname}' requires integer operands, found '{}' and '{}'",
+                                    lt.display(),
+                                    rt.display()
+                                ),
+                            );
+                            return Ty::Error;
+                        }
+                        self.expr_volatile[id.0 as usize] = self.expr_volatile[args[0].0 as usize]
+                            || self.expr_volatile[args[1].0 as usize];
+                        self.expr_res[id.0 as usize] = ExprResolution::RotIntrinsic(rop);
+                        self.expr_types[id.0 as usize] = resolved.clone();
+                        return resolved;
+                    }
+                    // Built-in memory barriers (`fence`, `dmb`, `dsb`, `isb`)
+                    let barrier_op = match cname {
+                        "fence" => Some(BarrierIntrinsicOp::Fence),
+                        "dmb" => Some(BarrierIntrinsicOp::Dmb),
+                        "dsb" => Some(BarrierIntrinsicOp::Dsb),
+                        "isb" => Some(BarrierIntrinsicOp::Isb),
+                        _ => None,
+                    };
+                    if let Some(bar) = barrier_op {
+                        if !args.is_empty() {
+                            self.diags.error(
+                                "E0066",
+                                span,
+                                format!("'{cname}' takes no arguments, found {}", args.len()),
+                            );
+                            for a in args {
+                                self.check_expr(*a, None);
+                            }
+                            return Ty::Error;
+                        }
+                        self.expr_res[id.0 as usize] = ExprResolution::Barrier(bar);
+                        self.expr_types[id.0 as usize] = Ty::Unit;
                         return Ty::Unit;
                     }
                     if cname == "assert_eq" {
@@ -4317,7 +6133,10 @@ impl<'a> Checker<'a> {
                             return Ty::Error;
                         }
                         let lhs_ty = self.check_expr(args[0], None);
-                        let rhs_hint = if lhs_ty != Ty::IntLit && lhs_ty != Ty::Error {
+                        let rhs_hint = if lhs_ty != Ty::IntLit
+                            && lhs_ty != Ty::FloatLit
+                            && lhs_ty != Ty::Error
+                        {
                             Some(&lhs_ty)
                         } else {
                             None
@@ -4329,12 +6148,20 @@ impl<'a> Checker<'a> {
                             let l = self.check_expr(args[0], Some(&Ty::U64));
                             let r = self.check_expr(args[1], Some(&Ty::U64));
                             (l, r)
+                        } else if lhs_ty == Ty::FloatLit && rhs_ty.is_float() {
+                            (self.check_expr(args[0], Some(&rhs_ty)), rhs_ty)
+                        } else if lhs_ty == Ty::FloatLit && rhs_ty == Ty::FloatLit {
+                            let def = if self.ptr_bits < 64 { Ty::F32 } else { Ty::F64 };
+                            let l = self.check_expr(args[0], Some(&def));
+                            let r = self.check_expr(args[1], Some(&def));
+                            (l, r)
                         } else {
                             (lhs_ty, rhs_ty)
                         };
                         if lty != Ty::Error && rty != Ty::Error {
                             let comparable = lty == rty
                                 && (lty.is_int()
+                                    || lty.is_float()
                                     || lty == Ty::Bool
                                     || matches!(lty, Ty::Enum(_) | Ty::Ptr { .. }));
                             if !comparable {
@@ -4350,6 +6177,7 @@ impl<'a> Checker<'a> {
                             }
                         }
                         self.expr_res[id.0 as usize] = ExprResolution::AssertEq;
+                        self.expr_types[id.0 as usize] = Ty::Unit;
                         return Ty::Unit;
                     }
                 }
@@ -4391,13 +6219,18 @@ impl<'a> Checker<'a> {
                     };
                     self.check_call_target(id, fn_id, *callee_span, args, span)
                 } else if let Some(place) = self.resolve_ident_atomic_place(*ns, *ns_span) {
+                    self.mark_var_used(*ns);
                     self.check_atomic_method(id, place, *callee, *callee_span, args, span)
+                } else if let Some(ret) =
+                    self.try_check_ident_struct_method(id, *ns, *callee, *callee_span, args, span)
+                {
+                    ret
                 } else {
                     self.diags.error(
                         "E0081",
                         *ns_span,
                         format!(
-                            "unknown import namespace or atomic variable '{}'",
+                            "unknown import namespace or variable '{}'",
                             self.interner.resolve(*ns)
                         ),
                     );
@@ -4416,22 +6249,7 @@ impl<'a> Checker<'a> {
                 if let Some(place) = self.resolve_expr_atomic_place(*receiver) {
                     self.check_atomic_method(id, place, *method, *method_span, args, span)
                 } else {
-                    let rty = self.check_expr(*receiver, None);
-                    for a in args {
-                        self.check_expr(*a, None);
-                    }
-                    if rty != Ty::Error {
-                        self.diags.error(
-                            "E0065",
-                            *method_span,
-                            format!(
-                                "type '{}' has no method '{}'",
-                                rty.display(),
-                                self.interner.resolve(*method)
-                            ),
-                        );
-                    }
-                    Ty::Error
+                    self.check_expr_struct_method(id, *receiver, *method, *method_span, args, span)
                 }
             }
             ExprKind::Unary { op, expr } => {
@@ -4451,7 +6269,7 @@ impl<'a> Checker<'a> {
                         if let ExprKind::IntLit(val) = self.ast.expr(*expr).kind {
                             if let Some(exp) = expected.filter(|t| t.is_int() && **t != Ty::IntLit)
                             {
-                                let bits = exp.int_bits().unwrap_or(64);
+                                let bits = exp.int_bits_for(self.ptr_bits).unwrap_or(64);
                                 if exp.is_signed() {
                                     let max_neg = 1u128 << (bits - 1);
                                     if val > max_neg {
@@ -4482,15 +6300,18 @@ impl<'a> Checker<'a> {
                             }
                         } else {
                             let t = self.check_expr(*expr, expected);
-                            if !t.is_int() && t != Ty::Error {
+                            if !t.is_int() && !t.is_float() && t != Ty::Error {
                                 self.diags.error(
                                     "E0068",
                                     span,
                                     format!(
-                                        "unary operator requires integer, found '{}'",
+                                        "unary operator requires numeric operand, found '{}'",
                                         t.display()
                                     ),
                                 );
+                            }
+                            if t.is_float() {
+                                self.check_fp_allowed(&t, span);
                             }
                             t
                         }
@@ -4586,14 +6407,28 @@ impl<'a> Checker<'a> {
                     | BinaryOp::Gt
                     | BinaryOp::Ge => {
                         let lt = self.check_expr(*lhs, None);
-                        let rt =
-                            self.check_expr(*rhs, if lt != Ty::IntLit { Some(&lt) } else { None });
-                        let resolved = self.unify_numeric(&lt, &rt, *lhs, *rhs);
+                        let rhs_hint = if lt != Ty::IntLit && lt != Ty::FloatLit {
+                            Some(&lt)
+                        } else {
+                            None
+                        };
+                        let rt = self.check_expr(*rhs, rhs_hint);
+                        let mut resolved = self.unify_numeric(&lt, &rt, *lhs, *rhs);
+                        if resolved == Ty::FloatLit {
+                            let def = if self.ptr_bits < 64 { Ty::F32 } else { Ty::F64 };
+                            self.expr_types[lhs.0 as usize] = def.clone();
+                            self.expr_types[rhs.0 as usize] = def.clone();
+                            resolved = def;
+                        }
+                        if resolved.is_float() {
+                            self.check_fp_allowed(&resolved, span);
+                        }
                         let both_ptrs = matches!((&lt, &rt), (Ty::Ptr { .. }, Ty::Ptr { .. }));
                         if matches!(
                             op,
                             BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
                         ) && !resolved.is_int()
+                            && !resolved.is_float()
                             && !both_ptrs
                             && resolved != Ty::Error
                         {
@@ -4601,7 +6436,7 @@ impl<'a> Checker<'a> {
                                 "E0069",
                                 span,
                                 format!(
-                                    "ordering comparison requires integer or pointer operands, found '{}'",
+                                    "ordering comparison requires numeric or pointer operands, found '{}'",
                                     resolved.display()
                                 ),
                             );
@@ -4609,6 +6444,8 @@ impl<'a> Checker<'a> {
                             && lt != rt
                             && lt != Ty::IntLit
                             && rt != Ty::IntLit
+                            && lt != Ty::FloatLit
+                            && rt != Ty::FloatLit
                             && lt != Ty::Error
                             && rt != Ty::Error
                         {
@@ -4641,25 +6478,62 @@ impl<'a> Checker<'a> {
                     | BinaryOp::Shl
                     | BinaryOp::Shr => {
                         let lt = self.check_expr(*lhs, expected);
-                        let hint = if lt != Ty::IntLit && lt != Ty::Error {
+                        let hint = if lt != Ty::IntLit && lt != Ty::FloatLit && lt != Ty::Error {
                             Some(&lt)
                         } else {
                             expected
                         };
                         let rt = self.check_expr(*rhs, hint);
                         let resolved = self.unify_numeric(&lt, &rt, *lhs, *rhs);
-                        if !resolved.is_int() && resolved != Ty::Error {
+                        let float_op_ok = resolved.is_float()
+                            && matches!(
+                                op,
+                                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
+                            );
+                        if !resolved.is_int() && !float_op_ok && resolved != Ty::Error {
                             self.diags.error(
                                 "E0071",
                                 span,
                                 format!(
-                                    "arithmetic/bitwise operator requires integer operands, found '{}' and '{}'",
+                                    "arithmetic/bitwise operator requires compatible numeric operands, found '{}' and '{}'",
                                     lt.display(),
                                     rt.display()
                                 ),
                             );
                             Ty::Error
                         } else {
+                            if resolved.is_float() {
+                                self.check_fp_allowed(&resolved, span);
+                            }
+                            if matches!(op, BinaryOp::Div | BinaryOp::Rem)
+                                && self.ptr_bits < 64
+                                && matches!(resolved, Ty::U64 | Ty::I64)
+                            {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        "E0608",
+                                        span,
+                                        "64-bit integer division/remainder on 32-bit targets requires software runtime libcalls, which are forbidden in Mantle",
+                                    )
+                                    .with_note(
+                                        "use 32-bit integers ('u32'/'i32'/'usize') or power-of-two shifts/masks on 32-bit MCUs",
+                                    ),
+                                );
+                            }
+                            if matches!(op, BinaryOp::Shl | BinaryOp::Shr)
+                                && let Some(bits) = resolved.int_bits_for(self.ptr_bits)
+                                && let Some(cval) = self.try_eval_const_int(*rhs, &resolved)
+                                && cval >= bits as u128
+                            {
+                                self.diags.error(
+                                    "E0503",
+                                    self.ast.expr(*rhs).span,
+                                    format!(
+                                        "shift amount out of bounds for type '{}' (must be < {bits})",
+                                        resolved.display()
+                                    ),
+                                );
+                            }
                             resolved
                         }
                     }
@@ -4670,10 +6544,11 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Cast { expr, ty } => {
                 let target = self.resolve_type(*ty);
-                let hint = if target.is_int()
+                let hint = if (target.is_int() || target.is_float())
                     && matches!(
                         &self.ast.expr(*expr).kind,
                         ExprKind::IntLit(_)
+                            | ExprKind::FloatLit(_)
                             | ExprKind::Unary {
                                 op: UnaryOp::Neg,
                                 ..
@@ -4685,9 +6560,19 @@ impl<'a> Checker<'a> {
                 };
                 let src_ty = self.check_expr(*expr, hint);
                 self.expr_volatile[id.0 as usize] = self.expr_volatile[expr.0 as usize];
+                let is_scalar_enum = |t: &Ty| match t {
+                    Ty::Enum(idx) => !self.enums[*idx].is_tagged,
+                    _ => false,
+                };
                 let scalar_cast =
-                    (src_ty.is_int() || src_ty == Ty::Bool || matches!(src_ty, Ty::Enum(_)))
-                        && (target.is_int() || target == Ty::Bool || matches!(target, Ty::Enum(_)));
+                    (src_ty.is_int() || src_ty == Ty::Bool || is_scalar_enum(&src_ty))
+                        && (target.is_int() || target == Ty::Bool || is_scalar_enum(&target));
+                let float_cast = (src_ty.is_float() && (target.is_float() || target.is_int()))
+                    || (src_ty.is_int() && target.is_float());
+                if float_cast {
+                    self.check_fp_allowed(&src_ty, span);
+                    self.check_fp_allowed(&target, span);
+                }
                 let ptr_cast = matches!(&src_ty, Ty::Ptr { .. })
                     && (matches!(&target, Ty::Ptr { .. }) || target.is_int())
                     || (src_ty.is_int() && matches!(&target, Ty::Ptr { .. }));
@@ -4696,6 +6581,7 @@ impl<'a> Checker<'a> {
                     (Ty::Slice { elem: e1, .. }, Ty::Slice { elem: e2, .. }) if e1 == e2
                 );
                 if !scalar_cast
+                    && !float_cast
                     && !ptr_cast
                     && !slice_cast
                     && src_ty != Ty::Error
@@ -4758,11 +6644,151 @@ impl<'a> Checker<'a> {
                     );
                     return Ty::Error;
                 };
+                if en.variant_payloads.contains_key(member) {
+                    self.diags.error(
+                        "E0075",
+                        *member_span,
+                        format!(
+                            "enum variant '{}::{}' requires a payload argument",
+                            self.interner.resolve(en.name),
+                            self.interner.resolve(*member)
+                        ),
+                    );
+                    return Ty::Error;
+                }
                 self.expr_res[id.0 as usize] = ExprResolution::EnumVariant {
                     enum_idx,
                     value: val,
                 };
                 Ty::Enum(enum_idx)
+            }
+            ExprKind::PathCall {
+                ns,
+                base,
+                base_span,
+                member,
+                member_span,
+                args,
+            } => {
+                let target_mod = match ns {
+                    Some((ns_sym, ns_span)) => match self.resolve_ns_alias(*ns_sym) {
+                        Some(m) => Some(m),
+                        None => {
+                            self.diags.error(
+                                "E0081",
+                                *ns_span,
+                                format!(
+                                    "unknown import namespace '{}'",
+                                    self.interner.resolve(*ns_sym)
+                                ),
+                            );
+                            for a in args {
+                                self.check_expr(*a, None);
+                            }
+                            return Ty::Error;
+                        }
+                    },
+                    None => None,
+                };
+                // 1. Tagged enum variant constructor `Enum::Variant(payload)`
+                if let Some(enum_idx) = self.lookup_enum(target_mod, *base) {
+                    let ename = self.enums[enum_idx].name;
+                    let Some(&tag) = self.enums[enum_idx].variants.get(member) else {
+                        self.diags.error(
+                            "E0075",
+                            *member_span,
+                            format!(
+                                "enum '{}' has no variant '{}'",
+                                self.interner.resolve(ename),
+                                self.interner.resolve(*member)
+                            ),
+                        );
+                        for a in args {
+                            self.check_expr(*a, None);
+                        }
+                        return Ty::Error;
+                    };
+                    let Some(payload_ty) =
+                        self.enums[enum_idx].variant_payloads.get(member).cloned()
+                    else {
+                        self.diags.error(
+                            "E0075",
+                            *member_span,
+                            format!(
+                                "unit variant '{}::{}' does not take a payload",
+                                self.interner.resolve(ename),
+                                self.interner.resolve(*member)
+                            ),
+                        );
+                        for a in args {
+                            self.check_expr(*a, None);
+                        }
+                        return Ty::Error;
+                    };
+                    if args.len() != 1 {
+                        self.diags.error(
+                            "E0066",
+                            span,
+                            format!(
+                                "variant '{}::{}' expects 1 payload argument, found {}",
+                                self.interner.resolve(ename),
+                                self.interner.resolve(*member),
+                                args.len()
+                            ),
+                        );
+                        for a in args {
+                            self.check_expr(*a, None);
+                        }
+                        return Ty::Error;
+                    }
+                    let aty = self.check_expr(args[0], Some(&payload_ty));
+                    self.expect_assignable(&payload_ty, &aty, self.ast.expr(args[0]).span);
+                    self.expr_volatile[id.0 as usize] = self.expr_volatile[args[0].0 as usize];
+                    self.expr_res[id.0 as usize] = ExprResolution::TaggedEnumInit {
+                        enum_idx,
+                        tag,
+                        payload_ty,
+                    };
+                    self.expr_types[id.0 as usize] = Ty::Enum(enum_idx);
+                    return Ty::Enum(enum_idx);
+                }
+                // 2. Associated function call `Struct::func(args...)` (also works through type alias)
+                let struct_idx = self.lookup_struct(target_mod, *base).or_else(|| {
+                    if let Some(Ty::Struct(si)) = self.lookup_type_alias(target_mod, *base) {
+                        Some(si)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(sidx) = struct_idx {
+                    if let Some(&fn_id) = self.impl_methods.get(&(sidx, *member)) {
+                        let rty = self.check_call_target(id, fn_id, *member_span, args, span);
+                        self.expr_types[id.0 as usize] = rty.clone();
+                        return rty;
+                    }
+                    self.diags.error(
+                        "E0065",
+                        *member_span,
+                        format!(
+                            "struct '{}' has no associated function '{}'",
+                            self.interner.resolve(self.structs[sidx].name),
+                            self.interner.resolve(*member)
+                        ),
+                    );
+                    for a in args {
+                        self.check_expr(*a, None);
+                    }
+                    return Ty::Error;
+                }
+                self.diags.error(
+                    "E0074",
+                    *base_span,
+                    format!("unknown enum or struct '{}'", self.interner.resolve(*base)),
+                );
+                for a in args {
+                    self.check_expr(*a, None);
+                }
+                Ty::Error
             }
             ExprKind::StructLit {
                 ns,
@@ -4795,6 +6821,66 @@ impl<'a> Checker<'a> {
                     );
                     return Ty::Error;
                 };
+                if let Some(bw) = self.structs[struct_idx].bitfield_width {
+                    let reg_ty = Ty::from_reg_width(bw);
+                    if fields.len() == 1 && self.interner.resolve(fields[0].0) == "raw" {
+                        let actual = self.check_expr(fields[0].2, Some(&reg_ty));
+                        self.expect_assignable(&reg_ty, &actual, self.ast.expr(fields[0].2).span);
+                        self.expr_volatile[id.0 as usize] =
+                            self.expr_volatile[fields[0].2.0 as usize];
+                        self.expr_res[id.0 as usize] = ExprResolution::BitfieldLit {
+                            struct_idx,
+                            width: bw,
+                            is_raw: true,
+                        };
+                        self.expr_types[id.0 as usize] = Ty::Struct(struct_idx);
+                        return Ty::Struct(struct_idx);
+                    }
+                    let bfs = self.structs[struct_idx].bitfields.clone();
+                    let mut seen_bf: HashSet<SymbolId> = HashSet::new();
+                    let mut any_vol = false;
+                    for &(f_sym, f_span, f_expr) in fields {
+                        let Some(bf) = bfs.get(&f_sym) else {
+                            self.diags.error(
+                                "E0063",
+                                f_span,
+                                format!(
+                                    "bitfield struct '{}' has no field '{}'",
+                                    self.interner.resolve(*name),
+                                    self.interner.resolve(f_sym)
+                                ),
+                            );
+                            self.check_expr(f_expr, None);
+                            continue;
+                        };
+                        if !seen_bf.insert(f_sym) {
+                            self.diags.error(
+                                "E0077",
+                                f_span,
+                                format!(
+                                    "duplicate field '{}' in bitfield struct literal",
+                                    self.interner.resolve(f_sym)
+                                ),
+                            );
+                        }
+                        let exp_ty = if bf.is_single_bit {
+                            Ty::Bool
+                        } else {
+                            reg_ty.clone()
+                        };
+                        let actual = self.check_expr(f_expr, Some(&exp_ty));
+                        self.expect_assignable(&exp_ty, &actual, self.ast.expr(f_expr).span);
+                        any_vol |= self.expr_volatile[f_expr.0 as usize];
+                    }
+                    self.expr_volatile[id.0 as usize] = any_vol;
+                    self.expr_res[id.0 as usize] = ExprResolution::BitfieldLit {
+                        struct_idx,
+                        width: bw,
+                        is_raw: false,
+                    };
+                    self.expr_types[id.0 as usize] = Ty::Struct(struct_idx);
+                    return Ty::Struct(struct_idx);
+                }
                 let st_fields = self.structs[struct_idx].fields.clone();
                 let st_index = self.structs[struct_idx].field_index.clone();
                 let mut seen = vec![false; st_fields.len()];
@@ -4875,7 +6961,18 @@ impl<'a> Checker<'a> {
                 }
             }
             ExprKind::ArrayRepeat { value, len } => {
-                if *len == 0 {
+                let resolved_len = match self.eval_const_int(*len, &Ty::Usize) {
+                    Some(v) => v as u64,
+                    None => {
+                        self.diags.error(
+                            "E0042",
+                            self.ast.expr(*len).span,
+                            "array repeat length must be a compile-time constant integer expression",
+                        );
+                        1
+                    }
+                };
+                if resolved_len == 0 {
                     self.diags
                         .error("E0032", span, "array length must be at least 1");
                 }
@@ -4899,8 +6996,53 @@ impl<'a> Checker<'a> {
                 self.expr_volatile[id.0 as usize] = self.expr_volatile[value.0 as usize];
                 Ty::Array {
                     elem: Box::new(final_elem),
-                    len: *len,
+                    len: resolved_len,
                 }
+            }
+            ExprKind::SizeOf(ty_id) => {
+                let ty = self.resolve_type(*ty_id);
+                let (sz, _) = self.layout_of(&ty, span);
+                self.expr_res[id.0 as usize] = ExprResolution::ConstInt(sz as u128);
+                Ty::Usize
+            }
+            ExprKind::AlignOf(ty_id) => {
+                let ty = self.resolve_type(*ty_id);
+                let (_, al) = self.layout_of(&ty, span);
+                self.expr_res[id.0 as usize] = ExprResolution::ConstInt(al as u128);
+                Ty::Usize
+            }
+            ExprKind::OffsetOf {
+                ty: ty_id,
+                field,
+                field_span,
+            } => {
+                let ty = self.resolve_type(*ty_id);
+                if let Ty::Struct(sidx) = ty {
+                    if let Some(&fidx) = self.structs[sidx].field_index.get(field) {
+                        let off = self.field_offset_of(sidx, fidx, span);
+                        self.expr_res[id.0 as usize] = ExprResolution::ConstInt(off as u128);
+                    } else {
+                        self.diags.error(
+                            "E0063",
+                            *field_span,
+                            format!(
+                                "struct '{}' has no field '{}'",
+                                self.interner.resolve(self.structs[sidx].name),
+                                self.interner.resolve(*field)
+                            ),
+                        );
+                    }
+                } else if ty != Ty::Error {
+                    self.diags.error(
+                        "E0063",
+                        span,
+                        format!(
+                            "'offset_of' requires a struct type, found '{}'",
+                            ty.display()
+                        ),
+                    );
+                }
+                Ty::Usize
             }
         };
 
@@ -4923,6 +7065,14 @@ impl<'a> Checker<'a> {
             self.expr_types[rhs.0 as usize] = lt.clone();
             return lt.clone();
         }
+        if *lt == Ty::FloatLit && rt.is_float() {
+            self.expr_types[lhs.0 as usize] = rt.clone();
+            return rt.clone();
+        }
+        if *rt == Ty::FloatLit && lt.is_float() {
+            self.expr_types[rhs.0 as usize] = lt.clone();
+            return lt.clone();
+        }
         Ty::Error
     }
 
@@ -4934,6 +7084,9 @@ impl<'a> Checker<'a> {
             return;
         }
         if *actual == Ty::IntLit && expected.is_int() {
+            return;
+        }
+        if *actual == Ty::FloatLit && expected.is_float() {
             return;
         }
         // Safe mut -> const widening for pointers and slices (preserving volatile)
@@ -4987,13 +7140,329 @@ impl<'a> Checker<'a> {
             Ty::U8 => val <= u8::MAX as u128,
             Ty::U16 => val <= u16::MAX as u128,
             Ty::U32 => val <= u32::MAX as u128,
-            Ty::U64 | Ty::Usize => val <= u64::MAX as u128,
+            Ty::U64 => val <= u64::MAX as u128,
+            Ty::Usize => {
+                if self.ptr_bits == 32 {
+                    val <= u32::MAX as u128
+                } else {
+                    val <= u64::MAX as u128
+                }
+            }
             Ty::I8 => val <= i8::MAX as u128,
             Ty::I16 => val <= i16::MAX as u128,
             Ty::I32 => val <= i32::MAX as u128,
-            Ty::I64 | Ty::Isize => val <= i64::MAX as u128,
+            Ty::I64 => val <= i64::MAX as u128,
+            Ty::Isize => {
+                if self.ptr_bits == 32 {
+                    val <= i32::MAX as u128
+                } else {
+                    val <= i64::MAX as u128
+                }
+            }
             _ => true,
         }
+    }
+
+    fn try_check_ident_struct_method(
+        &mut self,
+        id: ExprId,
+        ident: SymbolId,
+        method: SymbolId,
+        method_span: Span,
+        args: &[ExprId],
+        span: Span,
+    ) -> Option<Ty> {
+        let place = if let Some(v) = self.lookup_var(ident).cloned() {
+            self.mark_var_used(ident);
+            ResolvedPlace {
+                base: PlaceBase::Local(ident),
+                projs: Vec::new(),
+                ty: v.ty,
+                mutable: v.mutable,
+                volatile: false,
+                is_local_root: true,
+            }
+        } else {
+            let sid = self.lookup_static(None, ident)?;
+            let st = self.statics[sid].clone();
+            ResolvedPlace {
+                base: PlaceBase::Static(sid),
+                projs: Vec::new(),
+                ty: st.ty,
+                mutable: st.mutable,
+                volatile: false,
+                is_local_root: false,
+            }
+        };
+        Some(self.dispatch_struct_method(id, Some(place), None, method, method_span, args, span))
+    }
+
+    fn check_expr_struct_method(
+        &mut self,
+        id: ExprId,
+        receiver: ExprId,
+        method: SymbolId,
+        method_span: Span,
+        args: &[ExprId],
+        span: Span,
+    ) -> Ty {
+        if let Some(place) = self.try_resolve_place_no_err(receiver) {
+            self.dispatch_struct_method(
+                id,
+                Some(place),
+                Some(receiver),
+                method,
+                method_span,
+                args,
+                span,
+            )
+        } else {
+            let _ = self.check_expr(receiver, None);
+            self.dispatch_struct_method(id, None, Some(receiver), method, method_span, args, span)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_struct_method(
+        &mut self,
+        id: ExprId,
+        place_opt: Option<ResolvedPlace>,
+        receiver_expr: Option<ExprId>,
+        method: SymbolId,
+        method_span: Span,
+        args: &[ExprId],
+        span: Span,
+    ) -> Ty {
+        let rty = if let Some(ref p) = place_opt {
+            p.ty.clone()
+        } else if let Some(re) = receiver_expr {
+            self.expr_types[re.0 as usize].clone()
+        } else {
+            Ty::Error
+        };
+        let (sidx, is_ptr, ptr_mut, ptr_vol) = match &rty {
+            Ty::Struct(si) => (*si, false, false, false),
+            Ty::Ptr {
+                mutable,
+                volatile,
+                elem,
+            } => match elem.as_ref() {
+                Ty::Struct(si) => (*si, true, *mutable, *volatile),
+                _ => {
+                    for a in args {
+                        self.check_expr(*a, None);
+                    }
+                    if rty != Ty::Error {
+                        self.diags.error(
+                            "E0065",
+                            method_span,
+                            format!(
+                                "type '{}' has no method '{}'",
+                                rty.display(),
+                                self.interner.resolve(method)
+                            ),
+                        );
+                    }
+                    return Ty::Error;
+                }
+            },
+            Ty::Error => {
+                for a in args {
+                    self.check_expr(*a, None);
+                }
+                return Ty::Error;
+            }
+            _ => {
+                for a in args {
+                    self.check_expr(*a, None);
+                }
+                self.diags.error(
+                    "E0065",
+                    method_span,
+                    format!(
+                        "type '{}' has no method '{}'",
+                        rty.display(),
+                        self.interner.resolve(method)
+                    ),
+                );
+                return Ty::Error;
+            }
+        };
+
+        let Some(&fn_id) = self.impl_methods.get(&(sidx, method)) else {
+            for a in args {
+                self.check_expr(*a, None);
+            }
+            self.diags.error(
+                "E0065",
+                method_span,
+                format!(
+                    "struct '{}' has no method '{}'",
+                    self.interner.resolve(self.structs[sidx].name),
+                    self.interner.resolve(method)
+                ),
+            );
+            return Ty::Error;
+        };
+
+        let recv_kind = self
+            .method_receivers
+            .get(&fn_id)
+            .copied()
+            .unwrap_or(MethodReceiver::None);
+        if recv_kind == MethodReceiver::None {
+            self.diags.error(
+                "E0065",
+                method_span,
+                format!(
+                    "'{}' is an associated function, call it with '{}::{}()'",
+                    self.interner.resolve(method),
+                    self.interner.resolve(self.structs[sidx].name),
+                    self.interner.resolve(method)
+                ),
+            );
+            for a in args {
+                self.check_expr(*a, None);
+            }
+            return Ty::Error;
+        }
+
+        let mut take_addr = false;
+        match recv_kind {
+            MethodReceiver::RefMut => {
+                if is_ptr {
+                    if !ptr_mut {
+                        self.diags.error(
+                            "E0061",
+                            span,
+                            "cannot call '&mut self' method through immutable pointer '*const ...'",
+                        );
+                    }
+                    if ptr_vol {
+                        self.diags.error(
+                            "E0073",
+                            span,
+                            "cannot call non-volatile '&mut self' method on '*volatile' pointer",
+                        );
+                    }
+                } else {
+                    match &place_opt {
+                        Some(p) if p.mutable && !p.volatile => {
+                            if let PlaceBase::Static(sid) = p.base {
+                                self.record_static_read(sid, span);
+                                self.record_static_write(sid, span);
+                            }
+                            take_addr = true;
+                        }
+                        Some(p) if p.volatile => {
+                            self.diags.error(
+                                "E0073",
+                                span,
+                                "cannot call non-volatile '&mut self' method on volatile place",
+                            );
+                        }
+                        _ => {
+                            self.diags.error(
+                                "E0061",
+                                span,
+                                "cannot call '&mut self' method on immutable value",
+                            );
+                        }
+                    }
+                }
+            }
+            MethodReceiver::RefConst => {
+                if is_ptr {
+                    if ptr_vol {
+                        self.diags.error(
+                            "E0073",
+                            span,
+                            "cannot call non-volatile '&self' method on '*volatile' pointer",
+                        );
+                    }
+                } else if let Some(ref p) = place_opt {
+                    if p.volatile {
+                        self.diags.error(
+                            "E0073",
+                            span,
+                            "cannot call non-volatile '&self' method on volatile place",
+                        );
+                    } else {
+                        if let PlaceBase::Static(sid) = p.base {
+                            self.record_static_read(sid, span);
+                        }
+                        take_addr = true;
+                    }
+                } else {
+                    self.diags.error(
+                        "E0061",
+                        span,
+                        "cannot take '&self' of a temporary rvalue; bind to a 'let' variable first",
+                    );
+                }
+            }
+            MethodReceiver::Value => {
+                if is_ptr {
+                    self.diags.error(
+                        "E0073",
+                        span,
+                        "cannot call by-value 'self' method on a pointer; dereference with '(*p)'",
+                    );
+                } else if let Some(ref p) = place_opt
+                    && let PlaceBase::Static(sid) = p.base
+                {
+                    self.record_static_read(sid, span);
+                }
+            }
+            MethodReceiver::None => unreachable!(),
+        }
+
+        let sig = self.fn_sigs[fn_id].clone();
+        self.call_targets.insert(id, fn_id);
+        if let Some(cur) = self.current_fn {
+            self.call_graph
+                .entry(cur)
+                .or_default()
+                .push((fn_id, method_span));
+            self.call_edges_crit.entry(cur).or_default().push((
+                fn_id,
+                self.critical_depth > 0,
+                method_span,
+            ));
+        }
+        let expected_explicit = sig.params.len().saturating_sub(1);
+        if args.len() != expected_explicit {
+            self.diags.error(
+                "E0066",
+                span,
+                format!(
+                    "method '{}' expects {} argument(s), found {}",
+                    self.interner.resolve(sig.name),
+                    expected_explicit,
+                    args.len()
+                ),
+            );
+        }
+        let mut any_vol = false;
+        for (idx, &arg_id) in args.iter().enumerate() {
+            let expected_ty = sig.params.get(idx + 1).map(|(_, t)| t);
+            let aty = self.check_expr(arg_id, expected_ty);
+            any_vol |= self.expr_volatile[arg_id.0 as usize];
+            if let Some(exp) = expected_ty {
+                self.expect_assignable(exp, &aty, self.ast.expr(arg_id).span);
+            }
+        }
+        self.expr_volatile[id.0 as usize] = any_vol;
+        self.expr_res[id.0 as usize] = ExprResolution::ImplMethodCall {
+            fn_id,
+            receiver_place: if take_addr || receiver_expr.is_none() {
+                place_opt
+            } else {
+                None
+            },
+            take_addr,
+        };
+        sig.ret_ty
     }
 
     fn check_call_target(
@@ -5082,6 +7551,144 @@ impl<'a> Checker<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn check_if_expr(
+        &mut self,
+        id: ExprId,
+        cond: ExprId,
+        then_stmts: &[StmtId],
+        then_tail: Option<ExprId>,
+        else_branch: Option<&IfElseExpr>,
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> Ty {
+        let cty = self.check_expr(cond, Some(&Ty::Bool));
+        if cty != Ty::Bool && cty != Ty::Error {
+            self.diags.error(
+                "E0054",
+                self.ast.expr(cond).span,
+                format!("'if' condition must be 'bool', found '{}'", cty.display()),
+            );
+        }
+        let ret_ty = self.current_ret_ty.clone();
+        self.push_scope();
+        let then_div = self.check_block(then_stmts, &ret_ty);
+        let then_ty = if let Some(t) = then_tail {
+            self.check_expr(t, expected)
+        } else if then_div {
+            Ty::Never
+        } else {
+            Ty::Unit
+        };
+        self.pop_scope();
+
+        let (else_ty, else_tail_id) = match else_branch {
+            Some(IfElseExpr::Block { stmts, tail }) => {
+                self.push_scope();
+                let ediv = self.check_block(stmts, &ret_ty);
+                let hint = if then_ty != Ty::IntLit && then_ty != Ty::Never && then_ty != Ty::Error
+                {
+                    Some(&then_ty)
+                } else {
+                    expected
+                };
+                let ety = if let Some(t) = tail {
+                    self.check_expr(*t, hint)
+                } else if ediv {
+                    Ty::Never
+                } else {
+                    Ty::Unit
+                };
+                self.pop_scope();
+                (ety, *tail)
+            }
+            Some(IfElseExpr::If(nested_id)) => {
+                let hint = if then_ty != Ty::IntLit && then_ty != Ty::Never && then_ty != Ty::Error
+                {
+                    Some(&then_ty)
+                } else {
+                    expected
+                };
+                (self.check_expr(*nested_id, hint), Some(*nested_id))
+            }
+            None => (Ty::Unit, None),
+        };
+
+        let mut vol = self.expr_volatile[cond.0 as usize];
+        if let Some(t) = then_tail {
+            vol |= self.expr_volatile[t.0 as usize];
+        }
+        if let Some(e) = else_tail_id {
+            vol |= self.expr_volatile[e.0 as usize];
+        }
+        self.expr_volatile[id.0 as usize] = vol;
+
+        if then_ty == Ty::Never {
+            if else_ty == Ty::IntLit {
+                let final_ty = expected
+                    .filter(|t| t.is_int() && **t != Ty::IntLit)
+                    .cloned()
+                    .unwrap_or(Ty::U64);
+                if let Some(e) = else_tail_id {
+                    self.expr_types[e.0 as usize] = final_ty.clone();
+                }
+                return final_ty;
+            }
+            return else_ty;
+        }
+        if else_ty == Ty::Never {
+            if then_ty == Ty::IntLit {
+                let final_ty = expected
+                    .filter(|t| t.is_int() && **t != Ty::IntLit)
+                    .cloned()
+                    .unwrap_or(Ty::U64);
+                if let Some(t) = then_tail {
+                    self.expr_types[t.0 as usize] = final_ty.clone();
+                }
+                return final_ty;
+            }
+            return then_ty;
+        }
+        if then_ty == Ty::IntLit && else_ty == Ty::IntLit {
+            let final_ty = expected
+                .filter(|t| t.is_int() && **t != Ty::IntLit)
+                .cloned()
+                .unwrap_or(Ty::U64);
+            if let Some(t) = then_tail {
+                self.expr_types[t.0 as usize] = final_ty.clone();
+            }
+            if let Some(e) = else_tail_id {
+                self.expr_types[e.0 as usize] = final_ty.clone();
+            }
+            return final_ty;
+        }
+        if then_ty == Ty::IntLit && else_ty.is_int() {
+            if let Some(t) = then_tail {
+                self.expr_types[t.0 as usize] = else_ty.clone();
+            }
+            return else_ty;
+        }
+        if else_ty == Ty::IntLit && then_ty.is_int() {
+            if let Some(e) = else_tail_id {
+                self.expr_types[e.0 as usize] = then_ty.clone();
+            }
+            return then_ty;
+        }
+        if then_ty != else_ty && then_ty != Ty::Error && else_ty != Ty::Error {
+            self.diags.error(
+                "E0073",
+                span,
+                format!(
+                    "'if' and 'else' branches have incompatible types: '{}' vs '{}'",
+                    then_ty.display(),
+                    else_ty.display()
+                ),
+            );
+            return Ty::Error;
+        }
+        then_ty
+    }
+
     fn check_match_stmt(
         &mut self,
         scrutinee: ExprId,
@@ -5091,8 +7698,11 @@ impl<'a> Checker<'a> {
     ) -> (ResolvedMatch, bool) {
         let resolved = self.check_match_patterns(scrutinee, arms, span);
         let mut all_diverge = !arms.is_empty();
-        for arm in arms {
+        for (i, arm) in arms.iter().enumerate() {
             self.push_scope();
+            if let Some((bsym, ref bty)) = resolved.arms[i].binding {
+                self.define_var(bsym, bty.clone(), false);
+            }
             let arm_div = match &arm.body {
                 MatchBody::Expr(e) => self.check_expr(*e, None) == Ty::Never,
                 MatchBody::Block { stmts, tail } => {
@@ -5124,8 +7734,11 @@ impl<'a> Checker<'a> {
         let mut arm_exprs: Vec<ExprId> = Vec::new();
         let mut any_non_diverging = false;
 
-        for arm in arms {
+        for (i, arm) in arms.iter().enumerate() {
             self.push_scope();
+            if let Some((bsym, ref bty)) = resolved.arms[i].binding {
+                self.define_var(bsym, bty.clone(), false);
+            }
             let arm_ty = match &arm.body {
                 MatchBody::Expr(e) => {
                     arm_exprs.push(*e);
@@ -5209,6 +7822,7 @@ impl<'a> Checker<'a> {
                     .iter()
                     .map(|_| ResolvedMatchArm {
                         patterns: Vec::new(),
+                        binding: None,
                     })
                     .collect(),
             };
@@ -5220,10 +7834,11 @@ impl<'a> Checker<'a> {
         let mut covered_bool = [false, false];
         let mut covered_intervals: Vec<(i128, i128)> = Vec::new();
 
-        let int_bounds = ty_int_bounds(&scrut_ty);
+        let int_bounds = ty_int_bounds(&scrut_ty, self.ptr_bits);
 
         for arm in arms {
             let mut r_pats = Vec::with_capacity(arm.patterns.len());
+            let mut arm_binding: Option<(SymbolId, Ty)> = None;
             for pat in &arm.patterns {
                 let pspan = match pat {
                     Pattern::Wildcard(s)
@@ -5291,6 +7906,7 @@ impl<'a> Checker<'a> {
                         base_span,
                         member,
                         member_span,
+                        binding,
                         ..
                     } => {
                         let target_mod = match ns {
@@ -5355,6 +7971,49 @@ impl<'a> Checker<'a> {
                             );
                             continue;
                         };
+                        let expected_payload = en.variant_payloads.get(member).cloned();
+                        match (expected_payload, binding) {
+                            (Some(pty), Some((bsym, bspan))) => {
+                                if self.interner.resolve(*bsym) != "_" {
+                                    if arm.patterns.len() > 1 {
+                                        self.diags.error(
+                                            "E0093",
+                                            *bspan,
+                                            "payload variable bindings are not supported in multi-pattern '|' arms (use '_' to ignore)",
+                                        );
+                                    } else {
+                                        arm_binding = Some((*bsym, pty));
+                                    }
+                                }
+                            }
+                            (Some(_), None) => {
+                                self.diags.error(
+                                    "E0093",
+                                    pspan,
+                                    format!(
+                                        "variant '{}::{}' carries a payload; bind it as '{}::{}(val)' or '{}::{}(_)'",
+                                        self.interner.resolve(en.name),
+                                        self.interner.resolve(*member),
+                                        self.interner.resolve(en.name),
+                                        self.interner.resolve(*member),
+                                        self.interner.resolve(en.name),
+                                        self.interner.resolve(*member),
+                                    ),
+                                );
+                            }
+                            (None, Some((_, bspan))) => {
+                                self.diags.error(
+                                    "E0093",
+                                    *bspan,
+                                    format!(
+                                        "unit variant '{}::{}' has no payload to bind",
+                                        self.interner.resolve(en.name),
+                                        self.interner.resolve(*member)
+                                    ),
+                                );
+                            }
+                            (None, None) => {}
+                        }
                         if !covered_enum.insert(val) && !seen_wildcard {
                             self.diags.error(
                                 "E0092",
@@ -5403,7 +8062,9 @@ impl<'a> Checker<'a> {
                         }
                         insert_interval(&mut covered_intervals, val_i128, val_i128);
                         r_pats.push(ResolvedPattern::Value(i128_to_raw_bits(
-                            val_i128, &scrut_ty,
+                            val_i128,
+                            &scrut_ty,
+                            self.ptr_bits,
                         )));
                     }
                     Pattern::Range { lo, hi, .. } => {
@@ -5463,7 +8124,10 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            resolved_arms.push(ResolvedMatchArm { patterns: r_pats });
+            resolved_arms.push(ResolvedMatchArm {
+                patterns: r_pats,
+                binding: arm_binding,
+            });
         }
 
         // Exhaustiveness check
@@ -5571,6 +8235,24 @@ impl<'a> Checker<'a> {
                             tail.map(|t| self.expr_reads_volatile(t)).unwrap_or(false)
                         }
                     })
+            }
+            ExprKind::If {
+                cond,
+                then_tail,
+                else_branch,
+                ..
+            } => {
+                self.expr_reads_volatile(*cond)
+                    || then_tail
+                        .map(|t| self.expr_reads_volatile(t))
+                        .unwrap_or(false)
+                    || match else_branch {
+                        Some(IfElseExpr::Block { tail, .. }) => {
+                            tail.map(|t| self.expr_reads_volatile(t)).unwrap_or(false)
+                        }
+                        Some(IfElseExpr::If(nested)) => self.expr_reads_volatile(*nested),
+                        None => false,
+                    }
             }
             ExprKind::MethodCall { receiver, args, .. } => {
                 self.expr_reads_volatile(*receiver)
@@ -6114,16 +8796,47 @@ impl<'a> Checker<'a> {
     }
 }
 
-fn ty_int_bounds(ty: &Ty) -> Option<(i128, i128)> {
+fn align_up(offset: u64, align: u64) -> u64 {
+    if align <= 1 {
+        return offset;
+    }
+    let rem = offset % align;
+    if rem == 0 {
+        offset
+    } else {
+        offset.saturating_add(align - rem)
+    }
+}
+
+fn raw_bits_to_i128(raw: u128, bits: u32) -> i128 {
+    let shift = 128 - bits;
+    ((raw << shift) as i128) >> shift
+}
+
+fn ty_int_bounds(ty: &Ty, ptr_bits: u8) -> Option<(i128, i128)> {
     Some(match ty {
         Ty::U8 => (0, u8::MAX as i128),
         Ty::U16 => (0, u16::MAX as i128),
         Ty::U32 => (0, u32::MAX as i128),
-        Ty::U64 | Ty::Usize => (0, u64::MAX as i128),
+        Ty::U64 => (0, u64::MAX as i128),
+        Ty::Usize => {
+            if ptr_bits == 32 {
+                (0, u32::MAX as i128)
+            } else {
+                (0, u64::MAX as i128)
+            }
+        }
         Ty::I8 => (i8::MIN as i128, i8::MAX as i128),
         Ty::I16 => (i16::MIN as i128, i16::MAX as i128),
         Ty::I32 => (i32::MIN as i128, i32::MAX as i128),
-        Ty::I64 | Ty::Isize => (i64::MIN as i128, i64::MAX as i128),
+        Ty::I64 => (i64::MIN as i128, i64::MAX as i128),
+        Ty::Isize => {
+            if ptr_bits == 32 {
+                (i32::MIN as i128, i32::MAX as i128)
+            } else {
+                (i64::MIN as i128, i64::MAX as i128)
+            }
+        }
         _ => return None,
     })
 }
@@ -6150,8 +8863,8 @@ fn pat_int_to_i128(pi: PatInt, min_v: i128, max_v: i128) -> Option<i128> {
     }
 }
 
-fn i128_to_raw_bits(val: i128, ty: &Ty) -> u128 {
-    let bits = ty.int_bits().unwrap_or(64);
+fn i128_to_raw_bits(val: i128, ty: &Ty, ptr_bits: u8) -> u128 {
+    let bits = ty.int_bits_for(ptr_bits).unwrap_or(64);
     let mask = if bits == 64 {
         u64::MAX as u128
     } else {

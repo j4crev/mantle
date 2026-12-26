@@ -41,7 +41,7 @@ mantle size  examples/cortex_m4_blinky.mantle --board arm-cortex-m4
 
 ## 5. `aarch64_uart.mantle` (AArch64 `virt` — Turnkey PL011 UART Boot)
 
-Demonstrates turnkey AArch64 startup (`__mantle_reset` with `adrp`/`mov sp`/`.bss` zeroing), `extern static __stack_top`, and PL011 UART polling.
+Demonstrates turnkey AArch64 startup (`__mantle_reset` with `adrp`/`mov sp`/`.bss` zeroing), `extern symbol __stack_top`, and PL011 UART polling.
 
 ```sh
 mantle build examples/aarch64_uart.mantle --board aarch64-qemu-virt
