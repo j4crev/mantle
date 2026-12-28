@@ -1,5 +1,5 @@
 /target
-/.mantle
+.mantle/
 *.ll
 *.o
 *.elf

@@ -94,20 +94,50 @@ Reproducible zero-dependency benchmarks live in [benches/bench.rs](benches/bench
 | Array copy `[u8; 256]` (16×, `minstret`) | `2,741` | `2,748` | **1.00x** |
 | Struct embedded `[0; 512]` (16×, `minstret`) | `3,269` | `3,274` | **1.00x** |
 
-## Prerequisites & Building
+## Installation & Prerequisites
 
-Mantle requires:
-- `cargo` / `rustc` (edition 2024)
-- `clang` (17+ with RISC-V target support)
-- `ld.lld` (system `lld` or symlinked from `$(rustc --print sysroot)/lib/rustlib/<host>/bin/gcc-ld/ld.lld`)
-- `qemu-system-riscv64` (only required for `mantle run` and QEMU integration tests)
+### 1. Install the `mantle` Binary
 
-Build and verify:
+**Linux & macOS (prebuilt release binary with SHA-256 verification):**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/j4crev/mantle/main/install.sh | sh
+```
+
+Or download prebuilt archives (`x86_64`/`aarch64` for Linux and macOS) directly from [GitHub Releases](https://github.com/j4crev/mantle/releases).
+
+### 2. Install Bare-Metal Toolchain Prerequisites
+
+Mantle compiles via external `clang` (17+) + `ld.lld` (zero `libLLVM` build deps) and optionally boots/tests images in QEMU:
+
+- **Ubuntu / Debian:**
+  ```sh
+  sudo apt-get update && sudo apt-get install -y clang lld llvm qemu-system-misc qemu-system-x86 qemu-system-arm
+  ```
+- **macOS (Homebrew):**
+  ```sh
+  brew install llvm lld qemu
+  export PATH="$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$PATH"
+  ```
+- **Arch Linux:**
+  ```sh
+  sudo pacman -S clang lld llvm qemu-system-riscv qemu-system-x86 qemu-system-arm
+  ```
+
+*(If `ld.lld` is not installed system-wide and you have Rust installed, you can also symlink `$(rustc --print sysroot)/lib/rustlib/<host>/bin/gcc-ld/ld.lld` onto your `PATH`.)*
+
+### 3. Build from Source (Optional)
+
+Requires Rust (`edition = "2024"`, zero external crates):
 
 ```sh
 cargo build --release
 cargo test
 ```
+
+### 4. Editor Support (VS Code / Cursor / Neovim / Helix)
+
+Install **Mantle Language Support** (`mantle-lang.mantle`) from the VS Code Marketplace or Open VSX, or see [editors/README.md](editors/README.md) for Neovim, Helix, `bat`, and Shiki setup.
 
 ## CLI Usage
 

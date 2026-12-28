@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-and-test:
+    name: Build, Audit & QEMU Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install clang, lld, and QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            lld \
+            llvm \
+            qemu-system-misc \
+            qemu-system-x86 \
+            qemu-system-arm
+          if ! command -v qemu-system-riscv64 >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends qemu-system-riscv
+          fi
+          clang --version
+          ld.lld --version
+          qemu-system-riscv64 --version
+          qemu-system-x86_64 --version
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit, frontend, and QEMU e2e tests
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test
+
+      - name: Build release binary & run smoke tests
+        run: |
+          cargo build --release
+          ./target/release/mantle --version
+          ./target/release/mantle run examples/hello_uart.mantle
+          ./target/release/mantle run examples/hello_unikernel.mantle --board x86_64-pvh
+          ./target/release/mantle test core
+
+  editor-packaging:
+    name: Grammar Sync & VS Code VSIX
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify TextMate grammar is in sync
+        run: diff -u editors/syntaxes/mantle.tmLanguage.json editors/vscode/syntaxes/mantle.tmLanguage.json
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Package VS Code extension
+        working-directory: editors/vscode
+        run: |
+          npm ci
+          npx --yes @vscode/vsce package
+          ls -lh mantle-*.vsix
