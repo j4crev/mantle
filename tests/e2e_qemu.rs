@@ -164,7 +164,7 @@ fn uart_putc(c: u8) {
     Uart0.thr = c;
 }
 
-fn uart_puts(s: []const u8) {
+export fn uart_puts(s: []const u8) {
     for b in s {
         uart_putc(b);
     }
@@ -349,7 +349,7 @@ fn uart_putc(c: u8) {
     Uart0.thr = c;
 }
 
-fn uart_puts(s: []const u8) {
+export fn uart_puts(s: []const u8) {
     for b in s {
         uart_putc(b);
     }
@@ -466,19 +466,19 @@ mmio Uart0 @ 0x1000_0000 {
     lsr: ro u8 @ 0x05 { tx_empty: bit 5 },
 }
 
-const TAG: u8 = 'A';
+export const TAG: u8 = 'A';
 
-enum Mode: u8 {
+export enum Mode: u8 {
     Slow = 0,
     Fast = 1,
 }
 
-fn putc(c: u8) {
+export fn putc(c: u8) {
     wait Uart0.lsr.tx_empty;
     Uart0.thr = c;
 }
 
-fn puts(s: []const u8) {
+export fn puts(s: []const u8) {
     for b in s {
         putc(b);
     }
@@ -493,9 +493,9 @@ fn puts(s: []const u8) {
         r#"
 import uart from "uart.mantle";
 
-const TAG: u8 = 'B';
+export const TAG: u8 = 'B';
 
-fn puts(s: []const u8) {
+export fn puts(s: []const u8) {
     uart.puts(s);
 }
 "#,

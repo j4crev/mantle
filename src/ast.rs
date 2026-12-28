@@ -99,6 +99,7 @@ pub enum Item {
 
 #[derive(Debug, Clone)]
 pub struct ExternSymbolDecl {
+    pub exported: bool,
     pub name: SymbolId,
     pub name_span: Span,
     pub span: Span,
@@ -106,6 +107,7 @@ pub struct ExternSymbolDecl {
 
 #[derive(Debug, Clone)]
 pub struct TypeAliasDecl {
+    pub exported: bool,
     pub name: SymbolId,
     pub name_span: Span,
     pub ty: TypeId,
@@ -122,6 +124,7 @@ pub struct StaticAssertDecl {
 #[derive(Debug, Clone)]
 pub struct StaticDecl {
     pub attrs: Vec<Attr>,
+    pub exported: bool,
     pub is_extern: bool,
     pub mutable: bool,
     pub name: SymbolId,
@@ -141,6 +144,7 @@ pub struct ImportDecl {
 
 #[derive(Debug, Clone)]
 pub struct StructField {
+    pub exported: bool,
     pub name: SymbolId,
     pub name_span: Span,
     pub ty: TypeId,
@@ -150,6 +154,7 @@ pub struct StructField {
 #[derive(Debug, Clone)]
 pub struct StructDecl {
     pub attrs: Vec<Attr>,
+    pub exported: bool,
     pub name: SymbolId,
     pub name_span: Span,
     pub fields: Vec<StructField>,
@@ -168,6 +173,7 @@ pub struct EnumVariant {
 
 #[derive(Debug, Clone)]
 pub struct EnumDecl {
+    pub exported: bool,
     pub name: SymbolId,
     pub name_span: Span,
     pub backing_ty: Option<TypeId>,
@@ -236,6 +242,7 @@ impl RegWidth {
 
 #[derive(Debug, Clone)]
 pub struct MmioDecl {
+    pub exported: bool,
     pub name: SymbolId,
     pub name_span: Span,
     pub base_addr: Option<ExprId>,
@@ -269,6 +276,7 @@ pub struct MmioReg {
 
 #[derive(Debug, Clone)]
 pub struct MmioBitfield {
+    pub exported: bool,
     pub name: SymbolId,
     pub name_span: Span,
     pub lo: u8,
@@ -335,6 +343,7 @@ pub struct Param {
 #[derive(Debug, Clone)]
 pub struct FnDecl {
     pub attrs: Vec<Attr>,
+    pub exported: bool,
     pub is_extern: bool,
     pub name: SymbolId,
     pub name_span: Span,
@@ -346,6 +355,7 @@ pub struct FnDecl {
 
 #[derive(Debug, Clone)]
 pub struct ConstDecl {
+    pub exported: bool,
     pub name: SymbolId,
     pub name_span: Span,
     pub ty: TypeId,

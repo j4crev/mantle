@@ -76,8 +76,9 @@ stack = "64K"
 
 ```rust
 // src/main.mantle — paths are explicit and relative to the importing file
-import uart from "drivers/uart.mantle"; // namespaced: uart.puts("hi\n"), uart.Uart0, uart.Mode::Fast
-import "arch/riscv64/trap.mantle";      // flat import
+import uart from "drivers/uart.mantle"; // namespaced: access `export`ed items via uart.puts(...), uart.Mode::Fast
+import "arch/riscv64/trap.mantle";      // flat import: brings `export`ed items into scope
+// Mark cross-module APIs and public struct fields with `export` (module-private by default; `E0085`).
 ```
 
 ### Reusable `mmio` Types & Register Arrays

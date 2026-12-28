@@ -8,7 +8,7 @@ This document tracks Mantle's post-v1 phases for scaling from single-core MCU fi
 
 Unlock zero-cost reusable data structures, safe encapsulated wrappers (`Ring<T, N>`, `Slab<T, N>`, `SpinLock<T>`, `UserPtr<T>`, `Option<T>`, `Result<T, E>`), and clean error propagation—without a trait solver and while preserving 100% exact `.stack_sizes`, effect, and IRQ-race audits.
 
-- [ ] **Module & field visibility (`export`)**
+- [x] **Module & field visibility (`export`)**
   - Add `export` modifier on top-level declarations (`export fn`, `export struct`, `export enum`, `export type`, `export const`, `export static`, `export mmio`), inherent `impl` methods (`export fn`), and struct fields (`export field: T`), symmetric with `import`.
   - Default cross-module visibility: items and fields without `export` are private to their defining module when accessed across imports; all items and fields remain directly accessible inside the defining module.
   - Enables invariant-enforcing zero-cost wrappers (`Ring<T, N>`, `SpinLock<T>`, `UserPtr<T>`, `PhysAddr`) in library code without redundant compiler magic.

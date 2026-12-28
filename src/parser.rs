@@ -157,6 +157,8 @@ impl<'a> Parser<'a> {
                     attrs.push(attr);
                 }
             }
+            let export_tok = self.eat(TokenKind::KwExport);
+            let exported = export_tok.is_some();
 
             if self.at(TokenKind::KwMmio) {
                 if !attrs.is_empty() {
@@ -166,13 +168,13 @@ impl<'a> Parser<'a> {
                         "attributes are not supported on 'mmio' declarations",
                     );
                 }
-                if let Some(decl) = self.parse_mmio() {
+                if let Some(decl) = self.parse_mmio(exported) {
                     self.ast.push_item(self.module_id, Item::Mmio(decl));
                 } else {
                     self.recover_item();
                 }
             } else if self.at(TokenKind::KwFn) {
-                if let Some(decl) = self.parse_fn(attrs) {
+                if let Some(decl) = self.parse_fn(attrs, exported) {
                     self.ast.push_item(self.module_id, Item::Fn(decl));
                 } else {
                     self.recover_item();
@@ -185,7 +187,7 @@ impl<'a> Parser<'a> {
                         "attributes are not supported on 'const' declarations",
                     );
                 }
-                if let Some(decl) = self.parse_const() {
+                if let Some(decl) = self.parse_const(exported) {
                     self.ast.push_item(self.module_id, Item::Const(decl));
                 } else {
                     self.recover_item();
@@ -193,7 +195,7 @@ impl<'a> Parser<'a> {
             } else if self.at(TokenKind::KwStatic)
                 || (self.at(TokenKind::KwExtern) && self.peek(1).kind == TokenKind::KwStatic)
             {
-                if let Some(decl) = self.parse_static(attrs) {
+                if let Some(decl) = self.parse_static(attrs, exported) {
                     self.ast.push_item(self.module_id, Item::Static(decl));
                 } else {
                     self.recover_item();
@@ -209,19 +211,19 @@ impl<'a> Parser<'a> {
                         "attributes are not supported on 'extern symbol' declarations",
                     );
                 }
-                if let Some(decl) = self.parse_extern_symbol() {
+                if let Some(decl) = self.parse_extern_symbol(exported) {
                     self.ast.push_item(self.module_id, Item::ExternSymbol(decl));
                 } else {
                     self.recover_item();
                 }
             } else if self.at(TokenKind::KwExtern) {
-                if let Some(decl) = self.parse_extern_fn(attrs) {
+                if let Some(decl) = self.parse_extern_fn(attrs, exported) {
                     self.ast.push_item(self.module_id, Item::Fn(decl));
                 } else {
                     self.recover_item();
                 }
             } else if self.at(TokenKind::KwStruct) {
-                if let Some(decl) = self.parse_struct(attrs) {
+                if let Some(decl) = self.parse_struct(attrs, exported) {
                     self.ast.push_item(self.module_id, Item::Struct(decl));
                 } else {
                     self.recover_item();
@@ -234,7 +236,7 @@ impl<'a> Parser<'a> {
                         "attributes are not supported on 'enum' declarations",
                     );
                 }
-                if let Some(decl) = self.parse_enum() {
+                if let Some(decl) = self.parse_enum(exported) {
                     self.ast.push_item(self.module_id, Item::Enum(decl));
                 } else {
                     self.recover_item();
@@ -245,6 +247,13 @@ impl<'a> Parser<'a> {
                         "E0014",
                         attrs[0].span,
                         "attributes are not supported on 'impl' blocks",
+                    );
+                }
+                if let Some(et) = export_tok {
+                    self.diags.error(
+                        "E0014",
+                        et.span,
+                        "'export' is not supported on 'impl' blocks; place 'export' on individual methods instead",
                     );
                 }
                 if let Some(decl) = self.parse_impl() {
@@ -260,7 +269,7 @@ impl<'a> Parser<'a> {
                         "attributes are not supported on 'type' declarations",
                     );
                 }
-                if let Some(decl) = self.parse_type_alias() {
+                if let Some(decl) = self.parse_type_alias(exported) {
                     self.ast.push_item(self.module_id, Item::TypeAlias(decl));
                 } else {
                     self.recover_item();
@@ -271,6 +280,13 @@ impl<'a> Parser<'a> {
                         "E0014",
                         attrs[0].span,
                         "attributes are not supported on 'static_assert'",
+                    );
+                }
+                if let Some(et) = export_tok {
+                    self.diags.error(
+                        "E0014",
+                        et.span,
+                        "'export' is not supported on 'static_assert'",
                     );
                 }
                 if let Some(decl) = self.parse_static_assert_item() {
@@ -284,6 +300,13 @@ impl<'a> Parser<'a> {
                         "E0014",
                         attrs[0].span,
                         "attributes are not supported on 'import' declarations",
+                    );
+                }
+                if let Some(et) = export_tok {
+                    self.diags.error(
+                        "E0014",
+                        et.span,
+                        "'export' is not supported on 'import' declarations",
                     );
                 }
                 if let Some(decl) = self.parse_import() {
@@ -321,6 +344,7 @@ impl<'a> Parser<'a> {
                     | TokenKind::KwType
                     | TokenKind::KwStaticAssert
                     | TokenKind::KwImport
+                    | TokenKind::KwExport
                     | TokenKind::At
             )
         {
@@ -605,7 +629,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_mmio(&mut self) -> Option<MmioDecl> {
+    fn parse_mmio(&mut self, exported: bool) -> Option<MmioDecl> {
         let kw = self.expect(TokenKind::KwMmio, "'mmio'")?;
         let (name, name_span) = self.expect_ident("MMIO block name")?;
         let base_addr = if self.eat(TokenKind::At).is_some() {
@@ -631,6 +655,7 @@ impl<'a> Parser<'a> {
         }
         let rb = self.expect(TokenKind::RBrace, "'}'")?;
         Some(MmioDecl {
+            exported,
             name,
             name_span,
             base_addr,
@@ -753,6 +778,15 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_mmio_bitfield(&mut self) -> Option<MmioBitfield> {
+        self.parse_bitfield_entry(true)
+    }
+
+    fn parse_bitfield_entry(&mut self, default_exported: bool) -> Option<MmioBitfield> {
+        let exported = if default_exported {
+            true
+        } else {
+            self.eat(TokenKind::KwExport).is_some()
+        };
         let (name, name_span) = self.expect_ident("bitfield name")?;
         self.expect(TokenKind::Colon, "':'")?;
         let kind_tok = self.expect(TokenKind::Ident, "'bit' or 'bits'")?;
@@ -765,6 +799,7 @@ impl<'a> Parser<'a> {
                     return None;
                 }
                 Some(MmioBitfield {
+                    exported,
                     name,
                     name_span,
                     lo: idx as u8,
@@ -783,6 +818,7 @@ impl<'a> Parser<'a> {
                     return None;
                 }
                 Some(MmioBitfield {
+                    exported,
                     name,
                     name_span,
                     lo: lo as u8,
@@ -802,7 +838,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_const(&mut self) -> Option<ConstDecl> {
+    fn parse_const(&mut self, exported: bool) -> Option<ConstDecl> {
         let kw = self.expect(TokenKind::KwConst, "'const'")?;
         let (name, name_span) = self.expect_ident("constant name")?;
         self.expect(TokenKind::Colon, "':'")?;
@@ -811,6 +847,7 @@ impl<'a> Parser<'a> {
         let init = self.parse_expr()?;
         let semi = self.expect(TokenKind::Semi, "';'")?;
         Some(ConstDecl {
+            exported,
             name,
             name_span,
             ty,
@@ -819,13 +856,14 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_type_alias(&mut self) -> Option<TypeAliasDecl> {
+    fn parse_type_alias(&mut self, exported: bool) -> Option<TypeAliasDecl> {
         let kw = self.expect(TokenKind::KwType, "'type'")?;
         let (name, name_span) = self.expect_ident("type alias name")?;
         self.expect(TokenKind::Eq, "'='")?;
         let ty = self.parse_type()?;
         let semi = self.expect(TokenKind::Semi, "';'")?;
         Some(TypeAliasDecl {
+            exported,
             name,
             name_span,
             ty,
@@ -864,7 +902,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_static(&mut self, attrs: Vec<Attr>) -> Option<StaticDecl> {
+    fn parse_static(&mut self, attrs: Vec<Attr>, exported: bool) -> Option<StaticDecl> {
         let extern_tok = self.eat(TokenKind::KwExtern);
         let is_extern = extern_tok.is_some();
         let kw = self.expect(TokenKind::KwStatic, "'static'")?;
@@ -882,6 +920,7 @@ impl<'a> Parser<'a> {
         let semi = self.expect(TokenKind::Semi, "';'")?;
         Some(StaticDecl {
             attrs,
+            exported,
             is_extern,
             mutable,
             name,
@@ -892,7 +931,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_struct(&mut self, attrs: Vec<Attr>) -> Option<StructDecl> {
+    fn parse_struct(&mut self, attrs: Vec<Attr>, exported: bool) -> Option<StructDecl> {
         let kw = self.expect(TokenKind::KwStruct, "'struct'")?;
         let (name, name_span) = self.expect_ident("struct name")?;
         let is_bitfield = attrs
@@ -903,7 +942,7 @@ impl<'a> Parser<'a> {
         let mut bitfields = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at_eof() {
             if is_bitfield {
-                if let Some(bf) = self.parse_mmio_bitfield() {
+                if let Some(bf) = self.parse_bitfield_entry(false) {
                     bitfields.push(bf);
                 } else {
                     while !self.at(TokenKind::Comma)
@@ -914,11 +953,13 @@ impl<'a> Parser<'a> {
                     }
                 }
             } else {
+                let f_exported = self.eat(TokenKind::KwExport).is_some();
                 let (f_name, f_span) = self.expect_ident("field name")?;
                 self.expect(TokenKind::Colon, "':'")?;
                 let f_ty = self.parse_type()?;
                 let span = f_span.merge(self.ast.ty(f_ty).span);
                 fields.push(StructField {
+                    exported: f_exported,
                     name: f_name,
                     name_span: f_span,
                     ty: f_ty,
@@ -933,6 +974,7 @@ impl<'a> Parser<'a> {
         let rb = self.expect(TokenKind::RBrace, "'}'")?;
         Some(StructDecl {
             attrs,
+            exported,
             name,
             name_span,
             fields,
@@ -941,7 +983,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_enum(&mut self) -> Option<EnumDecl> {
+    fn parse_enum(&mut self, exported: bool) -> Option<EnumDecl> {
         let kw = self.expect(TokenKind::KwEnum, "'enum'")?;
         let (name, name_span) = self.expect_ident("enum name")?;
         let backing_ty = if self.eat(TokenKind::Colon).is_some() {
@@ -983,6 +1025,7 @@ impl<'a> Parser<'a> {
         }
         let rb = self.expect(TokenKind::RBrace, "'}'")?;
         Some(EnumDecl {
+            exported,
             name,
             name_span,
             backing_ty,
@@ -1003,10 +1046,12 @@ impl<'a> Parser<'a> {
                     m_attrs.push(a);
                 }
             }
-            if let Some(m) = self.parse_fn(m_attrs) {
+            let m_exported = self.eat(TokenKind::KwExport).is_some();
+            if let Some(m) = self.parse_fn(m_attrs, m_exported) {
                 methods.push(m);
             } else {
                 while !self.at(TokenKind::KwFn)
+                    && !self.at(TokenKind::KwExport)
                     && !self.at(TokenKind::At)
                     && !self.at(TokenKind::RBrace)
                     && !self.at_eof()
@@ -1061,7 +1106,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_fn(&mut self, attrs: Vec<Attr>) -> Option<FnDecl> {
+    fn parse_fn(&mut self, attrs: Vec<Attr>, exported: bool) -> Option<FnDecl> {
         let kw = self.expect(TokenKind::KwFn, "'fn'")?;
         let (name, name_span) = self.expect_ident("function name")?;
         self.expect(TokenKind::LParen, "'('")?;
@@ -1123,6 +1168,7 @@ impl<'a> Parser<'a> {
         let (body, body_span) = self.parse_block()?;
         Some(FnDecl {
             attrs,
+            exported,
             is_extern: false,
             name,
             name_span,
@@ -1133,20 +1179,21 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_extern_symbol(&mut self) -> Option<ExternSymbolDecl> {
+    fn parse_extern_symbol(&mut self, exported: bool) -> Option<ExternSymbolDecl> {
         let ext_kw = self.expect(TokenKind::KwExtern, "'extern'")?;
         let sym_kw = self.bump(); // contextual 'symbol'
         debug_assert_eq!(self.slice(sym_kw), "symbol");
         let (name, name_span) = self.expect_ident("extern symbol name")?;
         let semi = self.expect(TokenKind::Semi, "';'")?;
         Some(ExternSymbolDecl {
+            exported,
             name,
             name_span,
             span: ext_kw.span.merge(semi.span),
         })
     }
 
-    fn parse_extern_fn(&mut self, attrs: Vec<Attr>) -> Option<FnDecl> {
+    fn parse_extern_fn(&mut self, attrs: Vec<Attr>, exported: bool) -> Option<FnDecl> {
         let ext_kw = self.expect(TokenKind::KwExtern, "'extern'")?;
         if self.at(TokenKind::StrLit) {
             let abi_tok = self.bump();
@@ -1189,6 +1236,7 @@ impl<'a> Parser<'a> {
         let semi = self.expect(TokenKind::Semi, "';'")?;
         Some(FnDecl {
             attrs,
+            exported,
             is_extern: true,
             name,
             name_span,

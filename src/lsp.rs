@@ -987,7 +987,8 @@ fn compute_semantic_tokens(doc: &AnalyzedDoc, src: &str) -> Vec<u32> {
             | TokenKind::KwStaticAssert
             | TokenKind::KwDefer
             | TokenKind::KwImpl
-            | TokenKind::KwImport => {
+            | TokenKind::KwImport
+            | TokenKind::KwExport => {
                 raw.push((s, e, ST_KEYWORD, 0));
             }
             TokenKind::IntLit | TokenKind::FloatLit => {
@@ -1363,12 +1364,18 @@ fn compute_completions(doc: &AnalyzedDoc, src: &str, byte_off: usize) -> Vec<Jso
                 }
             }
             for (sidx, st) in doc.checked.structs.iter().enumerate() {
+                if st.module != ModuleId(0) && !st.exported {
+                    continue;
+                }
                 if doc.interner.resolve(st.name) == type_name {
                     for (&(si, msym), &fid) in &doc.checked.impl_methods {
                         if si == sidx {
+                            let sig = &doc.checked.fn_sigs[fid];
+                            if sig.module != ModuleId(0) && !sig.exported {
+                                continue;
+                            }
                             let mname = doc.interner.resolve(msym);
                             if mname.starts_with(prefix) {
-                                let sig = &doc.checked.fn_sigs[fid];
                                 out.push(completion_item(
                                     mname,
                                     3,
@@ -1499,12 +1506,18 @@ fn compute_completions(doc: &AnalyzedDoc, src: &str, byte_off: usize) -> Vec<Jso
 
     // 3. Unqualified completion: top-level items + intrinsics + keywords
     for blk in &doc.checked.mmio_blocks {
+        if blk.module != ModuleId(0) && !blk.exported {
+            continue;
+        }
         let name = doc.interner.resolve(blk.name);
         if name.starts_with(prefix) {
             out.push(completion_item(name, 9, Some("mmio".into())));
         }
     }
     for sig in &doc.checked.fn_sigs {
+        if sig.module != ModuleId(0) && !sig.exported {
+            continue;
+        }
         let name = doc.interner.resolve(sig.name);
         if name.starts_with(prefix) {
             out.push(completion_item(
@@ -1515,24 +1528,36 @@ fn compute_completions(doc: &AnalyzedDoc, src: &str, byte_off: usize) -> Vec<Jso
         }
     }
     for st in &doc.checked.structs {
+        if st.module != ModuleId(0) && !st.exported {
+            continue;
+        }
         let name = doc.interner.resolve(st.name);
         if name.starts_with(prefix) {
             out.push(completion_item(name, 22, Some("struct".into())));
         }
     }
     for en in &doc.checked.enums {
+        if en.module != ModuleId(0) && !en.exported {
+            continue;
+        }
         let name = doc.interner.resolve(en.name);
         if name.starts_with(prefix) {
             out.push(completion_item(name, 13, Some("enum".into())));
         }
     }
     for st in &doc.checked.statics {
+        if st.module != ModuleId(0) && !st.exported {
+            continue;
+        }
         let name = doc.interner.resolve(st.name);
         if name.starts_with(prefix) {
             out.push(completion_item(name, 6, Some(st.ty.display())));
         }
     }
     for es in &doc.checked.extern_symbols {
+        if es.module != ModuleId(0) && !es.exported {
+            continue;
+        }
         let name = doc.interner.resolve(es.name);
         if name.starts_with(prefix) {
             out.push(completion_item(
@@ -1570,13 +1595,18 @@ fn compute_completions(doc: &AnalyzedDoc, src: &str, byte_off: usize) -> Vec<Jso
 
 fn push_struct_completions(doc: &AnalyzedDoc, sidx: usize, prefix: &str, out: &mut Vec<JsonVal>) {
     let st = &doc.checked.structs[sidx];
+    let in_own_mod = st.module == ModuleId(0);
     if let Some(bw) = st.bitfield_width {
-        if "raw".starts_with(prefix) {
+        let raw_ok = in_own_mod || st.bitfield_exported.values().all(|&exp| exp);
+        if raw_ok && "raw".starts_with(prefix) {
             out.push(completion_item("raw", 5, Some(width_str(bw).to_owned())));
         }
         let mut bfs: Vec<_> = st.bitfields.iter().collect();
         bfs.sort_by_key(|(_, bf)| bf.lo);
         for (&bsym, bf) in bfs {
+            if !in_own_mod && !st.bitfield_exported.get(&bsym).copied().unwrap_or(false) {
+                continue;
+            }
             let bname = doc.interner.resolve(bsym);
             if bname.starts_with(prefix) {
                 let detail = if bf.is_single_bit {
@@ -1588,7 +1618,10 @@ fn push_struct_completions(doc: &AnalyzedDoc, sidx: usize, prefix: &str, out: &m
             }
         }
     } else {
-        for (fsym, fty) in &st.fields {
+        for (i, (fsym, fty)) in st.fields.iter().enumerate() {
+            if !in_own_mod && !st.field_exported.get(i).copied().unwrap_or(false) {
+                continue;
+            }
             let fname = doc.interner.resolve(*fsym);
             if fname.starts_with(prefix) {
                 out.push(completion_item(fname, 5, Some(fty.display())));
@@ -1597,9 +1630,12 @@ fn push_struct_completions(doc: &AnalyzedDoc, sidx: usize, prefix: &str, out: &m
     }
     for (&(si, msym), &fid) in &doc.checked.impl_methods {
         if si == sidx {
+            let sig = &doc.checked.fn_sigs[fid];
+            if sig.module != ModuleId(0) && !sig.exported {
+                continue;
+            }
             let mname = doc.interner.resolve(msym);
             if mname.starts_with(prefix) {
-                let sig = &doc.checked.fn_sigs[fid];
                 out.push(completion_item(
                     mname,
                     2,

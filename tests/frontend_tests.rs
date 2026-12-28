@@ -2983,10 +2983,10 @@ fn tier3_lsp_completion_symbols_references_inlay_hints_and_unsaved_imports() {
     let b_path = dir.join("b.mantle");
     let a_path = dir.join("a.mantle");
     let main_path = dir.join("main.mantle");
-    std::fs::write(&b_path, "const MAGIC: u32 = 1;\n").unwrap();
+    std::fs::write(&b_path, "export const MAGIC: u32 = 1;\n").unwrap();
     std::fs::write(
         &a_path,
-        "import \"b.mantle\";\nfn get_magic() -> u32 { return MAGIC; }\n",
+        "import \"b.mantle\";\nexport fn get_magic() -> u32 { return MAGIC; }\n",
     )
     .unwrap();
 
@@ -3102,7 +3102,7 @@ fn demo() -> u32 {
                     (
                         "text".into(),
                         JsonVal::Str(
-                            "import \"b.mantle\";\nfn get_magic() -> u32 { return MAGIC; }\n"
+                            "import \"b.mantle\";\nexport fn get_magic() -> u32 { return MAGIC; }\n"
                                 .into(),
                         ),
                     ),
@@ -3146,7 +3146,7 @@ fn demo() -> u32 {
                     "contentChanges".into(),
                     JsonVal::Arr(vec![JsonVal::Obj(vec![(
                         "text".into(),
-                        JsonVal::Str("const MAGIC: u32 = 1;\n".into()),
+                        JsonVal::Str("export const MAGIC: u32 = 1;\n".into()),
                     )])]),
                 ),
             ]),
@@ -4582,4 +4582,109 @@ fn bad(f: *Flags) -> *const u16 { return &f.raw; }
 "#,
         "E0014",
     );
+}
+
+#[test]
+fn phase1_export_visibility_rules_and_fmt() {
+    let dir = std::env::temp_dir().join(format!("mantle_export_vis_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let lib_src = r#"export const MAX: u32 = 64;
+const SECRET_CONST: u32 = 7;
+
+export struct Boxed {
+    export tag: u32,
+    secret: u32,
+}
+
+impl Boxed {
+    export fn new(t: u32, s: u32) -> Self {
+        return Boxed { tag: t, secret: s };
+    }
+    export fn read_secret(&self) -> u32 {
+        return self.internal();
+    }
+    fn internal(&self) -> u32 {
+        return self.secret + SECRET_CONST;
+    }
+}
+
+fn helper() -> u32 {
+    return 100;
+}
+
+export fn run_ok() -> u32 {
+    return helper();
+}
+"#;
+    std::fs::write(dir.join("lib.mantle"), lib_src).unwrap();
+
+    // 1. Positive: exported items, exported field, exported methods, and local helper shadowing private helper
+    let ok_path = dir.join("ok.mantle");
+    std::fs::write(
+        &ok_path,
+        r#"import lib from "lib.mantle";
+import "lib.mantle";
+
+fn helper() -> u32 {
+    return 1;
+}
+
+fn main_ok() -> u32 {
+    let b: lib.Boxed = lib.Boxed::new(3, 5);
+    return b.tag + b.read_secret() + lib.MAX + lib.run_ok() + helper();
+}
+"#,
+    )
+    .unwrap();
+    let board = mantle::layout::BoardProfile::riscv64_qemu_virt();
+    mantle::driver::check_file(&ok_path, &board).expect("valid exported usage should pass");
+
+    // 2. Negative cases: private fn, private const, private field, struct lit with private field, private method, offset_of private field
+    let bad_cases = [
+        (
+            "import lib from \"lib.mantle\";\nfn f() -> u32 { return lib.SECRET_CONST; }\n",
+            "private const",
+        ),
+        (
+            "import lib from \"lib.mantle\";\nfn f() -> u32 { return lib.helper(); }\n",
+            "private fn",
+        ),
+        (
+            "import lib from \"lib.mantle\";\nfn f() -> u32 { let b: lib.Boxed = lib.Boxed::new(1, 2); return b.secret; }\n",
+            "private field read",
+        ),
+        (
+            "import lib from \"lib.mantle\";\nfn f() -> lib.Boxed { return lib.Boxed { tag: 1, secret: 2 }; }\n",
+            "struct lit with private field",
+        ),
+        (
+            "import lib from \"lib.mantle\";\nfn f() -> u32 { let b: lib.Boxed = lib.Boxed::new(1, 2); return b.internal(); }\n",
+            "private method",
+        ),
+        (
+            "import lib from \"lib.mantle\";\nfn f() -> usize { return offset_of(lib.Boxed, secret); }\n",
+            "offset_of private field",
+        ),
+    ];
+    for (i, (src, desc)) in bad_cases.iter().enumerate() {
+        let p = dir.join(format!("bad_{i}.mantle"));
+        std::fs::write(&p, src).unwrap();
+        let err = mantle::driver::check_file(&p, &board)
+            .expect_err(&format!("expected E0085 for {desc}"));
+        assert!(
+            err.contains("E0085"),
+            "expected E0085 for {desc}, got:\n{err}"
+        );
+    }
+
+    // 3. Formatter round-trip on `export` syntax
+    let formatted = mantle::fmt::format_source(lib_src).expect("format failed");
+    assert_eq!(
+        formatted, lib_src,
+        "export syntax should format cleanly and idempotently"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

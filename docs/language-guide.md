@@ -377,19 +377,37 @@ fn atomic_add(x: u64) -> u64 {
 
 ---
 
-## 6. Explicit File-Path Imports & `mantle.toml`
+## 6. Explicit File-Path Imports, `export` Visibility, & `mantle.toml`
 
 Multi-file projects include other `.mantle` files using explicit relative paths—either **namespaced** or **flat**:
 
 ```rust
-// Namespaced import: call via `uart.puts(...)`, access `uart.Uart0`, `uart.Mode::Fast`, etc.
+// drivers/uart.mantle — declarations are module-private by default; mark public APIs with `export`
+export struct UartCfg {
+    export baud: u32,
+    divisor: u16, // private to this module
+}
+
+impl UartCfg {
+    export fn new(baud: u32) -> Self {
+        return UartCfg { baud: baud, divisor: 1 };
+    }
+}
+
+export fn puts(s: []const u8) { ... }
+fn helper() { ... } // private to drivers/uart.mantle
+```
+
+```rust
+// Namespaced import: call via `uart.puts(...)`, access `uart.UartCfg`, `uart.Mode::Fast`, etc.
 import uart from "drivers/uart.mantle";
 
-// Flat import: brings items directly into the importing file's scope
+// Flat import: brings `export`ed items directly into the importing file's scope
 import "arch/riscv64/trap.mantle";
 ```
 
 - Paths resolve strictly relative to the importing file's directory and are deduplicated by canonical path.
+- **Module & field visibility (`export`):** Top-level declarations (`export fn`, `export struct`, `export enum`, `export type`, `export const`, `export static`, `export extern ...`, `export mmio`), `impl` methods (`export fn`), and struct/bitfield fields (`export field: T`) are private to their defining module by default. Accessing a non-`export`ed item, field, method, or constructing a struct containing private fields from another module is rejected at compile time (`E0085`).
 - Namespaced imports isolate each module's functions, `mmio` blocks, constants, structs, and enums so different drivers can define `puts(...)`, `init()`, or `Mode` without colliding.
 - Directories are ordinary folders—there is no `mod.mantle` convention and no implicit submodule auto-discovery.
 

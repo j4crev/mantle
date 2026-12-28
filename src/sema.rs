@@ -269,6 +269,8 @@ pub struct ResolvedBitfield {
 
 #[derive(Debug, Clone)]
 pub struct ResolvedMmio {
+    pub module: ModuleId,
+    pub exported: bool,
     pub name: SymbolId,
     pub base_addr: Option<u64>,
     pub max_align: u64,
@@ -294,6 +296,7 @@ pub struct MmioLocation {
 pub struct FnSig {
     pub id: usize,
     pub module: ModuleId,
+    pub exported: bool,
     pub name: SymbolId,
     pub link_name: String,
     pub params: Vec<(SymbolId, Ty)>,
@@ -327,6 +330,8 @@ pub enum BarrierIntrinsicOp {
 
 #[derive(Debug, Clone)]
 pub struct ResolvedStruct {
+    pub module: ModuleId,
+    pub exported: bool,
     pub name: SymbolId,
     pub packed: bool,
     pub transparent: bool,
@@ -335,12 +340,16 @@ pub struct ResolvedStruct {
     pub tail_pad: u64,
     pub bitfield_width: Option<RegWidth>,
     pub bitfields: HashMap<SymbolId, ResolvedBitfield>,
+    pub bitfield_exported: HashMap<SymbolId, bool>,
     pub fields: Vec<(SymbolId, Ty)>,
+    pub field_exported: Vec<bool>,
     pub field_index: HashMap<SymbolId, usize>,
 }
 
 #[derive(Debug, Clone)]
 pub struct ResolvedEnum {
+    pub module: ModuleId,
+    pub exported: bool,
     pub name: SymbolId,
     pub backing_ty: Ty,
     pub is_tagged: bool,
@@ -397,6 +406,7 @@ impl ConstValue {
 pub struct ResolvedStatic {
     pub id: usize,
     pub module: ModuleId,
+    pub exported: bool,
     pub name: SymbolId,
     pub link_name: String,
     pub is_extern: bool,
@@ -611,6 +621,7 @@ pub enum AssignTarget {
 pub struct ResolvedExternSymbol {
     pub id: usize,
     pub module: ModuleId,
+    pub exported: bool,
     pub name: SymbolId,
     pub link_name: String,
     pub name_span: Span,
@@ -698,8 +709,10 @@ pub fn check_with_options(
         call_targets: HashMap::new(),
         consts_by_mod: HashMap::new(),
         const_decls_by_mod: HashMap::new(),
+        const_exported: HashMap::new(),
         const_visiting: HashSet::new(),
         type_alias_decls: HashMap::new(),
+        type_alias_exported: HashMap::new(),
         type_aliases: HashMap::new(),
         type_alias_visiting: HashSet::new(),
         struct_layout_visiting: HashSet::new(),
@@ -807,8 +820,10 @@ struct Checker<'a> {
     call_targets: HashMap<ExprId, usize>,
     consts_by_mod: HashMap<(ModuleId, SymbolId), (Ty, u128)>,
     const_decls_by_mod: HashMap<(ModuleId, SymbolId), usize>,
+    const_exported: HashMap<(ModuleId, SymbolId), bool>,
     const_visiting: HashSet<(ModuleId, SymbolId)>,
     type_alias_decls: HashMap<(ModuleId, SymbolId), (TypeId, Span)>,
+    type_alias_exported: HashMap<(ModuleId, SymbolId), bool>,
     type_aliases: HashMap<(ModuleId, SymbolId), Ty>,
     type_alias_visiting: HashSet<(ModuleId, SymbolId)>,
     struct_layout_visiting: HashSet<usize>,
@@ -874,82 +889,309 @@ impl<'a> Checker<'a> {
         out
     }
 
-    fn lookup_mmio(&self, target_mod: Option<ModuleId>, sym: SymbolId) -> Option<usize> {
-        if let Some(m) = target_mod {
-            return self.mmio_by_mod.get(&(m, sym)).copied();
+    fn is_visible(&self, decl_mod: ModuleId, exported: bool) -> bool {
+        decl_mod == self.current_mod || exported
+    }
+
+    fn module_display(&self, m: ModuleId) -> &str {
+        self.ast
+            .module_names
+            .get(m.0 as usize)
+            .map(String::as_str)
+            .unwrap_or("module")
+    }
+
+    fn emit_private_item(&mut self, kind: &str, name: SymbolId, decl_mod: ModuleId, span: Span) {
+        let item_name = self.interner.resolve(name).to_owned();
+        let mod_name = self.module_display(decl_mod).to_owned();
+        self.diags.push(
+            Diagnostic::error(
+                "E0085",
+                span,
+                format!("{kind} '{item_name}' is private to module '{mod_name}'"),
+            )
+            .with_note("add 'export' to the declaration to make it accessible across modules"),
+        );
+    }
+
+    fn check_struct_field_vis(&mut self, struct_idx: usize, field_idx: usize, span: Span) {
+        let st = &self.structs[struct_idx];
+        if st.module != self.current_mod
+            && !st.field_exported.get(field_idx).copied().unwrap_or(false)
+        {
+            let fname = self.interner.resolve(st.fields[field_idx].0).to_owned();
+            let sname = self.interner.resolve(st.name).to_owned();
+            let mod_name = self.module_display(st.module).to_owned();
+            self.diags.push(
+                Diagnostic::error(
+                    "E0085",
+                    span,
+                    format!(
+                        "field '{fname}' of struct '{sname}' is private to module '{mod_name}'"
+                    ),
+                )
+                .with_note("mark the field 'export' or access it through an exported method"),
+            );
         }
-        for m in self.visible_modules() {
-            if let Some(&idx) = self.mmio_by_mod.get(&(m, sym)) {
+    }
+
+    fn check_struct_bitfield_vis(&mut self, struct_idx: usize, bf_sym: SymbolId, span: Span) {
+        let st = &self.structs[struct_idx];
+        if st.module != self.current_mod
+            && !st.bitfield_exported.get(&bf_sym).copied().unwrap_or(false)
+        {
+            let fname = self.interner.resolve(bf_sym).to_owned();
+            let sname = self.interner.resolve(st.name).to_owned();
+            let mod_name = self.module_display(st.module).to_owned();
+            self.diags.push(
+                Diagnostic::error(
+                    "E0085",
+                    span,
+                    format!(
+                        "bitfield '{fname}' of struct '{sname}' is private to module '{mod_name}'"
+                    ),
+                )
+                .with_note("mark the bitfield 'export' or access it through an exported method"),
+            );
+        }
+    }
+
+    fn check_struct_raw_vis(&mut self, struct_idx: usize, span: Span) {
+        let st = &self.structs[struct_idx];
+        if st.module != self.current_mod && st.bitfield_exported.values().any(|&exp| !exp) {
+            let sname = self.interner.resolve(st.name).to_owned();
+            let mod_name = self.module_display(st.module).to_owned();
+            self.diags.push(
+                Diagnostic::error(
+                    "E0085",
+                    span,
+                    format!(
+                        "cannot access '.raw' on bitfield struct '{sname}' outside module '{mod_name}' while it has private bitfields"
+                    ),
+                )
+                .with_note("export all bitfields or expose a helper method on the struct"),
+            );
+        }
+    }
+
+    fn check_struct_lit_vis(&mut self, struct_idx: usize, span: Span) {
+        let st = &self.structs[struct_idx];
+        if st.module == self.current_mod {
+            return;
+        }
+        let sname = self.interner.resolve(st.name).to_owned();
+        let mod_name = self.module_display(st.module).to_owned();
+        if st.bitfield_width.is_some() {
+            if let Some((&bf_sym, _)) = st.bitfield_exported.iter().find(|&(_, &exp)| !exp) {
+                let fname = self.interner.resolve(bf_sym).to_owned();
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0085",
+                        span,
+                        format!(
+                            "cannot construct bitfield struct '{sname}' outside module '{mod_name}' because bitfield '{fname}' is private"
+                        ),
+                    )
+                    .with_note("construct it through an 'export fn' constructor method in its defining module"),
+                );
+            }
+        } else if let Some((fi, _)) = st.field_exported.iter().enumerate().find(|&(_, &exp)| !exp) {
+            let fname = self.interner.resolve(st.fields[fi].0).to_owned();
+            self.diags.push(
+                Diagnostic::error(
+                    "E0085",
+                    span,
+                    format!(
+                        "cannot construct struct '{sname}' outside module '{mod_name}' because field '{fname}' is private"
+                    ),
+                )
+                .with_note("construct it through an 'export fn' constructor method in its defining module"),
+            );
+        }
+    }
+
+    fn check_method_vis(&mut self, struct_idx: usize, fn_id: usize, span: Span) {
+        let sig = &self.fn_sigs[fn_id];
+        if sig.module != self.current_mod && !sig.exported {
+            let mname = self.interner.resolve(sig.name).to_owned();
+            let sname = self
+                .interner
+                .resolve(self.structs[struct_idx].name)
+                .to_owned();
+            let mod_name = self.module_display(sig.module).to_owned();
+            self.diags.push(
+                Diagnostic::error(
+                    "E0085",
+                    span,
+                    format!(
+                        "method '{mname}' of struct '{sname}' is private to module '{mod_name}'"
+                    ),
+                )
+                .with_note("add 'export' to the method to call it across modules"),
+            );
+        }
+    }
+
+    fn candidate_mods(&self, target_mod: Option<ModuleId>) -> Vec<ModuleId> {
+        match target_mod {
+            Some(m) => vec![m],
+            None => self.visible_modules(),
+        }
+    }
+
+    fn lookup_mmio(&self, target_mod: Option<ModuleId>, sym: SymbolId) -> Option<usize> {
+        for m in self.candidate_mods(target_mod) {
+            if let Some(&idx) = self.mmio_by_mod.get(&(m, sym))
+                && self.is_visible(m, self.mmio_blocks[idx].exported)
+            {
                 return Some(idx);
             }
         }
         None
     }
 
-    fn lookup_const(&mut self, target_mod: Option<ModuleId>, sym: SymbolId) -> Option<(Ty, u128)> {
-        let mods = match target_mod {
-            Some(m) => vec![m],
-            None => self.visible_modules(),
-        };
-        for m in mods {
-            if let Some(v) = self.consts_by_mod.get(&(m, sym)) {
-                return Some(v.clone());
-            }
-            if let Some(&item_idx) = self.const_decls_by_mod.get(&(m, sym)) {
-                if !self.const_visiting.insert((m, sym)) {
-                    let span = match &self.ast.items[item_idx] {
-                        Item::Const(c) => c.span,
-                        _ => Span::default(),
-                    };
-                    self.diags.error(
-                        "E0042",
-                        span,
-                        format!(
-                            "cyclic constant definition '{}'",
-                            self.interner.resolve(sym)
-                        ),
-                    );
-                    return None;
-                }
-                let prev_mod = self.current_mod;
-                self.current_mod = m;
-                if let Item::Const(c) = &self.ast.items[item_idx] {
-                    self.collect_const(m, c);
-                }
-                self.current_mod = prev_mod;
-                self.const_visiting.remove(&(m, sym));
-                return self.consts_by_mod.get(&(m, sym)).cloned();
+    fn lookup_mmio_checked(
+        &mut self,
+        target_mod: Option<ModuleId>,
+        sym: SymbolId,
+        span: Span,
+    ) -> Option<usize> {
+        if let Some(idx) = self.lookup_mmio(target_mod, sym) {
+            return Some(idx);
+        }
+        for m in self.candidate_mods(target_mod) {
+            if let Some(&idx) = self.mmio_by_mod.get(&(m, sym)) {
+                self.emit_private_item("MMIO block", sym, m, span);
+                return Some(idx);
             }
         }
         None
     }
 
-    fn lookup_type_alias(&mut self, target_mod: Option<ModuleId>, sym: SymbolId) -> Option<Ty> {
-        let mods = match target_mod {
-            Some(m) => vec![m],
-            None => self.visible_modules(),
-        };
-        for m in mods {
-            if let Some(t) = self.type_aliases.get(&(m, sym)) {
-                return Some(t.clone());
+    fn lookup_const_in_mod(&mut self, m: ModuleId, sym: SymbolId) -> Option<(Ty, u128)> {
+        if let Some(v) = self.consts_by_mod.get(&(m, sym)) {
+            return Some(v.clone());
+        }
+        if let Some(&item_idx) = self.const_decls_by_mod.get(&(m, sym)) {
+            if !self.const_visiting.insert((m, sym)) {
+                let span = match &self.ast.items[item_idx] {
+                    Item::Const(c) => c.span,
+                    _ => Span::default(),
+                };
+                self.diags.error(
+                    "E0042",
+                    span,
+                    format!(
+                        "cyclic constant definition '{}'",
+                        self.interner.resolve(sym)
+                    ),
+                );
+                return None;
             }
-            if let Some(&(ty_id, span)) = self.type_alias_decls.get(&(m, sym)) {
-                if !self.type_alias_visiting.insert((m, sym)) {
-                    self.diags.error(
-                        "E0038",
-                        span,
-                        format!("cyclic type alias '{}'", self.interner.resolve(sym)),
-                    );
-                    self.type_aliases.insert((m, sym), Ty::Error);
-                    return Some(Ty::Error);
+            let prev_mod = self.current_mod;
+            self.current_mod = m;
+            if let Item::Const(c) = &self.ast.items[item_idx] {
+                self.collect_const(m, c);
+            }
+            self.current_mod = prev_mod;
+            self.const_visiting.remove(&(m, sym));
+            return self.consts_by_mod.get(&(m, sym)).cloned();
+        }
+        None
+    }
+
+    fn lookup_const(&mut self, target_mod: Option<ModuleId>, sym: SymbolId) -> Option<(Ty, u128)> {
+        for m in self.candidate_mods(target_mod) {
+            let exists = self.consts_by_mod.contains_key(&(m, sym))
+                || self.const_decls_by_mod.contains_key(&(m, sym));
+            if exists {
+                let exported = self.const_exported.get(&(m, sym)).copied().unwrap_or(false);
+                if self.is_visible(m, exported) {
+                    return self.lookup_const_in_mod(m, sym);
                 }
-                let prev_mod = self.current_mod;
-                self.current_mod = m;
-                let resolved = self.resolve_type(ty_id);
-                self.current_mod = prev_mod;
-                self.type_alias_visiting.remove(&(m, sym));
-                self.type_aliases.insert((m, sym), resolved.clone());
-                return Some(resolved);
+            }
+        }
+        None
+    }
+
+    fn lookup_const_checked(
+        &mut self,
+        target_mod: Option<ModuleId>,
+        sym: SymbolId,
+        span: Span,
+    ) -> Option<(Ty, u128)> {
+        if let Some(v) = self.lookup_const(target_mod, sym) {
+            return Some(v);
+        }
+        for m in self.candidate_mods(target_mod) {
+            let exists = self.consts_by_mod.contains_key(&(m, sym))
+                || self.const_decls_by_mod.contains_key(&(m, sym));
+            if exists {
+                self.emit_private_item("constant", sym, m, span);
+                return self.lookup_const_in_mod(m, sym);
+            }
+        }
+        None
+    }
+
+    fn lookup_type_alias_in_mod(&mut self, m: ModuleId, sym: SymbolId) -> Option<Ty> {
+        if let Some(t) = self.type_aliases.get(&(m, sym)) {
+            return Some(t.clone());
+        }
+        if let Some(&(ty_id, span)) = self.type_alias_decls.get(&(m, sym)) {
+            if !self.type_alias_visiting.insert((m, sym)) {
+                self.diags.error(
+                    "E0038",
+                    span,
+                    format!("cyclic type alias '{}'", self.interner.resolve(sym)),
+                );
+                self.type_aliases.insert((m, sym), Ty::Error);
+                return Some(Ty::Error);
+            }
+            let prev_mod = self.current_mod;
+            self.current_mod = m;
+            let resolved = self.resolve_type(ty_id);
+            self.current_mod = prev_mod;
+            self.type_alias_visiting.remove(&(m, sym));
+            self.type_aliases.insert((m, sym), resolved.clone());
+            return Some(resolved);
+        }
+        None
+    }
+
+    fn lookup_type_alias(&mut self, target_mod: Option<ModuleId>, sym: SymbolId) -> Option<Ty> {
+        for m in self.candidate_mods(target_mod) {
+            let exists = self.type_aliases.contains_key(&(m, sym))
+                || self.type_alias_decls.contains_key(&(m, sym));
+            if exists {
+                let exported = self
+                    .type_alias_exported
+                    .get(&(m, sym))
+                    .copied()
+                    .unwrap_or(false);
+                if self.is_visible(m, exported) {
+                    return self.lookup_type_alias_in_mod(m, sym);
+                }
+            }
+        }
+        None
+    }
+
+    fn lookup_type_alias_checked(
+        &mut self,
+        target_mod: Option<ModuleId>,
+        sym: SymbolId,
+        span: Span,
+    ) -> Option<Ty> {
+        if let Some(t) = self.lookup_type_alias(target_mod, sym) {
+            return Some(t);
+        }
+        for m in self.candidate_mods(target_mod) {
+            let exists = self.type_aliases.contains_key(&(m, sym))
+                || self.type_alias_decls.contains_key(&(m, sym));
+            if exists {
+                self.emit_private_item("type alias", sym, m, span);
+                return self.lookup_type_alias_in_mod(m, sym);
             }
         }
         None
@@ -1049,11 +1291,28 @@ impl<'a> Checker<'a> {
     }
 
     fn lookup_struct(&self, target_mod: Option<ModuleId>, sym: SymbolId) -> Option<usize> {
-        if let Some(m) = target_mod {
-            return self.struct_by_mod.get(&(m, sym)).copied();
+        for m in self.candidate_mods(target_mod) {
+            if let Some(&idx) = self.struct_by_mod.get(&(m, sym))
+                && self.is_visible(m, self.structs[idx].exported)
+            {
+                return Some(idx);
+            }
         }
-        for m in self.visible_modules() {
+        None
+    }
+
+    fn lookup_struct_checked(
+        &mut self,
+        target_mod: Option<ModuleId>,
+        sym: SymbolId,
+        span: Span,
+    ) -> Option<usize> {
+        if let Some(idx) = self.lookup_struct(target_mod, sym) {
+            return Some(idx);
+        }
+        for m in self.candidate_mods(target_mod) {
             if let Some(&idx) = self.struct_by_mod.get(&(m, sym)) {
+                self.emit_private_item("struct", sym, m, span);
                 return Some(idx);
             }
         }
@@ -1061,11 +1320,28 @@ impl<'a> Checker<'a> {
     }
 
     fn lookup_enum(&self, target_mod: Option<ModuleId>, sym: SymbolId) -> Option<usize> {
-        if let Some(m) = target_mod {
-            return self.enum_by_mod.get(&(m, sym)).copied();
+        for m in self.candidate_mods(target_mod) {
+            if let Some(&idx) = self.enum_by_mod.get(&(m, sym))
+                && self.is_visible(m, self.enums[idx].exported)
+            {
+                return Some(idx);
+            }
         }
-        for m in self.visible_modules() {
+        None
+    }
+
+    fn lookup_enum_checked(
+        &mut self,
+        target_mod: Option<ModuleId>,
+        sym: SymbolId,
+        span: Span,
+    ) -> Option<usize> {
+        if let Some(idx) = self.lookup_enum(target_mod, sym) {
+            return Some(idx);
+        }
+        for m in self.candidate_mods(target_mod) {
             if let Some(&idx) = self.enum_by_mod.get(&(m, sym)) {
+                self.emit_private_item("enum", sym, m, span);
                 return Some(idx);
             }
         }
@@ -1073,11 +1349,28 @@ impl<'a> Checker<'a> {
     }
 
     fn lookup_fn(&self, target_mod: Option<ModuleId>, sym: SymbolId) -> Option<usize> {
-        if let Some(m) = target_mod {
-            return self.fn_by_mod.get(&(m, sym)).copied();
+        for m in self.candidate_mods(target_mod) {
+            if let Some(&idx) = self.fn_by_mod.get(&(m, sym))
+                && self.is_visible(m, self.fn_sigs[idx].exported)
+            {
+                return Some(idx);
+            }
         }
-        for m in self.visible_modules() {
+        None
+    }
+
+    fn lookup_fn_checked(
+        &mut self,
+        target_mod: Option<ModuleId>,
+        sym: SymbolId,
+        span: Span,
+    ) -> Option<usize> {
+        if let Some(idx) = self.lookup_fn(target_mod, sym) {
+            return Some(idx);
+        }
+        for m in self.candidate_mods(target_mod) {
             if let Some(&idx) = self.fn_by_mod.get(&(m, sym)) {
+                self.emit_private_item("function", sym, m, span);
                 return Some(idx);
             }
         }
@@ -1085,11 +1378,28 @@ impl<'a> Checker<'a> {
     }
 
     fn lookup_static(&self, target_mod: Option<ModuleId>, sym: SymbolId) -> Option<usize> {
-        if let Some(m) = target_mod {
-            return self.static_by_mod.get(&(m, sym)).copied();
+        for m in self.candidate_mods(target_mod) {
+            if let Some(&idx) = self.static_by_mod.get(&(m, sym))
+                && self.is_visible(m, self.statics[idx].exported)
+            {
+                return Some(idx);
+            }
         }
-        for m in self.visible_modules() {
+        None
+    }
+
+    fn lookup_static_checked(
+        &mut self,
+        target_mod: Option<ModuleId>,
+        sym: SymbolId,
+        span: Span,
+    ) -> Option<usize> {
+        if let Some(idx) = self.lookup_static(target_mod, sym) {
+            return Some(idx);
+        }
+        for m in self.candidate_mods(target_mod) {
             if let Some(&idx) = self.static_by_mod.get(&(m, sym)) {
+                self.emit_private_item("static", sym, m, span);
                 return Some(idx);
             }
         }
@@ -1097,11 +1407,28 @@ impl<'a> Checker<'a> {
     }
 
     fn lookup_extern_symbol(&self, target_mod: Option<ModuleId>, sym: SymbolId) -> Option<usize> {
-        if let Some(m) = target_mod {
-            return self.extern_symbol_by_mod.get(&(m, sym)).copied();
+        for m in self.candidate_mods(target_mod) {
+            if let Some(&idx) = self.extern_symbol_by_mod.get(&(m, sym))
+                && self.is_visible(m, self.extern_symbols[idx].exported)
+            {
+                return Some(idx);
+            }
         }
-        for m in self.visible_modules() {
+        None
+    }
+
+    fn lookup_extern_symbol_checked(
+        &mut self,
+        target_mod: Option<ModuleId>,
+        sym: SymbolId,
+        span: Span,
+    ) -> Option<usize> {
+        if let Some(idx) = self.lookup_extern_symbol(target_mod, sym) {
+            return Some(idx);
+        }
+        for m in self.candidate_mods(target_mod) {
             if let Some(&idx) = self.extern_symbol_by_mod.get(&(m, sym)) {
+                self.emit_private_item("extern symbol", sym, m, span);
                 return Some(idx);
             }
         }
@@ -1223,6 +1550,8 @@ impl<'a> Checker<'a> {
                         }
                         self.struct_by_mod.insert((m, s.name), idx);
                         self.structs.push(ResolvedStruct {
+                            module: m,
+                            exported: s.exported,
                             name: s.name,
                             packed,
                             transparent,
@@ -1231,7 +1560,9 @@ impl<'a> Checker<'a> {
                             tail_pad: 0,
                             bitfield_width,
                             bitfields: HashMap::new(),
+                            bitfield_exported: HashMap::new(),
                             fields: Vec::new(),
+                            field_exported: Vec::new(),
                             field_index: HashMap::new(),
                         });
                     }
@@ -1251,6 +1582,8 @@ impl<'a> Checker<'a> {
                         let idx = self.enums.len();
                         self.enum_by_mod.insert((m, e.name), idx);
                         self.enums.push(ResolvedEnum {
+                            module: m,
+                            exported: e.exported,
                             name: e.name,
                             backing_ty: Ty::U8,
                             is_tagged: false,
@@ -1274,6 +1607,7 @@ impl<'a> Checker<'a> {
                         );
                     } else {
                         self.type_alias_decls.insert((m, ta.name), (ta.ty, ta.span));
+                        self.type_alias_exported.insert((m, ta.name), ta.exported);
                     }
                 }
                 Item::Mmio(mm) => {
@@ -1291,6 +1625,8 @@ impl<'a> Checker<'a> {
                         let idx = self.mmio_blocks.len();
                         self.mmio_by_mod.insert((m, mm.name), idx);
                         self.mmio_blocks.push(ResolvedMmio {
+                            module: m,
+                            exported: mm.exported,
                             name: mm.name,
                             base_addr: mm.base_addr.map(|_| 0),
                             max_align: 1,
@@ -1302,6 +1638,7 @@ impl<'a> Checker<'a> {
                 }
                 Item::Const(c) => {
                     self.const_decls_by_mod.insert((m, c.name), item_idx);
+                    self.const_exported.insert((m, c.name), c.exported);
                 }
                 _ => {}
             }
@@ -1433,6 +1770,7 @@ impl<'a> Checker<'a> {
         self.extern_symbols.push(ResolvedExternSymbol {
             id,
             module: mod_id,
+            exported: es.exported,
             name: es.name,
             link_name: name_str,
             name_span: es.name_span,
@@ -1447,6 +1785,7 @@ impl<'a> Checker<'a> {
         if let Some(bw) = self.structs[idx].bitfield_width {
             let width_bits = bw.bits();
             let mut bitfields = HashMap::new();
+            let mut bitfield_exported = HashMap::new();
             for bf in &s.bitfields {
                 if self.interner.resolve(bf.name) == "raw" {
                     self.diags.error(
@@ -1491,13 +1830,17 @@ impl<'a> Checker<'a> {
                         is_single_bit: bf.is_single_bit,
                     },
                 );
+                bitfield_exported.insert(bf.name, bf.exported);
             }
             self.structs[idx].bitfields = bitfields;
+            self.structs[idx].bitfield_exported = bitfield_exported;
             self.structs[idx].fields = vec![(s.name, Ty::from_reg_width(bw))];
+            self.structs[idx].field_exported = vec![true];
             self.structs[idx].field_index = HashMap::new();
             return;
         }
         let mut fields = Vec::with_capacity(s.fields.len());
+        let mut field_exported = Vec::with_capacity(s.fields.len());
         let mut field_index = HashMap::new();
         for f in &s.fields {
             if field_index.contains_key(&f.name) {
@@ -1516,8 +1859,10 @@ impl<'a> Checker<'a> {
             let fi = fields.len();
             field_index.insert(f.name, fi);
             fields.push((f.name, ty));
+            field_exported.push(f.exported);
         }
         self.structs[idx].fields = fields;
+        self.structs[idx].field_exported = field_exported;
         self.structs[idx].field_index = field_index;
     }
 
@@ -1894,6 +2239,7 @@ impl<'a> Checker<'a> {
             self.fn_sigs.push(FnSig {
                 id: fn_id,
                 module: mod_id,
+                exported: f.exported,
                 name: f.name,
                 link_name,
                 params,
@@ -2295,7 +2641,7 @@ impl<'a> Checker<'a> {
             },
             None => None,
         };
-        let Some(found_idx) = self.lookup_mmio(target_mod, *name) else {
+        let Some(found_idx) = self.lookup_mmio_checked(target_mod, *name, *name_span) else {
             self.diags.error(
                 "E0117",
                 *name_span,
@@ -2443,6 +2789,7 @@ impl<'a> Checker<'a> {
         self.statics.push(ResolvedStatic {
             id,
             module: mod_id,
+            exported: s.exported,
             name: s.name,
             link_name,
             is_extern: s.is_extern,
@@ -2530,12 +2877,27 @@ impl<'a> Checker<'a> {
                 let inner = self.eval_const_int_inner(*expr, expected, emit_diag)?;
                 Some((!inner) & mask)
             }
-            ExprKind::Ident(sym) => self.lookup_const(None, *sym).map(|(_, v)| v),
-            ExprKind::Field { base, field, .. } => {
+            ExprKind::Ident(sym) => {
+                if emit_diag {
+                    self.lookup_const_checked(None, *sym, span).map(|(_, v)| v)
+                } else {
+                    self.lookup_const(None, *sym).map(|(_, v)| v)
+                }
+            }
+            ExprKind::Field {
+                base,
+                field,
+                field_span,
+            } => {
                 if let ExprKind::Ident(ns) = self.ast.expr(*base).kind
                     && let Some(target_mod) = self.resolve_ns_alias(ns)
                 {
-                    return self.lookup_const(Some(target_mod), *field).map(|(_, v)| v);
+                    return if emit_diag {
+                        self.lookup_const_checked(Some(target_mod), *field, *field_span)
+                            .map(|(_, v)| v)
+                    } else {
+                        self.lookup_const(Some(target_mod), *field).map(|(_, v)| v)
+                    };
                 }
                 None
             }
@@ -2686,6 +3048,9 @@ impl<'a> Checker<'a> {
                     }
                     return None;
                 };
+                if emit_diag {
+                    self.check_struct_field_vis(sidx, fidx, *field_span);
+                }
                 let off = self.field_offset_of(sidx, fidx, span);
                 Some(off as u128 & mask)
             }
@@ -2851,7 +3216,8 @@ impl<'a> Checker<'a> {
                         },
                         None => None,
                     };
-                    let Some(found_idx) = self.lookup_enum(target_mod, *base) else {
+                    let Some(found_idx) = self.lookup_enum_checked(target_mod, *base, *base_span)
+                    else {
                         self.diags.error(
                             "E0074",
                             *base_span,
@@ -2942,7 +3308,8 @@ impl<'a> Checker<'a> {
                     },
                     None => None,
                 };
-                let Some(found_idx) = self.lookup_struct(target_mod, *name) else {
+                let Some(found_idx) = self.lookup_struct_checked(target_mod, *name, *name_span)
+                else {
                     self.diags.error(
                         "E0076",
                         *name_span,
@@ -2950,6 +3317,7 @@ impl<'a> Checker<'a> {
                     );
                     return None;
                 };
+                self.check_struct_lit_vis(found_idx, *name_span);
                 if found_idx != *struct_idx {
                     self.diags.error(
                         "E0073",
@@ -3390,6 +3758,7 @@ impl<'a> Checker<'a> {
         self.fn_sigs.push(FnSig {
             id: fn_id,
             module: mod_id,
+            exported: f.exported,
             name: f.name,
             link_name,
             params,
@@ -3503,6 +3872,26 @@ impl<'a> Checker<'a> {
                     } else {
                         Ty::MmioHandle(idx)
                     }
+                } else if let Some(alias_ty) =
+                    self.lookup_type_alias_checked(Some(target_mod), *name, *name_span)
+                {
+                    alias_ty
+                } else if let Some(idx) =
+                    self.lookup_struct_checked(Some(target_mod), *name, *name_span)
+                {
+                    Ty::Struct(idx)
+                } else if let Some(idx) =
+                    self.lookup_enum_checked(Some(target_mod), *name, *name_span)
+                {
+                    Ty::Enum(idx)
+                } else if let Some(idx) =
+                    self.lookup_mmio_checked(Some(target_mod), *name, *name_span)
+                {
+                    if self.mmio_blocks[idx].base_addr.is_some() {
+                        Ty::Error
+                    } else {
+                        Ty::MmioHandle(idx)
+                    }
                 } else {
                     self.diags.error(
                         "E0031",
@@ -3583,6 +3972,20 @@ impl<'a> Checker<'a> {
                                     "singleton MMIO block '{other}' cannot be used as a type; omit '@ <addr>' to define a reusable MMIO type"
                                 ),
                             );
+                            Ty::Error
+                        } else {
+                            Ty::MmioHandle(idx)
+                        }
+                    } else if let Some(alias_ty) =
+                        self.lookup_type_alias_checked(None, *sym, node.span)
+                    {
+                        alias_ty
+                    } else if let Some(idx) = self.lookup_struct_checked(None, *sym, node.span) {
+                        Ty::Struct(idx)
+                    } else if let Some(idx) = self.lookup_enum_checked(None, *sym, node.span) {
+                        Ty::Enum(idx)
+                    } else if let Some(idx) = self.lookup_mmio_checked(None, *sym, node.span) {
+                        if self.mmio_blocks[idx].base_addr.is_some() {
                             Ty::Error
                         } else {
                             Ty::MmioHandle(idx)
@@ -4536,7 +4939,7 @@ impl<'a> Checker<'a> {
                         is_local_root: true,
                     });
                 }
-                if let Some(sid) = self.lookup_static(None, *sym) {
+                if let Some(sid) = self.lookup_static_checked(None, *sym, span) {
                     let st = &self.statics[sid];
                     let ty = st.ty.clone();
                     let mutable = st.mutable;
@@ -4561,7 +4964,10 @@ impl<'a> Checker<'a> {
                         is_local_root: false,
                     });
                 }
-                if self.lookup_extern_symbol(None, *sym).is_some() {
+                if self
+                    .lookup_extern_symbol_checked(None, *sym, span)
+                    .is_some()
+                {
                     self.diags.error(
                         "E0119",
                         span,
@@ -4641,7 +5047,9 @@ impl<'a> Checker<'a> {
                 if let ExprKind::Ident(ns_sym) = self.ast.expr(*base).kind
                     && let Some(target_mod) = self.resolve_ns_alias(ns_sym)
                 {
-                    if let Some(sid) = self.lookup_static(Some(target_mod), *field) {
+                    if let Some(sid) =
+                        self.lookup_static_checked(Some(target_mod), *field, *field_span)
+                    {
                         let st = &self.statics[sid];
                         let ty = st.ty.clone();
                         let mutable = st.mutable;
@@ -4704,9 +5112,9 @@ impl<'a> Checker<'a> {
                 match place.ty.clone() {
                     Ty::Struct(struct_idx) => {
                         let st = &self.structs[struct_idx];
-                        let field_idx = if st.bitfield_width.is_some()
-                            && self.interner.resolve(*field) == "raw"
-                        {
+                        let is_raw =
+                            st.bitfield_width.is_some() && self.interner.resolve(*field) == "raw";
+                        let field_idx = if is_raw {
                             0
                         } else if let Some(&fi) = st.field_index.get(field) {
                             fi
@@ -4723,6 +5131,11 @@ impl<'a> Checker<'a> {
                             return None;
                         };
                         let field_ty = st.fields[field_idx].1.clone();
+                        if is_raw {
+                            self.check_struct_raw_vis(struct_idx, *field_span);
+                        } else {
+                            self.check_struct_field_vis(struct_idx, field_idx, *field_span);
+                        }
                         place.projs.push(PlaceProj::Field {
                             struct_idx,
                             field_idx,
@@ -4746,9 +5159,9 @@ impl<'a> Checker<'a> {
                                 );
                             }
                             let st = &self.structs[struct_idx];
-                            let field_idx = if st.bitfield_width.is_some()
-                                && self.interner.resolve(*field) == "raw"
-                            {
+                            let is_raw = st.bitfield_width.is_some()
+                                && self.interner.resolve(*field) == "raw";
+                            let field_idx = if is_raw {
                                 0
                             } else if let Some(&fi) = st.field_index.get(field) {
                                 fi
@@ -4765,6 +5178,11 @@ impl<'a> Checker<'a> {
                                 return None;
                             };
                             let field_ty = st.fields[field_idx].1.clone();
+                            if is_raw {
+                                self.check_struct_raw_vis(struct_idx, *field_span);
+                            } else {
+                                self.check_struct_field_vis(struct_idx, field_idx, *field_span);
+                            }
                             self.check_expr(*base, None);
                             self.expr_types[expr_id.0 as usize] = field_ty.clone();
                             Some(ResolvedPlace {
@@ -5033,7 +5451,12 @@ impl<'a> Checker<'a> {
             return self.consts_by_mod.get(&(m, sym)).cloned();
         }
         for m in self.visible_modules() {
-            if let Some(v) = self.consts_by_mod.get(&(m, sym)) {
+            if let Some(v) = self.consts_by_mod.get(&(m, sym))
+                && self.is_visible(
+                    m,
+                    self.const_exported.get(&(m, sym)).copied().unwrap_or(false),
+                )
+            {
                 return Some(v.clone());
             }
         }
@@ -5383,6 +5806,7 @@ impl<'a> Checker<'a> {
                         let width = self.structs[sidx].bitfield_width.unwrap();
                         let bf_opt = self.structs[sidx].bitfields.get(field).copied();
                         if let Some(bf) = bf_opt {
+                            self.check_struct_bitfield_vis(sidx, *field, *field_span);
                             if is_ptr {
                                 let Ty::Ptr {
                                     mutable, volatile, ..
@@ -5639,6 +6063,18 @@ impl<'a> Checker<'a> {
                 } else if let Some((cty, cval)) = self.lookup_const(None, *sym) {
                     self.expr_res[id.0 as usize] = ExprResolution::ConstInt(cval);
                     cty
+                } else if let Some(sid) = self.lookup_static_checked(None, *sym, span) {
+                    self.record_static_read(sid, span);
+                    self.expr_res[id.0 as usize] = ExprResolution::Static(sid);
+                    self.statics[sid].ty.clone()
+                } else if let Some(esid) = self.lookup_extern_symbol_checked(None, *sym, span) {
+                    self.expr_res[id.0 as usize] = ExprResolution::ExternSymbol(esid);
+                    Ty::Usize
+                } else if let Some(block_idx) = self.lookup_mmio_checked(None, *sym, span) {
+                    Ty::MmioBlock(block_idx)
+                } else if let Some((cty, cval)) = self.lookup_const_checked(None, *sym, span) {
+                    self.expr_res[id.0 as usize] = ExprResolution::ConstInt(cval);
+                    cty
                 } else {
                     self.diags.error(
                         "E0060",
@@ -5669,6 +6105,26 @@ impl<'a> Checker<'a> {
                             Ty::Usize
                         } else if let Some((cty, cval)) =
                             self.lookup_const(Some(target_mod), *field)
+                        {
+                            self.expr_res[id.0 as usize] = ExprResolution::ConstInt(cval);
+                            cty
+                        } else if let Some(block_idx) =
+                            self.lookup_mmio_checked(Some(target_mod), *field, *field_span)
+                        {
+                            Ty::MmioBlock(block_idx)
+                        } else if let Some(sid) =
+                            self.lookup_static_checked(Some(target_mod), *field, *field_span)
+                        {
+                            self.record_static_read(sid, span);
+                            self.expr_res[id.0 as usize] = ExprResolution::Static(sid);
+                            self.statics[sid].ty.clone()
+                        } else if let Some(esid) =
+                            self.lookup_extern_symbol_checked(Some(target_mod), *field, *field_span)
+                        {
+                            self.expr_res[id.0 as usize] = ExprResolution::ExternSymbol(esid);
+                            Ty::Usize
+                        } else if let Some((cty, cval)) =
+                            self.lookup_const_checked(Some(target_mod), *field, *field_span)
                         {
                             self.expr_res[id.0 as usize] = ExprResolution::ConstInt(cval);
                             cty
@@ -5784,6 +6240,7 @@ impl<'a> Checker<'a> {
                         let st = &self.structs[struct_idx];
                         if let Some(bw) = st.bitfield_width {
                             if self.interner.resolve(*field) == "raw" {
+                                self.check_struct_raw_vis(struct_idx, *field_span);
                                 self.expr_res[id.0 as usize] = ExprResolution::StructField {
                                     struct_idx,
                                     field_idx: 0,
@@ -5792,6 +6249,7 @@ impl<'a> Checker<'a> {
                                     self.expr_volatile[base.0 as usize];
                                 Ty::from_reg_width(bw)
                             } else if let Some(&bf) = st.bitfields.get(field) {
+                                self.check_struct_bitfield_vis(struct_idx, *field, *field_span);
                                 self.expr_res[id.0 as usize] = ExprResolution::StructBitfieldRead {
                                     struct_idx,
                                     width: bw,
@@ -5820,12 +6278,14 @@ impl<'a> Checker<'a> {
                                 Ty::Error
                             }
                         } else if let Some(&field_idx) = st.field_index.get(field) {
+                            let fty = st.fields[field_idx].1.clone();
+                            self.check_struct_field_vis(struct_idx, field_idx, *field_span);
                             self.expr_res[id.0 as usize] = ExprResolution::StructField {
                                 struct_idx,
                                 field_idx,
                             };
                             self.expr_volatile[id.0 as usize] = self.expr_volatile[base.0 as usize];
-                            st.fields[field_idx].1.clone()
+                            fty
                         } else {
                             self.diags.error(
                                 "E0063",
@@ -5845,6 +6305,7 @@ impl<'a> Checker<'a> {
                             let is_vol = volatile || self.expr_volatile[base.0 as usize];
                             if let Some(bw) = st.bitfield_width {
                                 if self.interner.resolve(*field) == "raw" {
+                                    self.check_struct_raw_vis(struct_idx, *field_span);
                                     self.expr_res[id.0 as usize] =
                                         ExprResolution::DerefStructField {
                                             struct_idx,
@@ -5856,6 +6317,7 @@ impl<'a> Checker<'a> {
                                     }
                                     Ty::from_reg_width(bw)
                                 } else if let Some(&bf) = st.bitfields.get(field) {
+                                    self.check_struct_bitfield_vis(struct_idx, *field, *field_span);
                                     self.expr_res[id.0 as usize] =
                                         ExprResolution::StructBitfieldRead {
                                             struct_idx,
@@ -5887,6 +6349,8 @@ impl<'a> Checker<'a> {
                                     Ty::Error
                                 }
                             } else if let Some(&field_idx) = st.field_index.get(field) {
+                                let fty = st.fields[field_idx].1.clone();
+                                self.check_struct_field_vis(struct_idx, field_idx, *field_span);
                                 self.expr_res[id.0 as usize] = ExprResolution::DerefStructField {
                                     struct_idx,
                                     field_idx,
@@ -5895,7 +6359,7 @@ impl<'a> Checker<'a> {
                                 if is_vol && let Some(cur) = self.current_fn {
                                     self.fn_reads_volatile.insert(cur, true);
                                 }
-                                st.fields[field_idx].1.clone()
+                                fty
                             } else {
                                 self.diags.error(
                                     "E0063",
@@ -6022,7 +6486,8 @@ impl<'a> Checker<'a> {
                 };
                 let addr_ty = self.check_expr(*addr, Some(&Ty::Usize));
                 self.expect_assignable(&Ty::Usize, &addr_ty, self.ast.expr(*addr).span);
-                let Some(block_idx) = self.lookup_mmio(target_mod, *name) else {
+                let Some(block_idx) = self.lookup_mmio_checked(target_mod, *name, *name_span)
+                else {
                     self.diags.error(
                         "E0117",
                         *name_span,
@@ -6483,7 +6948,7 @@ impl<'a> Checker<'a> {
                         return Ty::Unit;
                     }
                 }
-                let Some(fn_id) = self.lookup_fn(None, *callee) else {
+                let Some(fn_id) = self.lookup_fn_checked(None, *callee, *callee_span) else {
                     self.diags.error(
                         "E0065",
                         *callee_span,
@@ -6504,7 +6969,9 @@ impl<'a> Checker<'a> {
                 args,
             } => {
                 if let Some(target_mod) = self.resolve_ns_alias(*ns) {
-                    let Some(fn_id) = self.lookup_fn(Some(target_mod), *callee) else {
+                    let Some(fn_id) =
+                        self.lookup_fn_checked(Some(target_mod), *callee, *callee_span)
+                    else {
                         self.diags.error(
                             "E0065",
                             *callee_span,
@@ -6939,7 +7406,7 @@ impl<'a> Checker<'a> {
                     },
                     None => None,
                 };
-                let Some(enum_idx) = self.lookup_enum(target_mod, *base) else {
+                let Some(enum_idx) = self.lookup_enum_checked(target_mod, *base, *base_span) else {
                     self.diags.error(
                         "E0074",
                         *base_span,
@@ -7069,15 +7536,28 @@ impl<'a> Checker<'a> {
                     return Ty::Enum(enum_idx);
                 }
                 // 2. Associated function call `Struct::func(args...)` (also works through type alias)
-                let struct_idx = self.lookup_struct(target_mod, *base).or_else(|| {
-                    if let Some(Ty::Struct(si)) = self.lookup_type_alias(target_mod, *base) {
-                        Some(si)
-                    } else {
-                        None
-                    }
-                });
+                let struct_idx = self
+                    .lookup_struct(target_mod, *base)
+                    .or_else(|| {
+                        if let Some(Ty::Struct(si)) = self.lookup_type_alias(target_mod, *base) {
+                            Some(si)
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| self.lookup_struct_checked(target_mod, *base, *base_span))
+                    .or_else(|| {
+                        if let Some(Ty::Struct(si)) =
+                            self.lookup_type_alias_checked(target_mod, *base, *base_span)
+                        {
+                            Some(si)
+                        } else {
+                            None
+                        }
+                    });
                 if let Some(sidx) = struct_idx {
                     if let Some(&fn_id) = self.impl_methods.get(&(sidx, *member)) {
+                        self.check_method_vis(sidx, fn_id, *member_span);
                         let rty = self.check_call_target(id, fn_id, *member_span, args, span);
                         self.expr_types[id.0 as usize] = rty.clone();
                         return rty;
@@ -7129,7 +7609,8 @@ impl<'a> Checker<'a> {
                     },
                     None => None,
                 };
-                let Some(struct_idx) = self.lookup_struct(target_mod, *name) else {
+                let Some(struct_idx) = self.lookup_struct_checked(target_mod, *name, *name_span)
+                else {
                     self.diags.error(
                         "E0076",
                         *name_span,
@@ -7137,6 +7618,7 @@ impl<'a> Checker<'a> {
                     );
                     return Ty::Error;
                 };
+                self.check_struct_lit_vis(struct_idx, *name_span);
                 if let Some(bw) = self.structs[struct_idx].bitfield_width {
                     let reg_ty = Ty::from_reg_width(bw);
                     if fields.len() == 1 && self.interner.resolve(fields[0].0) == "raw" {
@@ -7335,6 +7817,7 @@ impl<'a> Checker<'a> {
                 let ty = self.resolve_type(*ty_id);
                 if let Ty::Struct(sidx) = ty {
                     if let Some(&fidx) = self.structs[sidx].field_index.get(field) {
+                        self.check_struct_field_vis(sidx, fidx, *field_span);
                         let off = self.field_offset_of(sidx, fidx, span);
                         self.expr_res[id.0 as usize] = ExprResolution::ConstInt(off as u128);
                     } else {
@@ -7620,6 +8103,7 @@ impl<'a> Checker<'a> {
             );
             return Ty::Error;
         };
+        self.check_method_vis(sidx, fn_id, method_span);
 
         let recv_kind = self
             .method_receivers
@@ -8242,7 +8726,9 @@ impl<'a> Checker<'a> {
                             },
                             None => None,
                         };
-                        let Some(found_idx) = self.lookup_enum(target_mod, *base) else {
+                        let Some(found_idx) =
+                            self.lookup_enum_checked(target_mod, *base, *base_span)
+                        else {
                             self.diags.error(
                                 "E0074",
                                 *base_span,

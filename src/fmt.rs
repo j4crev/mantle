@@ -210,6 +210,7 @@ fn classify_token(text: &str) -> Option<TokenKind> {
             "defer" => TokenKind::KwDefer,
             "impl" => TokenKind::KwImpl,
             "import" => TokenKind::KwImport,
+            "export" => TokenKind::KwExport,
             _ => TokenKind::Ident,
         });
     }
@@ -525,6 +526,7 @@ fn is_word_like(k: TokenKind) -> bool {
             | TokenKind::KwDefer
             | TokenKind::KwImpl
             | TokenKind::KwImport
+            | TokenKind::KwExport
     )
 }
 
