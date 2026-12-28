@@ -1,0 +1,32 @@
+import uart from "drivers/uart.mantle";
+import virtio_net from "drivers/virtio_net.mantle";
+
+mmio Power @ 0x0010_0000 {
+    finisher: wo u32 @ 0x00,
+}
+
+@entry
+fn kmain() -> ! {
+    uart.puts("hello from mantle\n");
+    uart.put_hex_u32(0xdead_beef);
+    uart.putc('\n');
+    let test_mac: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+    uart.put_mac(test_mac[..]);
+    uart.putc('\n');
+    uart.hexdump("hello virtio_net!");
+
+    let nic_addr: usize = virtio_net.probe();
+
+    if (nic_addr != 0) {
+        if (virtio_net.init(nic_addr)) {
+            virtio_net.poll_rx(nic_addr);
+        }
+    } else {
+        uart.puts("No virtio-net device attached; exiting cleanly.\n");
+    }
+
+    Power.finisher = 0x5555;
+    loop {
+        asm("wfi");
+    }
+}

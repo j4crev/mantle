@@ -1,0 +1,120 @@
+// Network wire-format headers (big-endian on the wire; use `bswap` for u16 fields)
+
+pub const ETHERTYPE_IPV4: u16 = 0x0800;
+pub const ETHERTYPE_ARP: u16 = 0x0806;
+
+pub const ARP_HTYPE_ETH: u16 = 1;
+pub const ARP_OP_REQUEST: u16 = 1;
+pub const ARP_OP_REPLY: u16 = 2;
+
+pub const IP_PROTO_ICMP: u8 = 1;
+pub const IP_PROTO_UDP: u8 = 17;
+
+pub const ICMP_ECHO_REPLY: u8 = 0;
+pub const ICMP_ECHO_REQUEST: u8 = 8;
+
+pub const UDP_ECHO_PORT: u16 = 5555;
+
+pub const ETH_HDR_LEN: usize = 14;
+pub const IP_HDR_LEN: usize = 20;
+pub const L4_OFFSET: usize = ETH_HDR_LEN + IP_HDR_LEN; // 34
+
+@packed
+pub struct EthHeader {
+    pub dst: [u8; 6],
+    pub src: [u8; 6],
+    pub ethertype: u16,
+}
+static_assert(size_of(EthHeader) == 14);
+
+@packed
+pub struct ArpPacket {
+    pub htype: u16,
+    pub ptype: u16,
+    pub hlen: u8,
+    pub plen: u8,
+    pub oper: u16,
+    pub sha: [u8; 6],
+    pub spa: [u8; 4],
+    pub tha: [u8; 6],
+    pub tpa: [u8; 4],
+}
+static_assert(size_of(ArpPacket) == 28);
+
+@packed
+pub struct Ipv4Header {
+    pub ver_ihl: u8,
+    dscp_ecn: u8,
+    total_len: u16,
+    id: u16,
+    flags_frag: u16,
+    pub ttl: u8,
+    pub proto: u8,
+    pub checksum: u16,
+    pub src_ip: [u8; 4],
+    pub dst_ip: [u8; 4],
+}
+static_assert(size_of(Ipv4Header) == 20);
+
+@packed
+pub struct IcmpHeader {
+    pub kind: u8,
+    code: u8,
+    pub checksum: u16,
+    id: u16,
+    seq: u16,
+}
+static_assert(size_of(IcmpHeader) == 8);
+
+@packed
+pub struct UdpHeader {
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub len: u16,
+    pub checksum: u16,
+}
+static_assert(size_of(UdpHeader) == 8);
+
+// RFC 1071 16-bit one's-complement Internet checksum
+pub fn checksum(data: []const u8) -> u16 {
+    let mut sum: u32 = 0;
+    let mut i: usize = 0;
+
+    while i + 1 < data.len {
+        sum += ((data[i] as u32) << 8) | (data[i + 1] as u32);
+        i += 2;
+    }
+    if i < data.len {
+        sum += (data[i] as u32) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    return ~(sum as u16);
+}
+
+@test
+fn test_rfc1071_ipv4_checksum() {
+    // Standard RFC 1071 example IPv4 header with checksum zeroed -> 0xB861
+    let hdr: [u8; 20] = [
+        0x45, 0x00, 0x00, 0x73,
+        0x00, 0x00, 0x40, 0x00,
+        0x40, 0x11, 0x00, 0x00,
+        0xC0, 0xA8, 0x00, 0x01,
+        0xC0, 0xA8, 0x00, 0xC7,
+    ];
+    assert_eq(checksum(hdr[..]), 0xB861);
+}
+
+@test
+fn test_checksum_verifies_to_zero() {
+    // Re-running checksum over a header that includes its own checksum yields 0
+    let hdr: [u8; 20] = [
+        0x45, 0x00, 0x00, 0x73,
+        0x00, 0x00, 0x40, 0x00,
+        0x40, 0x11, 0xB8, 0x61,
+        0xC0, 0xA8, 0x00, 0x01,
+        0xC0, 0xA8, 0x00, 0xC7,
+    ];
+    assert_eq(checksum(hdr[..]), 0);
+}

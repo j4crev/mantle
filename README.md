@@ -212,7 +212,7 @@ Point your coding agent at [`skills/mantle/SKILL.md`](skills/mantle/SKILL.md) (s
 - [Bare-Metal Safety & Audits](docs/bare-metal-safety.md) — MMIO rules, volatile polling, effect tracking, `@allow(...)`, `.stack_sizes` budget enforcement, and zero-hidden-runtime-call auditing
 - [Architecture & Design](DESIGN.md) — compiler pipeline, MIR/LLVM IR lowering, linker generation, and roadmap
 - [Roadmap & Gap Tracker](docs/roadmap.md) — Tier 1/2/3 safety hardening, language expansions, and tooling progress
-- [Examples](examples/README.md) — flagship programs (`hello_uart`, `timer_scheduler`, `uart_shell`, `cortex_m4_blinky`, `aarch64_uart`, `hello_unikernel`, `virtio_unikernel`) and inspection recipes
+- [Examples](examples/README.md) — flagship programs (`hello_uart`, `timer_scheduler`, `uart_shell`, `cortex_m4_blinky`, `aarch64_uart`, `hello_unikernel`, `virtio_unikernel`, `virtio_net`) and inspection recipes
 - [`core/` Library](core/) — zero-bloat auditable `Option`, `Result`, `Ring<T, N>`, `Slab<T, N>`, `Arena`, `SpinLock`/`IrqSpinLock`, `PhysAddr`/`VirtAddr`/`UserPtr<T>`, `BufWriter`, and VirtIO MMIO/queue reference building blocks (run `mantle test core`)
 
 ## License

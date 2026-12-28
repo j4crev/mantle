@@ -1,0 +1,76 @@
+mmio Uart0 @ 0x1000_0000 {
+    thr: wo u8 @ 0x00,
+    lsr: ro u8 @ 0x05 {
+        tx_empty: bit 5,
+    },
+}
+
+// print a character
+pub fn putc(c: u8) {
+    wait Uart0.lsr.tx_empty;
+    Uart0.thr = c;
+}
+
+// print a string
+pub fn puts(s: []const u8) {
+    for b in s {
+        putc(b);
+    }
+}
+
+// print a decimal
+pub fn put_dec_u32(v: u32) {
+    if (v == 0) {
+        putc('0');
+        return;
+    }
+    let mut buf: [u8; 10] = [0; 10];
+    let mut n: usize = 0;
+    let mut x: u32 = v;
+
+    while x > 0 {
+        let digit: u8 = (x % 10) as u8;
+        buf[n] = '0' + digit;
+        n += 1;
+        x = x / 10;
+    }
+    while n > 0 {
+        n -= 1;
+        putc(buf[n]);
+    }
+}
+
+// print a u8 hexadecimal
+pub fn put_hex_u8(v: u8) {
+    let digits: []const u8 = "0123456789abcdef";
+    let hi: usize = ((v >> 4) & 0x0F) as usize;
+    let lo: usize = (v & 0x0F) as usize;
+    putc(digits[hi]);
+    putc(digits[lo]);
+}
+
+// print a u32 hexadecimal
+pub fn put_hex_u32(v: u32) {
+    for i in 0..4 {
+        let shift: u32 = 24 - (i as u32) * 8;
+        let byte: u8 = ((v >> shift) & 0xFF) as u8;
+        put_hex_u8(byte);
+    }
+}
+
+// print a mac address
+pub fn put_mac(mac: []const u8) {
+    for i in 0..mac.len {
+        if (i > 0) { putc(':'); }
+        put_hex_u8(mac[i]);
+    }
+}
+
+pub fn hexdump(data: []const u8) {
+    for i in 0..data.len {
+        if ((i > 0) && (i % 16 == 0)) { putc('\n'); }
+        put_hex_u8(data[i]);
+        putc(' ');
+    }
+    putc('\n');
+}

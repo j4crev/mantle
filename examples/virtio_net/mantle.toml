@@ -1,0 +1,8 @@
+[package]
+name = "virtio_net"
+entry = "src/main.mantle"
+
+[target]
+board = "riscv64-qemu-virt"
+opt = "2"
+format = "elf"

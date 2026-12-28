@@ -78,3 +78,26 @@ qemu-system-riscv64 -machine virt -bios none -nographic -serial stdio -monitor n
   -device virtio-blk-device,drive=hd0 \
   -kernel examples/virtio_unikernel/.mantle/build/main.elf
 ```
+
+## 8. `virtio_net/` (RISC-V `virt` — VirtIO-Net Driver + Bare-Metal ARP/IPv4/ICMP/UDP Stack)
+
+Multi-file networking example implementing a VirtIO-MMIO v2 network driver (`VirtioNet` `mmio` block, RX/TX split virtqueues, `*volatile` used-ring polling, `fence()`) and a minimal `@packed` wire-format stack (Ethernet, ARP reply, IPv4, RFC 1071 checksum with `@test`s, ICMP echo/ping reply, and UDP echo on port `5555`):
+
+```sh
+mantle test examples/virtio_net
+mantle size examples/virtio_net
+mantle run  examples/virtio_net
+```
+
+To test live ARP, `ping`, and UDP echo (`nc -u <guest-ip> 5555`) against a host `tap0` interface on Linux:
+
+```sh
+mantle build examples/virtio_net
+sudo ip tuntap add dev tap0 mode tap user "$USER"
+sudo ip addr add 10.0.2.1/24 dev tap0 && sudo ip link set tap0 up
+qemu-system-riscv64 -machine virt -bios none -nographic -serial stdio -monitor none \
+  -global virtio-mmio.force-legacy=false \
+  -netdev tap,id=net0,ifname=tap0,script=no,downscript=no \
+  -device virtio-net-device,netdev=net0,bus=virtio-mmio-bus.0 \
+  -kernel examples/virtio_net/.mantle/build/main.elf
+```

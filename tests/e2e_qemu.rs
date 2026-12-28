@@ -5015,3 +5015,46 @@ fn cli_version_flags_print_package_version() {
         assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
     }
 }
+
+#[test]
+fn e2e_virtio_net_example_tests_and_default_boot() {
+    let dir = temp_build_dir("virtio_net_example");
+    let manifest_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/virtio_net/mantle.toml");
+    let manifest =
+        mantle::project::load_manifest(&manifest_path).expect("load virtio_net manifest");
+
+    let opts = CompileOptions {
+        board: manifest.board.clone(),
+        opt: manifest.opt,
+        build_dir: dir.clone(),
+        ..CompileOptions::default()
+    };
+
+    // 1. Run co-located RFC 1071 checksum `@test` functions in QEMU
+    let report =
+        mantle::driver::test_file(&manifest.entry, &opts).expect("virtio_net @test suite failed");
+    assert_eq!(report.passed, 2, "stdout:\n{}", report.raw_stdout);
+    assert_eq!(report.failed, 0, "stdout:\n{}", report.raw_stdout);
+
+    // 2. Build ELF & boot cleanly with the default QEMU runner (no NIC attached)
+    let built = build_file(&manifest.entry, &opts).expect("virtio_net build failed");
+    let res = qemu::run_captured(&opts.board, &built.elf_path, Duration::from_secs(10))
+        .expect("virtio_net QEMU run failed");
+    assert_eq!(
+        res.exit_code, 0,
+        "QEMU exited with {}: stderr={}",
+        res.exit_code, res.stderr
+    );
+    assert!(
+        res.stdout.contains("hello from mantle")
+            && res.stdout.contains("52:54:00:12:34:56")
+            && res
+                .stdout
+                .contains("No virtio-net device attached; exiting cleanly."),
+        "unexpected virtio_net stdout:\n{}",
+        res.stdout
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

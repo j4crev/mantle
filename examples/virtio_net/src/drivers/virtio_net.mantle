@@ -1,0 +1,365 @@
+import uart from "uart.mantle";
+import net from "../net/headers.mantle";
+
+const QUEUE_SIZE: usize = 16;
+const BUF_SIZE: usize = 2048;
+const STATUS_ACK: u32 = 1;
+const STATUS_DRIVER: u32 = 2;
+const STATUS_DRIVER_OK: u32 = 4;
+const STATUS_FEATURES_OK: u32 = 8;
+
+static mut RX_DESC: [VirtqDesc; QUEUE_SIZE] = [VirtqDesc { addr: 0, len: 0, flags: 0, next: 0 }; QUEUE_SIZE];
+static mut RX_AVAIL: VirtqAvail = VirtqAvail { flags: 0, idx: 0, ring: [0; QUEUE_SIZE] };
+static mut RX_USED: VirtqUsed = VirtqUsed { flags: 0, idx: 0, ring: [VirtqUsedElem { id: 0, len: 0 }; QUEUE_SIZE] };
+static mut RX_BUFS: [[u8; BUF_SIZE]; QUEUE_SIZE] = [[0; BUF_SIZE]; QUEUE_SIZE];
+
+static mut TX_DESC: [VirtqDesc; QUEUE_SIZE] = [VirtqDesc { addr: 0, len: 0, flags: 0, next: 0 }; QUEUE_SIZE];
+static mut TX_AVAIL: VirtqAvail = VirtqAvail { flags: 0, idx: 0, ring: [0; QUEUE_SIZE] };
+static mut TX_USED: VirtqUsed = VirtqUsed { flags: 0, idx: 0, ring: [VirtqUsedElem { id: 0, len: 0 }; QUEUE_SIZE] };
+static mut TX_BUFS: [[u8; BUF_SIZE]; QUEUE_SIZE] = [[0; BUF_SIZE]; QUEUE_SIZE];
+static mut TX_NEXT: usize = 0;
+static mut MY_MAC: [u8; 6] = [0; 6];
+
+static mut TX_REPLY: [u8; 1514] = [0; 1514];
+
+mmio VirtioNet {
+    magic_value: ro u32 @ 0x000,
+    version: ro u32 @ 0x004,
+    device_id: ro u32 @ 0x008,
+    vendor_id: ro u32 @ 0x00C,
+    device_features: ro u32 @ 0x010,
+    device_features_sel: wo u32 @ 0x014,
+    driver_features: wo u32 @ 0x020,
+    driver_features_sel: wo u32 @ 0x024,
+    queue_sel: wo u32 @ 0x030,
+    queue_num_max: ro u32 @ 0x034,
+    queue_num: wo u32 @ 0x038,
+    queue_ready: rw u32 @ 0x044,
+    queue_notify: wo u32 @ 0x050,
+    interrupt_status: ro u32 @ 0x060,
+    interrupt_ack: wo u32 @ 0x064,
+    status: rw u32 @ 0x070,
+    queue_desc_low: wo u32 @ 0x080,
+    queue_desc_high: wo u32 @ 0x084,
+    queue_driver_low: wo u32 @ 0x090,
+    queue_driver_high: wo u32 @ 0x094,
+    queue_device_low: wo u32 @ 0x0A0,
+    queue_device_high: wo u32 @ 0x0A4,
+    mac: ro [u8; 6] @ 0x100,
+    net_status: ro u16 @ 0x106 {
+        link_up: bit 0,
+    }
+}
+
+@align(16)
+struct VirtqDesc {
+    addr: u64,
+    len: u32,
+    flags: u16,
+    next: u16,
+}
+static_assert(size_of(VirtqDesc) == 16);
+
+@align(2)
+struct VirtqAvail {
+    flags: u16,
+    idx: u16,
+    ring: [u16; QUEUE_SIZE],
+}
+static_assert(size_of(VirtqAvail) == 36);
+
+struct VirtqUsedElem {
+    id: u32,
+    len: u32,
+}
+static_assert(size_of(VirtqUsedElem) == 8);
+
+@align(4)
+struct VirtqUsed {
+    flags: u16,
+    idx: u16,
+    ring: [VirtqUsedElem; QUEUE_SIZE],
+}
+static_assert(size_of(VirtqUsed) == 132);
+
+pub fn poll_rx(addr: usize) -> ! {
+    let dev: VirtioNet = VirtioNet @ addr;
+    let used: *volatile VirtqUsed = (&mut RX_USED) as *volatile VirtqUsed;
+    let mut last_used: u16 = 0;
+
+    loop {
+        if (used.idx != last_used) {
+            fence();
+            let elem = used.ring[(last_used as usize) % QUEUE_SIZE];
+            let id: usize = elem.id as usize;
+            let len: usize = elem.len as usize;
+
+            if len > 12 {
+                let frame: []const u8 = RX_BUFS[id][12..len];
+
+                if frame.len >= net.ETH_HDR_LEN {
+                    let eth: *const net.EthHeader = (&frame[0]) as *const net.EthHeader;
+                    let ethertype: u16 = bswap(eth.ethertype);
+                    if ethertype == net.ETHERTYPE_ARP {
+                        handle_arp(addr, frame);
+                    } else if ethertype == net.ETHERTYPE_IPV4 {
+                        handle_ipv4(addr, frame);
+                    }
+                }
+            }
+
+            RX_AVAIL.ring[(RX_AVAIL.idx as usize) % QUEUE_SIZE] = id as u16;
+            fence();
+            RX_AVAIL.idx +%= 1;
+            fence();
+            dev.queue_notify = 0;
+            last_used +%= 1;
+        }
+    }
+}
+
+fn handle_arp(addr: usize, frame: []const u8) {
+    if frame.len < 42 {
+        return;
+    }
+
+    let eth: *const net.EthHeader = (&frame[0]) as *const net.EthHeader;
+    let arp: *const net.ArpPacket = (&frame[net.ETH_HDR_LEN]) as *const net.ArpPacket;
+    if bswap(arp.oper) != net.ARP_OP_REQUEST {
+        return;
+    }
+
+    let mut reply: [u8; 42] = [0; 42];
+    let tx_eth: *net.EthHeader = (&mut reply[0]) as *net.EthHeader;
+    let tx_arp: *net.ArpPacket = (&mut reply[net.ETH_HDR_LEN]) as *net.ArpPacket;
+
+    tx_eth.dst = eth.src;
+    tx_eth.src = MY_MAC;
+    tx_eth.ethertype = bswap(net.ETHERTYPE_ARP);
+
+    tx_arp.htype = bswap(net.ARP_HTYPE_ETH);
+    tx_arp.ptype = bswap(net.ETHERTYPE_IPV4);
+    tx_arp.hlen = 6;
+    tx_arp.plen = 4;
+    tx_arp.oper = bswap(net.ARP_OP_REPLY);
+    tx_arp.sha = MY_MAC;
+    tx_arp.spa = arp.tpa;
+    tx_arp.tha = arp.sha;
+    tx_arp.tpa = arp.spa;
+
+    send_frame(addr, reply[..]);
+    uart.puts("ARP reply sent!\n");
+}
+
+fn send_frame(addr: usize, frame: []const u8) {
+    let dev: VirtioNet = VirtioNet @ addr;
+    let slot: usize = TX_NEXT;
+    TX_NEXT = (TX_NEXT + 1) % QUEUE_SIZE;
+    for i in 0..12 {
+        TX_BUFS[slot][i] = 0;
+    }
+    for i in 0..frame.len {
+        TX_BUFS[slot][12 + i] = frame[i];
+    }
+
+    TX_DESC[slot].addr = (&mut TX_BUFS[slot][0]) as usize as u64;
+    TX_DESC[slot].len = (12 + frame.len) as u32;
+    TX_DESC[slot].flags = 0;
+    TX_DESC[slot].next = 0;
+
+    TX_AVAIL.ring[(TX_AVAIL.idx as usize) % QUEUE_SIZE] = slot as u16;
+    fence();
+    TX_AVAIL.idx +%= 1;
+    fence();
+    dev.queue_notify = 1;
+}
+
+fn handle_ipv4(addr: usize, frame: []const u8) {
+    if frame.len < 42 || frame.len > 1514 {
+        return;
+    }
+
+    let eth: *const net.EthHeader = (&frame[0]) as *const net.EthHeader;
+    let ip: *const net.Ipv4Header = (&frame[net.ETH_HDR_LEN]) as *const net.Ipv4Header;
+    if ip.ver_ihl != 0x45 {
+        return;
+    }
+
+    for i in 0..frame.len {
+        TX_REPLY[i] = frame[i];
+    }
+
+    let tx_eth: *net.EthHeader = (&mut TX_REPLY[0]) as *net.EthHeader;
+    let tx_ip: *net.Ipv4Header = (&mut TX_REPLY[net.ETH_HDR_LEN]) as *net.Ipv4Header;
+
+    tx_eth.dst = eth.src;
+    tx_eth.src = MY_MAC;
+
+    tx_ip.src_ip = ip.dst_ip;
+    tx_ip.dst_ip = ip.src_ip;
+    tx_ip.ttl = 64;
+    tx_ip.checksum = 0;
+    tx_ip.checksum = bswap(net.checksum(TX_REPLY[net.ETH_HDR_LEN..net.L4_OFFSET]));
+
+    if ip.proto == net.IP_PROTO_ICMP {
+        handle_icmp(addr, frame);
+    } else if ip.proto == net.IP_PROTO_UDP {
+        handle_udp(addr, frame);
+    }
+}
+
+fn handle_icmp(addr: usize, frame: []const u8) {
+    let icmp: *const net.IcmpHeader = (&frame[net.L4_OFFSET]) as *const net.IcmpHeader;
+    if icmp.kind != net.ICMP_ECHO_REQUEST {
+        return;
+    }
+
+    let tx_icmp: *net.IcmpHeader = (&mut TX_REPLY[net.L4_OFFSET]) as *net.IcmpHeader;
+    tx_icmp.kind = net.ICMP_ECHO_REPLY;
+    tx_icmp.checksum = 0;
+    tx_icmp.checksum = bswap(net.checksum(TX_REPLY[net.L4_OFFSET..frame.len]));
+
+    send_frame(addr, TX_REPLY[0..frame.len]);
+    uart.puts("ICMP echo reply sent!\n");
+}
+
+fn handle_udp(addr: usize, frame: []const u8) {
+    let udp: *const net.UdpHeader = (&frame[net.L4_OFFSET]) as *const net.UdpHeader;
+    if bswap(udp.dst_port) != net.UDP_ECHO_PORT {
+        return;
+    }
+
+    let tx_udp: *net.UdpHeader = (&mut TX_REPLY[net.L4_OFFSET]) as *net.UdpHeader;
+    tx_udp.src_port = udp.dst_port;
+    tx_udp.dst_port = udp.src_port;
+    tx_udp.checksum = 0;
+
+    send_frame(addr, TX_REPLY[0..frame.len]);
+
+    let udp_len: usize = bswap(udp.len) as usize;
+    let payload_start: usize = net.L4_OFFSET + 8;
+    let end: usize = net.L4_OFFSET + udp_len;
+    if (udp_len >= 8) && (end <= frame.len) {
+        uart.puts("UDP echo: ");
+        uart.puts(frame[payload_start..end]);
+    }
+}
+
+pub fn probe() -> usize {
+    for i in 0..8 {
+        let addr: usize = 0x1000_1000 + (i * 0x1000);
+        let dev: VirtioNet = VirtioNet @ addr;
+
+        if (dev.magic_value != 0x7472_6976) { continue; }
+        if (dev.version != 2) { continue; }
+        if (dev.device_id == 1) {
+            uart.puts("Found virtio-net at ");
+            uart.put_hex_u32(addr as u32);
+            uart.puts(" (version=");
+            uart.put_dec_u32(dev.version);
+            uart.puts(", ");
+            uart.puts("vendor=");
+            uart.put_hex_u32(dev.vendor_id);
+            uart.putc(')');
+            uart.putc('\n');
+            uart.puts("MAC: ");
+            let mut mac: [u8; 6] = [0; 6];
+            for j in 0..6 {
+                mac[j] = dev.mac[j]; 
+            }
+            uart.put_mac(mac[..]);
+            uart.putc('\n');
+            uart.puts("Link up: ");
+            if dev.net_status.link_up {
+                uart.puts("true\n");
+            } else {
+                uart.puts("false\n");
+            }
+            return addr;
+        }
+    }
+    return 0;
+}
+
+pub fn init(addr: usize) -> bool {
+    let dev: VirtioNet = VirtioNet @ addr;
+
+    for i in 0..6 {
+        MY_MAC[i] = dev.mac[i];
+    }
+    dev.status = 0;
+    dev.status = STATUS_ACK;
+    dev.status = dev.status | STATUS_DRIVER;
+
+    dev.driver_features_sel = 0; // "target feature bits 0..31"
+    dev.driver_features = 0;     // leave all offloads off
+
+    dev.driver_features_sel = 1; // "target feature bits 32..63"
+    dev.driver_features = 1;     // set bit 0 of this half = bit 32 (VIRTIO_F_VERSION_1)
+
+    dev.status = dev.status | STATUS_FEATURES_OK;
+
+    if ((dev.status & STATUS_FEATURES_OK) == 0) {
+        uart.puts("Error: virtio-net device rejected features.\n");
+        return false;
+    }
+
+    // select RX queue
+    dev.queue_sel = 0;
+    if (dev.queue_num_max < (QUEUE_SIZE) as u32) {
+        uart.puts("Error: virtio-net queue_num_max less than QUEUE_SIZE");
+        return false;
+    }
+    dev.queue_num = QUEUE_SIZE as u32;
+
+    let rx_desc_addr: u64 = (&mut RX_DESC) as usize as u64;
+    let rx_avail_addr: u64 = (&mut RX_AVAIL) as usize as u64;
+    let rx_used_addr: u64 = (&mut RX_USED) as usize as u64;
+
+    dev.queue_desc_low = (rx_desc_addr & 0xFFFF_FFFF) as u32;
+    dev.queue_desc_high = (rx_desc_addr >> 32) as u32;
+    dev.queue_driver_low = (rx_avail_addr & 0xFFFF_FFFF) as u32;
+    dev.queue_driver_high = (rx_avail_addr >> 32) as u32;
+    dev.queue_device_low = (rx_used_addr & 0xFFFF_FFFF) as u32;
+    dev.queue_device_high = (rx_used_addr >> 32) as u32;
+
+    dev.queue_ready = 1;
+
+    // select TX queue
+    dev.queue_sel = 1;
+    if (dev.queue_num_max < QUEUE_SIZE as u32) {
+        uart.puts("Error: virtio-net queue_num_max less than QUEUE_SIZE");
+        return false;
+    }
+    dev.queue_num = QUEUE_SIZE as u32;
+
+    let tx_desc_addr: u64 = (&mut TX_DESC) as usize as u64;
+    let tx_avail_addr: u64 = (&mut TX_AVAIL) as usize as u64;
+    let tx_used_addr: u64 = (&mut TX_USED) as usize as u64;
+
+    dev.queue_desc_low = (tx_desc_addr & 0xFFFF_FFFF) as u32;
+    dev.queue_desc_high = (tx_desc_addr >> 32) as u32;
+    dev.queue_driver_low = (tx_avail_addr & 0xFFFF_FFFF) as u32;
+    dev.queue_driver_high = (tx_avail_addr >> 32) as u32;
+    dev.queue_device_low = (tx_used_addr & 0xFFFF_FFFF) as u32;
+    dev.queue_device_high = (tx_used_addr >> 32) as u32;
+
+    dev.queue_ready = 1;
+    dev.status = dev.status | STATUS_DRIVER_OK;
+
+    uart.puts("virtio-net initialized!\n");
+
+    for i in 0..QUEUE_SIZE {
+        RX_DESC[i].addr = (&mut RX_BUFS[i][0]) as usize as u64;
+        RX_DESC[i].len = BUF_SIZE as u32;
+        RX_DESC[i].flags = 2;
+        RX_DESC[i].next = 0;
+        RX_AVAIL.ring[i] = i as u16;
+    }
+    fence();
+    RX_AVAIL.idx = QUEUE_SIZE as u16;
+    fence();
+    dev.queue_notify = 0;
+
+    return true;
+}
