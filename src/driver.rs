@@ -104,13 +104,13 @@ pub fn check_source(
     let mut diags = Diagnostics::new();
     let tokens = lex(src, &mut diags);
     let mut interner = Interner::new();
-    let ast = parse(src, &tokens, &mut interner, &mut diags);
+    let mut ast = parse(src, &tokens, &mut interner, &mut diags);
     if diags.has_errors() {
         return Err(diags);
     }
 
     let checked = check_with_options(
-        &ast,
+        &mut ast,
         &interner,
         board.ptr_bits,
         board.has_fpu,
@@ -186,7 +186,7 @@ pub fn check_file_frontend_only(path: &Path, opts: &CompileOptions) -> Result<Di
 
     let builtin_syms = validate_builtin.then(|| opts.board.builtin_linker_symbols());
     let _checked = check_with_options(
-        &ast,
+        &mut ast,
         &interner,
         opts.board.ptr_bits,
         opts.board.has_fpu,
@@ -231,7 +231,7 @@ fn check_file_inner(
 
     let builtin_syms = validate_builtin_linker_symbols.then(|| board.builtin_linker_symbols());
     let checked = check_with_options(
-        &ast,
+        &mut ast,
         &interner,
         board.ptr_bits,
         board.has_fpu,
@@ -587,7 +587,7 @@ pub fn test_file_filtered(
     let builtin_syms = (opts.linker_script.is_none() && opts.extra_objects.is_empty())
         .then(|| opts.board.builtin_linker_symbols());
     let checked = check_with_options(
-        &ast,
+        &mut ast,
         &interner,
         opts.board.ptr_bits,
         opts.board.has_fpu,

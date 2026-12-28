@@ -2040,7 +2040,7 @@ fn tier1_linker_stack_section_and_multiarch_test_harness_ir() {
             &mut ast,
             &mut diags,
         );
-        let checked = check(&ast, &interner, board.ptr_bits, &mut diags);
+        let checked = check(&mut ast, &interner, board.ptr_bits, &mut diags);
         assert!(!diags.has_errors());
         let mir = lower(&ast, &checked, &interner);
         let ir = emit_test_llvm_ir(
@@ -2347,7 +2347,7 @@ fn t_beta_trap() {
         &mut ast,
         &mut diags,
     );
-    let checked = check(&ast, &interner, 64, &mut diags);
+    let checked = check(&mut ast, &interner, 64, &mut diags);
     assert!(!diags.has_errors());
     let mir = lower(&ast, &checked, &interner);
     let filtered_ir = emit_test_llvm_ir_filtered(
@@ -4687,4 +4687,154 @@ fn main_ok() -> u32 {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase1_minimal_generics_frontend_effects_and_errors() {
+    // 1. Generic struct + const N + static_assert + generic enum + nested `>>` + generic fn + type alias
+    let src = r#"struct Ring<T, const N: usize> {
+    buf: [T; N],
+    len: usize,
+}
+
+impl<T, const N: usize> Ring<T, N> {
+    fn new(zero: T) -> Self {
+        static_assert(N > 0 && (N & (N - 1)) == 0, "power of two required");
+        return Ring { buf: [zero; N], len: 0 };
+    }
+    fn push(&mut self, v: T) -> bool {
+        if self.len >= N {
+            return false;
+        }
+        self.buf[self.len] = v;
+        self.len += 1;
+        return true;
+    }
+    fn cap(&self) -> usize {
+        return N;
+    }
+}
+
+enum Option<T> {
+    None,
+    Some(T),
+}
+
+impl<T> Option<T> {
+    fn is_some(&self) -> bool {
+        return match *self {
+            Option::Some(_) => true,
+            Option::None => false,
+        };
+    }
+}
+
+enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+
+type IoRes<T> = Result<T, u8>;
+
+fn id<T>(x: T) -> T {
+    return x;
+}
+
+fn byte_size<T>() -> usize {
+    return size_of(T);
+}
+
+@irq_safe
+fn irq_demo() -> usize {
+    let mut r: Ring<u8, 8> = Ring::new(0);
+    let _ = r.push(42);
+    let nested: Option<Option<u8>> = Option::Some(Option::Some(7));
+    let _ok: bool = nested.is_some();
+    let res: IoRes<u32> = Result::Ok(id::<u32>(9));
+    let v: u32 = match res {
+        Result::Ok(x) => x,
+        Result::Err(_) => 0,
+    };
+    return r.cap() + byte_size::<u64>() + (v as usize);
+}
+"#;
+    let ir = check_ok(src);
+    assert!(ir.contains("Ring__u8__8__push"));
+    assert!(ir.contains("id__u32"));
+
+    // Formatter preserves generic angle brackets cleanly
+    let formatted = mantle::fmt::format_source(src).expect("format generics failed");
+    assert!(formatted.contains("struct Ring<T, const N: usize>"));
+    assert!(formatted.contains("Option<Option<u8>>"));
+    assert!(formatted.contains("id::<u32>(9)"));
+
+    // 2. Conditional effect inference on FPU board: Ring<u8, 4> works in @irq_safe, Ring<f32, 4> works in main,
+    //    but calling Ring<f32, 4>::push inside @irq_safe is rejected with E0303!
+    let fp_board = mantle::layout::BoardProfile::riscv64_qemu_virt_fp();
+    let fp_ok = r#"
+struct Boxed<T> { val: T }
+impl<T> Boxed<T> {
+    fn set(&mut self, v: T) { self.val = v; }
+}
+@irq_safe
+fn irq_ok() {
+    let mut b: Boxed<u32> = Boxed { val: 1 };
+    b.set(2);
+}
+fn main_fp() {
+    let mut b: Boxed<f32> = Boxed { val: 1.0 };
+    b.set(2.5);
+}
+"#;
+    assert!(
+        mantle::driver::check_source("fp_ok.mantle", fp_ok, &fp_board).is_ok(),
+        "generic method on f32 in main + u32 in @irq_safe should succeed"
+    );
+
+    let fp_bad = r#"
+struct Boxed<T> { val: T }
+impl<T> Boxed<T> {
+    fn set(&mut self, v: T) { self.val = v; }
+}
+@irq_safe
+fn irq_bad(b: *Boxed<f32>) {
+    b.set(2.5);
+}
+"#;
+    let fp_err = mantle::driver::check_source("fp_bad.mantle", fp_bad, &fp_board)
+        .expect_err("expected E0303/E0304 calling f32 generic method from @irq_safe");
+    let rendered = fp_err.render_all("fp_bad.mantle", fp_bad);
+    assert!(
+        rendered.contains("E0303") || rendered.contains("E0304"),
+        "got:\n{rendered}"
+    );
+
+    // 3. Error cases: wrong arity, missing args, static_assert failure on const N, uninferrable type
+    check_err_code(
+        r#"
+struct Ring<T, const N: usize> { buf: [T; N] }
+fn bad(r: Ring<u8>) {}
+"#,
+        "E0039",
+    );
+    check_err_code(
+        r#"
+struct Ring<T, const N: usize> { buf: [T; N] }
+impl<T, const N: usize> Ring<T, N> {
+    fn new(z: T) -> Self {
+        static_assert((N & (N - 1)) == 0);
+        return Ring { buf: [z; N] };
+    }
+}
+fn bad() -> Ring<u8, 6> { return Ring::new(0); }
+"#,
+        "E0504",
+    );
+    check_err_code(
+        r#"
+enum Option<T> { None, Some(T) }
+fn bad() { let _x = Option::None; }
+"#,
+        "E0039",
+    );
 }

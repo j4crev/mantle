@@ -13,7 +13,7 @@ Unlock zero-cost reusable data structures, safe encapsulated wrappers (`Ring<T, 
   - Default cross-module visibility: items and fields without `export` are private to their defining module when accessed across imports; all items and fields remain directly accessible inside the defining module.
   - Enables invariant-enforcing zero-cost wrappers (`Ring<T, N>`, `SpinLock<T>`, `UserPtr<T>`, `PhysAddr`) in library code without redundant compiler magic.
   - Update `mantle fmt` and `mantle lsp` (completions, hover, diagnostics) to preserve and enforce `export`.
-- [ ] **Minimal monomorphized generics (`struct`, `enum`, `impl`, `fn` with type & `const N: usize` params)**
+- [x] **Minimal monomorphized generics (`struct`, `enum`, `impl`, `fn` with type & `const N: usize` params)**
   - Parametric (opaque `T`, no trait solver) generic parameters on `struct`, `enum`, `impl`, and `fn` (e.g. `struct Ring<T, const N: usize>`, `enum Option<T>`, `enum Result<T, E>`, `fn dma_sync<T>(buf: []volatile T)`).
   - Full compile-time `const` expression support for `const N: usize` in array lengths (`[T; N]`), `static_assert(...)` invariants (e.g. power-of-two ring checks), and `size_of(T)` / `align_of(T)`.
   - Split generic template declarations from instantiated concrete `StructId`/`EnumId`/`FnId` in `src/sema.rs` with on-demand monomorphization, deterministic mangled MIR/LLVM symbols, and a monomorphization recursion-depth limit against infinite type expansion.

@@ -363,6 +363,9 @@ fn format_line_into(pieces: &[Piece<'_>], out: &mut String) {
     let line_start = out.len();
     let mut prev_tok: Option<(TokenKind, &str)> = None;
     let mut prev_prev_tok: Option<TokenKind> = None;
+    let mut angle_depth: usize = 0;
+    let mut prev_was_generic_close = false;
+    let mut prev_was_generic_open = false;
 
     for (idx, piece) in pieces.iter().enumerate() {
         match *piece {
@@ -383,12 +386,60 @@ fn format_line_into(pieces: &[Piece<'_>], out: &mut String) {
                     Piece::Tok { kind, text } => Some((kind, text)),
                     _ => None,
                 });
-                if let Some((pk, pt)) = prev_tok
-                    && needs_space(prev_prev_tok, pk, pt, kind, text, next_tok)
-                {
+                let is_generic_open = kind == TokenKind::Lt
+                    && match prev_tok {
+                        Some((TokenKind::KwImpl | TokenKind::ColonColon, _)) => true,
+                        Some((TokenKind::Ident, pt)) => {
+                            matches!(
+                                prev_prev_tok,
+                                Some(
+                                    TokenKind::KwStruct
+                                        | TokenKind::KwEnum
+                                        | TokenKind::KwType
+                                        | TokenKind::KwFn
+                                )
+                            ) || pt.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+                        }
+                        _ => false,
+                    };
+                let is_generic_close =
+                    angle_depth > 0 && matches!(kind, TokenKind::Gt | TokenKind::Shr);
+
+                let space = if let Some((pk, pt)) = prev_tok {
+                    if is_generic_open || prev_was_generic_open || is_generic_close {
+                        false
+                    } else if prev_was_generic_close {
+                        !matches!(
+                            kind,
+                            TokenKind::LParen
+                                | TokenKind::Comma
+                                | TokenKind::Semi
+                                | TokenKind::Colon
+                                | TokenKind::ColonColon
+                                | TokenKind::RParen
+                                | TokenKind::RBracket
+                                | TokenKind::Dot
+                                | TokenKind::Gt
+                                | TokenKind::Shr
+                        )
+                    } else {
+                        needs_space(prev_prev_tok, pk, pt, kind, text, next_tok)
+                    }
+                } else {
+                    false
+                };
+                if space {
                     out.push(' ');
                 }
                 out.push_str(text);
+                if is_generic_open {
+                    angle_depth += 1;
+                } else if is_generic_close {
+                    let dec = if kind == TokenKind::Shr { 2 } else { 1 };
+                    angle_depth = angle_depth.saturating_sub(dec);
+                }
+                prev_was_generic_open = is_generic_open;
+                prev_was_generic_close = is_generic_close;
                 prev_prev_tok = prev_tok.map(|(k, _)| k);
                 prev_tok = Some((kind, text));
             }

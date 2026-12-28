@@ -144,10 +144,22 @@ fn demo(h: *Header, n: usize) -> u8 {
 }
 ```
 
-### Layout, Tagged Enums, `impl`, `@bitfield`, `defer`, Intrinsics, & FFI
+### Layout, Tagged Enums, Minimal Generics, `impl`, `@bitfield`, `defer`, Intrinsics, & FFI
 ```rust
 const N: usize = 4 * 2;
 type Byte = u8;
+
+export struct Ring<T, const CAP: usize> {
+    buf: [T; CAP],
+    head: usize,
+}
+impl<T, const CAP: usize> Ring<T, CAP> {
+    export fn new(zero: T) -> Self {
+        static_assert(CAP > 0 && (CAP & (CAP - 1)) == 0);
+        return Ring { buf: [zero; CAP], head: 0 };
+    }
+}
+export enum Option<T> { None, Some(T) }
 
 @align(64)
 struct Line { tag: u32, buf: [Byte; N] }

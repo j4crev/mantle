@@ -2387,7 +2387,7 @@ fn t_ok() {
             &mut ast,
             &mut diags,
         );
-        let checked = check(&ast, &interner, board.ptr_bits, &mut diags);
+        let checked = check(&mut ast, &interner, board.ptr_bits, &mut diags);
         assert!(!diags.has_errors());
         let mir = lower(&ast, &checked, &interner);
         let ir = emit_test_llvm_ir(
@@ -3901,6 +3901,149 @@ fn test_big_endian_mutations_arrays_and_bitfields() {
     };
     let report = test_file(&src, &opts).expect("transparent & endian QEMU tests failed");
     assert_eq!(report.passed, 3, "stdout:\n{}", report.raw_stdout);
+    assert_eq!(report.failed, 0, "stdout:\n{}", report.raw_stdout);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_phase1_generics_ring_option_result_in_qemu() {
+    let dir = temp_build_dir("phase1_generics");
+    let lib_path = dir.join("ring.mantle");
+    fs::write(
+        &lib_path,
+        r#"export enum Option<T> {
+    None,
+    Some(T),
+}
+
+impl<T> Option<T> {
+    export fn is_some(&self) -> bool {
+        return match *self {
+            Option::Some(_) => true,
+            Option::None => false,
+        };
+    }
+}
+
+export struct Ring<T, const N: usize> {
+    buf: [T; N],
+    head: usize,
+    tail: usize,
+    count: usize,
+}
+
+impl<T, const N: usize> Ring<T, N> {
+    export fn new(zero: T) -> Self {
+        static_assert(N > 0 && (N & (N - 1)) == 0);
+        return Ring {
+            buf: [zero; N],
+            head: 0,
+            tail: 0,
+            count: 0,
+        };
+    }
+
+    export fn push(&mut self, item: T) -> bool {
+        if self.count >= N {
+            return false;
+        }
+        self.buf[self.head] = item;
+        self.head = (self.head +% 1) & (N - 1);
+        self.count += 1;
+        return true;
+    }
+
+    export fn pop(&mut self) -> Option<T> {
+        if self.count == 0 {
+            return Option::None;
+        }
+        let item: T = self.buf[self.tail];
+        self.tail = (self.tail +% 1) & (N - 1);
+        self.count -= 1;
+        return Option::Some(item);
+    }
+
+    export fn capacity(&self) -> usize {
+        return N;
+    }
+}
+
+export fn swap<T>(a: *T, b: *T) {
+    let tmp: T = *a;
+    *a = *b;
+    *b = tmp;
+}
+"#,
+    )
+    .unwrap();
+
+    let src = dir.join("generics_test.mantle");
+    fs::write(
+        &src,
+        r#"import ring from "ring.mantle";
+
+struct Desc {
+    addr: u64,
+    len: u16,
+}
+
+@test
+fn test_generic_ring_u8_and_struct() {
+    let mut bytes: ring.Ring<u8, 4> = ring.Ring::new(0);
+    assert_eq(bytes.capacity(), 4);
+    assert(bytes.push(10));
+    assert(bytes.push(20));
+    assert(bytes.push(30));
+    assert(bytes.push(40));
+    assert(!bytes.push(50));
+
+    let first: ring.Option<u8> = bytes.pop();
+    assert(first.is_some());
+    let v: u8 = match first {
+        ring.Option::Some(x) => x,
+        ring.Option::None => 0,
+    };
+    assert_eq(v, 10);
+
+    let mut q: ring.Ring<Desc, 2> = ring.Ring::new(Desc { addr: 0, len: 0 });
+    assert(q.push(Desc { addr: 0x8000_1000, len: 512 }));
+    let popped: ring.Option<Desc> = q.pop();
+    let dlen: u16 = match popped {
+        ring.Option::Some(d) => d.len,
+        ring.Option::None => 0,
+    };
+    assert_eq(dlen, 512);
+    let empty_opt: ring.Option<Desc> = q.pop();
+    assert(!empty_opt.is_some());
+}
+
+@test
+fn test_generic_swap_and_inferred_calls() {
+    let mut a: u32 = 11;
+    let mut b: u32 = 99;
+    ring.swap(&mut a, &mut b);
+    assert_eq(a, 99);
+    assert_eq(b, 11);
+
+    let mut x: u8 = 1;
+    let mut y: u8 = 2;
+    ring.swap::<u8>(&mut x, &mut y);
+    assert_eq(x, 2);
+    assert_eq(y, 1);
+}
+"#,
+    )
+    .unwrap();
+
+    let opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("build"),
+        ..CompileOptions::default()
+    };
+    let report =
+        mantle::driver::test_file(&src, &opts).expect("Phase 1 generics QEMU tests failed");
+    assert_eq!(report.passed, 2, "stdout:\n{}", report.raw_stdout);
     assert_eq!(report.failed, 0, "stdout:\n{}", report.raw_stdout);
     let _ = fs::remove_dir_all(&dir);
 }

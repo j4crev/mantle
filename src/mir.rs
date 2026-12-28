@@ -486,7 +486,9 @@ pub fn lower(ast: &Ast, checked: &CheckedProgram, interner: &Interner) -> MirPro
     for (item_idx, item) in ast.items.iter().enumerate() {
         match item {
             Item::Fn(f) => {
-                let fn_id = checked.item_fn_ids[&item_idx];
+                let Some(&fn_id) = checked.item_fn_ids.get(&item_idx) else {
+                    continue;
+                };
                 let sig = &checked.fn_sigs[fn_id];
                 if f.is_extern {
                     extern_fns.push(MirExternFn {
@@ -528,7 +530,10 @@ pub fn lower(ast: &Ast, checked: &CheckedProgram, interner: &Interner) -> MirPro
         .structs
         .iter()
         .map(|s| {
-            let base = interner.resolve(s.name).to_owned();
+            let base = s
+                .mono_name
+                .clone()
+                .unwrap_or_else(|| interner.resolve(s.name).to_owned());
             let count = seen_struct_names.entry(base.clone()).or_insert(0);
             let unique_name = if *count == 0 {
                 base
@@ -552,7 +557,10 @@ pub fn lower(ast: &Ast, checked: &CheckedProgram, interner: &Interner) -> MirPro
         .enums
         .iter()
         .map(|e| {
-            let base = interner.resolve(e.name).to_owned();
+            let base = e
+                .mono_name
+                .clone()
+                .unwrap_or_else(|| interner.resolve(e.name).to_owned());
             let count = seen_enum_names.entry(base.clone()).or_insert(0);
             let unique_name = if *count == 0 {
                 base

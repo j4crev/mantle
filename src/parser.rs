@@ -30,6 +30,7 @@ pub fn parse_into(
         diags,
         ast,
         no_struct_lit: false,
+        pending_gt: None,
     };
     parser.parse_file();
 }
@@ -44,6 +45,7 @@ struct Parser<'a> {
     diags: &'a mut Diagnostics,
     ast: &'a mut Ast,
     no_struct_lit: bool,
+    pending_gt: Option<Span>,
 }
 
 impl<'a> Parser<'a> {
@@ -330,6 +332,7 @@ impl<'a> Parser<'a> {
     }
 
     fn recover_item(&mut self) {
+        self.pending_gt = None;
         while !self.at_eof()
             && !matches!(
                 self.cur().kind,
@@ -856,9 +859,155 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn at_gt(&self) -> bool {
+        self.pending_gt.is_some() || self.at(TokenKind::Gt) || self.at(TokenKind::Shr)
+    }
+
+    fn expect_gt(&mut self) -> Option<Span> {
+        if let Some(sp) = self.pending_gt.take() {
+            return Some(sp);
+        }
+        if self.at(TokenKind::Gt) {
+            return Some(self.bump().span);
+        }
+        if self.at(TokenKind::Shr) {
+            let tok = self.bump();
+            let first = Span::new(tok.span.start, tok.span.start + 1);
+            let second = Span::new(tok.span.start + 1, tok.span.end);
+            self.pending_gt = Some(second);
+            return Some(first);
+        }
+        let tok = self.cur();
+        self.diags.error(
+            "E0010",
+            tok.span,
+            format!("expected '>', found '{}'", self.slice(tok)),
+        );
+        None
+    }
+
+    fn parse_generic_params(&mut self) -> Vec<GenericParam> {
+        if self.eat(TokenKind::Lt).is_none() {
+            return Vec::new();
+        }
+        let mut params = Vec::new();
+        while !self.at_gt() && !self.at_eof() {
+            if let Some(ckw) = self.eat(TokenKind::KwConst) {
+                let Some((name, name_span)) = self.expect_ident("const generic parameter name")
+                else {
+                    break;
+                };
+                if self.expect(TokenKind::Colon, "':'").is_none() {
+                    break;
+                }
+                let ty_tok = self.expect(TokenKind::Ident, "'usize'");
+                let end_span = if let Some(tt) = ty_tok {
+                    if self.slice(tt) != "usize" {
+                        self.diags.error(
+                            "E0039",
+                            tt.span,
+                            format!(
+                                "only 'usize' const generic parameters are supported, found '{}'",
+                                self.slice(tt)
+                            ),
+                        );
+                    }
+                    tt.span
+                } else {
+                    name_span
+                };
+                params.push(GenericParam {
+                    name,
+                    name_span,
+                    kind: GenericParamKind::ConstUsize,
+                    span: ckw.span.merge(end_span),
+                });
+            } else {
+                let Some((name, name_span)) = self.expect_ident("generic type parameter name")
+                else {
+                    break;
+                };
+                params.push(GenericParam {
+                    name,
+                    name_span,
+                    kind: GenericParamKind::Type,
+                    span: name_span,
+                });
+            }
+            if self.eat(TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+        let _ = self.expect_gt();
+        params
+    }
+
+    fn is_generic_const_arg_start(&self) -> bool {
+        let k = self.cur().kind;
+        if matches!(
+            k,
+            TokenKind::IntLit
+                | TokenKind::CharLit
+                | TokenKind::Minus
+                | TokenKind::KwTrue
+                | TokenKind::KwFalse
+        ) {
+            return true;
+        }
+        if k == TokenKind::LParen && self.peek(1).kind != TokenKind::RParen {
+            return true;
+        }
+        if k == TokenKind::Ident {
+            let text = self.cur_text();
+            if matches!(text, "size_of" | "align_of" | "offset_of")
+                && self.peek(1).kind == TokenKind::LParen
+            {
+                return true;
+            }
+            let next_after =
+                if self.peek(1).kind == TokenKind::Dot && self.peek(2).kind == TokenKind::Ident {
+                    self.peek(3).kind
+                } else {
+                    self.peek(1).kind
+                };
+            if matches!(
+                next_after,
+                TokenKind::Plus
+                    | TokenKind::Minus
+                    | TokenKind::Star
+                    | TokenKind::Slash
+                    | TokenKind::Percent
+                    | TokenKind::KwAs
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn parse_generic_args(&mut self) -> Option<(Vec<GenericArg>, Span)> {
+        let lt = self.expect(TokenKind::Lt, "'<'")?;
+        let mut args = Vec::new();
+        while !self.at_gt() && !self.at_eof() {
+            if self.is_generic_const_arg_start() {
+                let expr = self.parse_bp(17)?;
+                args.push(GenericArg::Const(expr));
+            } else {
+                let ty = self.parse_type()?;
+                args.push(GenericArg::Type(ty));
+            }
+            if self.eat(TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+        let gt_span = self.expect_gt()?;
+        Some((args, lt.span.merge(gt_span)))
+    }
+
     fn parse_type_alias(&mut self, exported: bool) -> Option<TypeAliasDecl> {
         let kw = self.expect(TokenKind::KwType, "'type'")?;
         let (name, name_span) = self.expect_ident("type alias name")?;
+        let generic_params = self.parse_generic_params();
         self.expect(TokenKind::Eq, "'='")?;
         let ty = self.parse_type()?;
         let semi = self.expect(TokenKind::Semi, "';'")?;
@@ -866,6 +1015,7 @@ impl<'a> Parser<'a> {
             exported,
             name,
             name_span,
+            generic_params,
             ty,
             span: kw.span.merge(semi.span),
         })
@@ -934,6 +1084,7 @@ impl<'a> Parser<'a> {
     fn parse_struct(&mut self, attrs: Vec<Attr>, exported: bool) -> Option<StructDecl> {
         let kw = self.expect(TokenKind::KwStruct, "'struct'")?;
         let (name, name_span) = self.expect_ident("struct name")?;
+        let generic_params = self.parse_generic_params();
         let is_bitfield = attrs
             .iter()
             .any(|a| matches!(a.kind, AttrKind::Bitfield(_)));
@@ -977,6 +1128,7 @@ impl<'a> Parser<'a> {
             exported,
             name,
             name_span,
+            generic_params,
             fields,
             bitfields,
             span: kw.span.merge(rb.span),
@@ -986,6 +1138,7 @@ impl<'a> Parser<'a> {
     fn parse_enum(&mut self, exported: bool) -> Option<EnumDecl> {
         let kw = self.expect(TokenKind::KwEnum, "'enum'")?;
         let (name, name_span) = self.expect_ident("enum name")?;
+        let generic_params = self.parse_generic_params();
         let backing_ty = if self.eat(TokenKind::Colon).is_some() {
             Some(self.parse_type()?)
         } else {
@@ -1028,6 +1181,7 @@ impl<'a> Parser<'a> {
             exported,
             name,
             name_span,
+            generic_params,
             backing_ty,
             variants,
             span: kw.span.merge(rb.span),
@@ -1036,7 +1190,13 @@ impl<'a> Parser<'a> {
 
     fn parse_impl(&mut self) -> Option<ImplDecl> {
         let kw = self.expect(TokenKind::KwImpl, "'impl'")?;
-        let (target, target_span) = self.expect_ident("struct name")?;
+        let generic_params = self.parse_generic_params();
+        let (target, target_span) = self.expect_ident("struct or enum name")?;
+        let target_args = if self.at(TokenKind::Lt) {
+            self.parse_generic_args()?.0
+        } else {
+            Vec::new()
+        };
         self.expect(TokenKind::LBrace, "'{'")?;
         let mut methods = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at_eof() {
@@ -1062,8 +1222,10 @@ impl<'a> Parser<'a> {
         }
         let rb = self.expect(TokenKind::RBrace, "'}'")?;
         Some(ImplDecl {
+            generic_params,
             target,
             target_span,
+            target_args,
             methods,
             span: kw.span.merge(rb.span),
         })
@@ -1109,6 +1271,7 @@ impl<'a> Parser<'a> {
     fn parse_fn(&mut self, attrs: Vec<Attr>, exported: bool) -> Option<FnDecl> {
         let kw = self.expect(TokenKind::KwFn, "'fn'")?;
         let (name, name_span) = self.expect_ident("function name")?;
+        let generic_params = self.parse_generic_params();
         self.expect(TokenKind::LParen, "'('")?;
 
         let mut params = Vec::new();
@@ -1172,6 +1335,7 @@ impl<'a> Parser<'a> {
             is_extern: false,
             name,
             name_span,
+            generic_params,
             params,
             ret_ty,
             body,
@@ -1240,6 +1404,7 @@ impl<'a> Parser<'a> {
             is_extern: true,
             name,
             name_span,
+            generic_params: Vec::new(),
             params,
             ret_ty,
             body: Vec::new(),
@@ -1315,14 +1480,38 @@ impl<'a> Parser<'a> {
                 let sym = self.interner.intern(self.slice(tok));
                 if self.eat(TokenKind::Dot).is_some() {
                     let (name, name_span) = self.expect_ident("type name")?;
+                    if self.at(TokenKind::Lt) {
+                        let (args, args_span) = self.parse_generic_args()?;
+                        Some(self.ast.alloc_type(
+                            TypeKind::Generic {
+                                ns: Some((sym, tok.span)),
+                                name,
+                                name_span,
+                                args,
+                            },
+                            tok.span.merge(args_span),
+                        ))
+                    } else {
+                        Some(self.ast.alloc_type(
+                            TypeKind::Qualified {
+                                ns: sym,
+                                ns_span: tok.span,
+                                name,
+                                name_span,
+                            },
+                            tok.span.merge(name_span),
+                        ))
+                    }
+                } else if self.at(TokenKind::Lt) {
+                    let (args, args_span) = self.parse_generic_args()?;
                     Some(self.ast.alloc_type(
-                        TypeKind::Qualified {
-                            ns: sym,
-                            ns_span: tok.span,
-                            name,
-                            name_span,
+                        TypeKind::Generic {
+                            ns: None,
+                            name: sym,
+                            name_span: tok.span,
+                            args,
                         },
-                        tok.span.merge(name_span),
+                        tok.span.merge(args_span),
                     ))
                 } else {
                     Some(self.ast.alloc_type(TypeKind::Named(sym), tok.span))
@@ -2356,6 +2545,14 @@ impl<'a> Parser<'a> {
             if self.eat(TokenKind::Dot).is_some() {
                 let (field, field_span) = self.expect_ident("field name")?;
                 let base_node = self.ast.expr(expr).clone();
+                // Check for optional turbofish `::<...>` after `.ident` (e.g. `ns.foo::<T>(...)`, `ns.Ring::<u8, 64>::new()`, `ns.Ring::<u8, 64> { ... }`, `r.map::<U>(...)`)
+                let turbo_args =
+                    if self.at(TokenKind::ColonColon) && self.peek(1).kind == TokenKind::Lt {
+                        self.bump(); // '::'
+                        Some(self.parse_generic_args()?)
+                    } else {
+                        None
+                    };
                 if let ExprKind::Ident(ns_sym) = base_node.kind {
                     if self.eat(TokenKind::LParen).is_some() {
                         let mut args = Vec::new();
@@ -2372,6 +2569,7 @@ impl<'a> Parser<'a> {
                                 ns_span: base_node.span,
                                 callee: field,
                                 callee_span: field_span,
+                                generic_args: turbo_args.map(|(a, _)| a).unwrap_or_default(),
                                 args,
                             },
                             base_node.span.merge(rp.span),
@@ -2380,6 +2578,14 @@ impl<'a> Parser<'a> {
                     }
                     if self.eat(TokenKind::ColonColon).is_some() {
                         let (member, member_span) = self.expect_ident("variant or method name")?;
+                        let member_generic_args = if self.at(TokenKind::ColonColon)
+                            && self.peek(1).kind == TokenKind::Lt
+                        {
+                            self.bump();
+                            self.parse_generic_args()?.0
+                        } else {
+                            Vec::new()
+                        };
                         if self.eat(TokenKind::LParen).is_some() {
                             let mut args = Vec::new();
                             while !self.at(TokenKind::RParen) && !self.at_eof() {
@@ -2394,8 +2600,12 @@ impl<'a> Parser<'a> {
                                     ns: Some((ns_sym, base_node.span)),
                                     base: field,
                                     base_span: field_span,
+                                    base_generic_args: turbo_args
+                                        .map(|(a, _)| a)
+                                        .unwrap_or_default(),
                                     member,
                                     member_span,
+                                    member_generic_args,
                                     args,
                                 },
                                 base_node.span.merge(rp.span),
@@ -2406,6 +2616,9 @@ impl<'a> Parser<'a> {
                                     ns: Some((ns_sym, base_node.span)),
                                     base: field,
                                     base_span: field_span,
+                                    base_generic_args: turbo_args
+                                        .map(|(a, _)| a)
+                                        .unwrap_or_default(),
                                     member,
                                     member_span,
                                 },
@@ -2416,7 +2629,8 @@ impl<'a> Parser<'a> {
                     }
                     if !self.no_struct_lit
                         && self.at(TokenKind::LBrace)
-                        && (self.peek(1).kind == TokenKind::RBrace
+                        && (turbo_args.is_some()
+                            || self.peek(1).kind == TokenKind::RBrace
                             || (self.peek(1).kind == TokenKind::Ident
                                 && self.peek(2).kind == TokenKind::Colon))
                     {
@@ -2438,6 +2652,7 @@ impl<'a> Parser<'a> {
                                 ns: Some((ns_sym, base_node.span)),
                                 name: field,
                                 name_span: field_span,
+                                generic_args: turbo_args.map(|(a, _)| a).unwrap_or_default(),
                                 fields,
                             },
                             base_node.span.merge(rb.span),
@@ -2459,11 +2674,16 @@ impl<'a> Parser<'a> {
                             receiver: expr,
                             method: field,
                             method_span: field_span,
+                            generic_args: turbo_args.map(|(a, _)| a).unwrap_or_default(),
                             args,
                         },
                         base_node.span.merge(rp.span),
                     );
                     continue;
+                }
+                if let Some((_, tsp)) = turbo_args {
+                    self.diags
+                        .error("E0010", tsp, "unexpected generic arguments on field access");
                 }
                 let span = base_node.span.merge(field_span);
                 expr = self.ast.alloc_expr(
@@ -2613,8 +2833,23 @@ impl<'a> Parser<'a> {
                 }
                 self.bump();
                 let sym = self.interner.intern(text);
+                // Optional turbofish `::<T, N>` (e.g. `foo::<u32>(x)`, `Option::<u8>::None`, `Ring::<u8, 64> { ... }`)
+                let turbo_args =
+                    if self.at(TokenKind::ColonColon) && self.peek(1).kind == TokenKind::Lt {
+                        self.bump(); // '::'
+                        Some(self.parse_generic_args()?)
+                    } else {
+                        None
+                    };
                 if self.eat(TokenKind::ColonColon).is_some() {
                     let (member, member_span) = self.expect_ident("variant or method name")?;
+                    let member_generic_args =
+                        if self.at(TokenKind::ColonColon) && self.peek(1).kind == TokenKind::Lt {
+                            self.bump();
+                            self.parse_generic_args()?.0
+                        } else {
+                            Vec::new()
+                        };
                     if self.eat(TokenKind::LParen).is_some() {
                         let mut args = Vec::new();
                         while !self.at(TokenKind::RParen) && !self.at_eof() {
@@ -2629,8 +2864,10 @@ impl<'a> Parser<'a> {
                                 ns: None,
                                 base: sym,
                                 base_span: tok.span,
+                                base_generic_args: turbo_args.map(|(a, _)| a).unwrap_or_default(),
                                 member,
                                 member_span,
+                                member_generic_args,
                                 args,
                             },
                             tok.span.merge(rp.span),
@@ -2641,6 +2878,7 @@ impl<'a> Parser<'a> {
                                 ns: None,
                                 base: sym,
                                 base_span: tok.span,
+                                base_generic_args: turbo_args.map(|(a, _)| a).unwrap_or_default(),
                                 member,
                                 member_span,
                             },
@@ -2661,13 +2899,15 @@ impl<'a> Parser<'a> {
                         ExprKind::Call {
                             callee: sym,
                             callee_span: tok.span,
+                            generic_args: turbo_args.map(|(a, _)| a).unwrap_or_default(),
                             args,
                         },
                         tok.span.merge(rp.span),
                     ))
                 } else if !self.no_struct_lit
                     && self.at(TokenKind::LBrace)
-                    && (self.peek(1).kind == TokenKind::RBrace
+                    && (turbo_args.is_some()
+                        || self.peek(1).kind == TokenKind::RBrace
                         || (self.peek(1).kind == TokenKind::Ident
                             && self.peek(2).kind == TokenKind::Colon))
                 {
@@ -2689,11 +2929,19 @@ impl<'a> Parser<'a> {
                             ns: None,
                             name: sym,
                             name_span: tok.span,
+                            generic_args: turbo_args.map(|(a, _)| a).unwrap_or_default(),
                             fields,
                         },
                         tok.span.merge(rb.span),
                     ))
                 } else {
+                    if let Some((_, tsp)) = turbo_args {
+                        self.diags.error(
+                            "E0010",
+                            tsp,
+                            "unexpected generic arguments on identifier",
+                        );
+                    }
                     Some(self.ast.alloc_expr(ExprKind::Ident(sym), tok.span))
                 }
             }

@@ -80,6 +80,454 @@ impl Ast {
     pub fn ty(&self, id: TypeId) -> &TypeNode {
         &self.types[id.0 as usize]
     }
+
+    pub fn clone_type(&mut self, id: TypeId) -> TypeId {
+        let node = self.types[id.0 as usize].clone();
+        let kind = match node.kind {
+            TypeKind::Named(s) => TypeKind::Named(s),
+            TypeKind::Qualified {
+                ns,
+                ns_span,
+                name,
+                name_span,
+            } => TypeKind::Qualified {
+                ns,
+                ns_span,
+                name,
+                name_span,
+            },
+            TypeKind::Generic {
+                ns,
+                name,
+                name_span,
+                args,
+            } => {
+                let args = args.iter().map(|a| self.clone_generic_arg(a)).collect();
+                TypeKind::Generic {
+                    ns,
+                    name,
+                    name_span,
+                    args,
+                }
+            }
+            TypeKind::Unit => TypeKind::Unit,
+            TypeKind::Never => TypeKind::Never,
+            TypeKind::Slice {
+                mutable,
+                volatile,
+                elem,
+            } => TypeKind::Slice {
+                mutable,
+                volatile,
+                elem: self.clone_type(elem),
+            },
+            TypeKind::Array { elem, len } => TypeKind::Array {
+                elem: self.clone_type(elem),
+                len: self.clone_expr(len),
+            },
+            TypeKind::Ptr {
+                mutable,
+                volatile,
+                elem,
+            } => TypeKind::Ptr {
+                mutable,
+                volatile,
+                elem: self.clone_type(elem),
+            },
+            TypeKind::SelfVal => TypeKind::SelfVal,
+            TypeKind::SelfRef { mutable } => TypeKind::SelfRef { mutable },
+        };
+        self.alloc_type(kind, node.span)
+    }
+
+    pub fn clone_generic_arg(&mut self, arg: &GenericArg) -> GenericArg {
+        match arg {
+            GenericArg::Type(tid) => GenericArg::Type(self.clone_type(*tid)),
+            GenericArg::Const(eid) => GenericArg::Const(self.clone_expr(*eid)),
+        }
+    }
+
+    pub fn clone_match_arm(&mut self, arm: &MatchArm) -> MatchArm {
+        let body = match &arm.body {
+            MatchBody::Expr(e) => MatchBody::Expr(self.clone_expr(*e)),
+            MatchBody::Block { stmts, tail } => MatchBody::Block {
+                stmts: stmts.iter().map(|&s| self.clone_stmt(s)).collect(),
+                tail: tail.map(|e| self.clone_expr(e)),
+            },
+        };
+        MatchArm {
+            patterns: arm.patterns.clone(),
+            body,
+            span: arm.span,
+        }
+    }
+
+    pub fn clone_if_else(&mut self, branch: &IfElseExpr) -> IfElseExpr {
+        match branch {
+            IfElseExpr::Block { stmts, tail } => IfElseExpr::Block {
+                stmts: stmts.iter().map(|&s| self.clone_stmt(s)).collect(),
+                tail: tail.map(|e| self.clone_expr(e)),
+            },
+            IfElseExpr::If(e) => IfElseExpr::If(self.clone_expr(*e)),
+        }
+    }
+
+    pub fn clone_stmt(&mut self, id: StmtId) -> StmtId {
+        let node = self.stmts[id.0 as usize].clone();
+        let kind = match node.kind {
+            StmtKind::Let {
+                name,
+                name_span,
+                mutable,
+                ty,
+                init,
+            } => StmtKind::Let {
+                name,
+                name_span,
+                mutable,
+                ty: ty.map(|t| self.clone_type(t)),
+                init: self.clone_expr(init),
+            },
+            StmtKind::Assign { target, op, value } => StmtKind::Assign {
+                target: self.clone_expr(target),
+                op,
+                value: self.clone_expr(value),
+            },
+            StmtKind::Expr(e) => StmtKind::Expr(self.clone_expr(e)),
+            StmtKind::Return(e) => StmtKind::Return(e.map(|x| self.clone_expr(x))),
+            StmtKind::Wait { cond, timeout } => StmtKind::Wait {
+                cond: self.clone_expr(cond),
+                timeout: timeout.map(|(t, body)| {
+                    (
+                        self.clone_expr(t),
+                        body.iter().map(|&s| self.clone_stmt(s)).collect(),
+                    )
+                }),
+            },
+            StmtKind::Critical { body } => StmtKind::Critical {
+                body: body.iter().map(|&s| self.clone_stmt(s)).collect(),
+            },
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => StmtKind::If {
+                cond: self.clone_expr(cond),
+                then_body: then_body.iter().map(|&s| self.clone_stmt(s)).collect(),
+                else_body: else_body.map(|b| b.iter().map(|&s| self.clone_stmt(s)).collect()),
+            },
+            StmtKind::Match { scrutinee, arms } => StmtKind::Match {
+                scrutinee: self.clone_expr(scrutinee),
+                arms: arms.iter().map(|a| self.clone_match_arm(a)).collect(),
+            },
+            StmtKind::While { cond, body } => StmtKind::While {
+                cond: self.clone_expr(cond),
+                body: body.iter().map(|&s| self.clone_stmt(s)).collect(),
+            },
+            StmtKind::Loop { body } => StmtKind::Loop {
+                body: body.iter().map(|&s| self.clone_stmt(s)).collect(),
+            },
+            StmtKind::For {
+                var,
+                var_span,
+                iter,
+                body,
+            } => StmtKind::For {
+                var,
+                var_span,
+                iter: self.clone_expr(iter),
+                body: body.iter().map(|&s| self.clone_stmt(s)).collect(),
+            },
+            StmtKind::ForRange {
+                var,
+                var_span,
+                start,
+                end,
+                inclusive,
+                body,
+            } => StmtKind::ForRange {
+                var,
+                var_span,
+                start: self.clone_expr(start),
+                end: self.clone_expr(end),
+                inclusive,
+                body: body.iter().map(|&s| self.clone_stmt(s)).collect(),
+            },
+            StmtKind::Defer { body } => StmtKind::Defer {
+                body: body.iter().map(|&s| self.clone_stmt(s)).collect(),
+            },
+            StmtKind::Break => StmtKind::Break,
+            StmtKind::Continue => StmtKind::Continue,
+            StmtKind::StaticAssert { cond, message } => StmtKind::StaticAssert {
+                cond: self.clone_expr(cond),
+                message,
+            },
+            StmtKind::Asm {
+                template,
+                operands,
+                clobbers,
+                options,
+            } => StmtKind::Asm {
+                template,
+                operands: operands
+                    .into_iter()
+                    .map(|op| AsmOperand {
+                        name: op.name,
+                        kind: op.kind,
+                        expr: self.clone_expr(op.expr),
+                        span: op.span,
+                    })
+                    .collect(),
+                clobbers,
+                options,
+            },
+        };
+        self.alloc_stmt(kind, node.span)
+    }
+
+    pub fn clone_expr(&mut self, id: ExprId) -> ExprId {
+        let node = self.exprs[id.0 as usize].clone();
+        let kind = match node.kind {
+            ExprKind::IntLit(v) => ExprKind::IntLit(v),
+            ExprKind::FloatLit(v) => ExprKind::FloatLit(v),
+            ExprKind::BoolLit(b) => ExprKind::BoolLit(b),
+            ExprKind::StrLit(s) => ExprKind::StrLit(s),
+            ExprKind::Ident(s) => ExprKind::Ident(s),
+            ExprKind::Field {
+                base,
+                field,
+                field_span,
+            } => ExprKind::Field {
+                base: self.clone_expr(base),
+                field,
+                field_span,
+            },
+            ExprKind::Index { base, index } => ExprKind::Index {
+                base: self.clone_expr(base),
+                index: self.clone_expr(index),
+            },
+            ExprKind::Slice { base, start, end } => ExprKind::Slice {
+                base: self.clone_expr(base),
+                start: start.map(|e| self.clone_expr(e)),
+                end: end.map(|e| self.clone_expr(e)),
+            },
+            ExprKind::MmioAt {
+                ns,
+                name,
+                name_span,
+                addr,
+            } => ExprKind::MmioAt {
+                ns,
+                name,
+                name_span,
+                addr: self.clone_expr(addr),
+            },
+            ExprKind::Match { scrutinee, arms } => ExprKind::Match {
+                scrutinee: self.clone_expr(scrutinee),
+                arms: arms.iter().map(|a| self.clone_match_arm(a)).collect(),
+            },
+            ExprKind::If {
+                cond,
+                then_stmts,
+                then_tail,
+                else_branch,
+            } => ExprKind::If {
+                cond: self.clone_expr(cond),
+                then_stmts: then_stmts.iter().map(|&s| self.clone_stmt(s)).collect(),
+                then_tail: then_tail.map(|e| self.clone_expr(e)),
+                else_branch: else_branch.as_ref().map(|b| self.clone_if_else(b)),
+            },
+            ExprKind::Call {
+                callee,
+                callee_span,
+                generic_args,
+                args,
+            } => ExprKind::Call {
+                callee,
+                callee_span,
+                generic_args: generic_args
+                    .iter()
+                    .map(|a| self.clone_generic_arg(a))
+                    .collect(),
+                args: args.iter().map(|&e| self.clone_expr(e)).collect(),
+            },
+            ExprKind::NsCall {
+                ns,
+                ns_span,
+                callee,
+                callee_span,
+                generic_args,
+                args,
+            } => ExprKind::NsCall {
+                ns,
+                ns_span,
+                callee,
+                callee_span,
+                generic_args: generic_args
+                    .iter()
+                    .map(|a| self.clone_generic_arg(a))
+                    .collect(),
+                args: args.iter().map(|&e| self.clone_expr(e)).collect(),
+            },
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                method_span,
+                generic_args,
+                args,
+            } => ExprKind::MethodCall {
+                receiver: self.clone_expr(receiver),
+                method,
+                method_span,
+                generic_args: generic_args
+                    .iter()
+                    .map(|a| self.clone_generic_arg(a))
+                    .collect(),
+                args: args.iter().map(|&e| self.clone_expr(e)).collect(),
+            },
+            ExprKind::Unary { op, expr } => ExprKind::Unary {
+                op,
+                expr: self.clone_expr(expr),
+            },
+            ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary {
+                op,
+                lhs: self.clone_expr(lhs),
+                rhs: self.clone_expr(rhs),
+            },
+            ExprKind::Cast { expr, ty } => ExprKind::Cast {
+                expr: self.clone_expr(expr),
+                ty: self.clone_type(ty),
+            },
+            ExprKind::Path {
+                ns,
+                base,
+                base_span,
+                base_generic_args,
+                member,
+                member_span,
+            } => ExprKind::Path {
+                ns,
+                base,
+                base_span,
+                base_generic_args: base_generic_args
+                    .iter()
+                    .map(|a| self.clone_generic_arg(a))
+                    .collect(),
+                member,
+                member_span,
+            },
+            ExprKind::PathCall {
+                ns,
+                base,
+                base_span,
+                base_generic_args,
+                member,
+                member_span,
+                member_generic_args,
+                args,
+            } => ExprKind::PathCall {
+                ns,
+                base,
+                base_span,
+                base_generic_args: base_generic_args
+                    .iter()
+                    .map(|a| self.clone_generic_arg(a))
+                    .collect(),
+                member,
+                member_span,
+                member_generic_args: member_generic_args
+                    .iter()
+                    .map(|a| self.clone_generic_arg(a))
+                    .collect(),
+                args: args.iter().map(|&e| self.clone_expr(e)).collect(),
+            },
+            ExprKind::StructLit {
+                ns,
+                name,
+                name_span,
+                generic_args,
+                fields,
+            } => ExprKind::StructLit {
+                ns,
+                name,
+                name_span,
+                generic_args: generic_args
+                    .iter()
+                    .map(|a| self.clone_generic_arg(a))
+                    .collect(),
+                fields: fields
+                    .into_iter()
+                    .map(|(s, sp, e)| (s, sp, self.clone_expr(e)))
+                    .collect(),
+            },
+            ExprKind::ArrayLit(elems) => {
+                ExprKind::ArrayLit(elems.iter().map(|&e| self.clone_expr(e)).collect())
+            }
+            ExprKind::ArrayRepeat { value, len } => ExprKind::ArrayRepeat {
+                value: self.clone_expr(value),
+                len: self.clone_expr(len),
+            },
+            ExprKind::SizeOf(t) => ExprKind::SizeOf(self.clone_type(t)),
+            ExprKind::AlignOf(t) => ExprKind::AlignOf(self.clone_type(t)),
+            ExprKind::OffsetOf {
+                ty,
+                field,
+                field_span,
+            } => ExprKind::OffsetOf {
+                ty: self.clone_type(ty),
+                field,
+                field_span,
+            },
+        };
+        self.alloc_expr(kind, node.span)
+    }
+
+    pub fn clone_fn_decl(&mut self, orig: &FnDecl) -> FnDecl {
+        let params = orig
+            .params
+            .iter()
+            .map(|p| Param {
+                name: p.name,
+                name_span: p.name_span,
+                ty: self.clone_type(p.ty),
+                span: p.span,
+            })
+            .collect();
+        let ret_ty = orig.ret_ty.map(|t| self.clone_type(t));
+        let body = orig.body.iter().map(|&s| self.clone_stmt(s)).collect();
+        FnDecl {
+            attrs: orig.attrs.clone(),
+            exported: orig.exported,
+            is_extern: orig.is_extern,
+            name: orig.name,
+            name_span: orig.name_span,
+            generic_params: Vec::new(),
+            params,
+            ret_ty,
+            body,
+            span: orig.span,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GenericParamKind {
+    Type,
+    ConstUsize,
+}
+
+#[derive(Debug, Clone)]
+pub struct GenericParam {
+    pub name: SymbolId,
+    pub name_span: Span,
+    pub kind: GenericParamKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum GenericArg {
+    Type(TypeId),
+    Const(ExprId),
 }
 
 #[derive(Debug, Clone)]
@@ -110,6 +558,7 @@ pub struct TypeAliasDecl {
     pub exported: bool,
     pub name: SymbolId,
     pub name_span: Span,
+    pub generic_params: Vec<GenericParam>,
     pub ty: TypeId,
     pub span: Span,
 }
@@ -157,6 +606,7 @@ pub struct StructDecl {
     pub exported: bool,
     pub name: SymbolId,
     pub name_span: Span,
+    pub generic_params: Vec<GenericParam>,
     pub fields: Vec<StructField>,
     pub bitfields: Vec<MmioBitfield>,
     pub span: Span,
@@ -176,6 +626,7 @@ pub struct EnumDecl {
     pub exported: bool,
     pub name: SymbolId,
     pub name_span: Span,
+    pub generic_params: Vec<GenericParam>,
     pub backing_ty: Option<TypeId>,
     pub variants: Vec<EnumVariant>,
     pub span: Span,
@@ -183,8 +634,10 @@ pub struct EnumDecl {
 
 #[derive(Debug, Clone)]
 pub struct ImplDecl {
+    pub generic_params: Vec<GenericParam>,
     pub target: SymbolId,
     pub target_span: Span,
+    pub target_args: Vec<GenericArg>,
     pub methods: Vec<FnDecl>,
     pub span: Span,
 }
@@ -347,6 +800,7 @@ pub struct FnDecl {
     pub is_extern: bool,
     pub name: SymbolId,
     pub name_span: Span,
+    pub generic_params: Vec<GenericParam>,
     pub params: Vec<Param>,
     pub ret_ty: Option<TypeId>,
     pub body: Vec<StmtId>,
@@ -377,6 +831,12 @@ pub enum TypeKind {
         ns_span: Span,
         name: SymbolId,
         name_span: Span,
+    },
+    Generic {
+        ns: Option<(SymbolId, Span)>,
+        name: SymbolId,
+        name_span: Span,
+        args: Vec<GenericArg>,
     },
     Unit,
     Never,
@@ -646,6 +1106,7 @@ pub enum ExprKind {
     Call {
         callee: SymbolId,
         callee_span: Span,
+        generic_args: Vec<GenericArg>,
         args: Vec<ExprId>,
     },
     NsCall {
@@ -653,12 +1114,14 @@ pub enum ExprKind {
         ns_span: Span,
         callee: SymbolId,
         callee_span: Span,
+        generic_args: Vec<GenericArg>,
         args: Vec<ExprId>,
     },
     MethodCall {
         receiver: ExprId,
         method: SymbolId,
         method_span: Span,
+        generic_args: Vec<GenericArg>,
         args: Vec<ExprId>,
     },
     Unary {
@@ -678,6 +1141,7 @@ pub enum ExprKind {
         ns: Option<(SymbolId, Span)>,
         base: SymbolId,
         base_span: Span,
+        base_generic_args: Vec<GenericArg>,
         member: SymbolId,
         member_span: Span,
     },
@@ -685,14 +1149,17 @@ pub enum ExprKind {
         ns: Option<(SymbolId, Span)>,
         base: SymbolId,
         base_span: Span,
+        base_generic_args: Vec<GenericArg>,
         member: SymbolId,
         member_span: Span,
+        member_generic_args: Vec<GenericArg>,
         args: Vec<ExprId>,
     },
     StructLit {
         ns: Option<(SymbolId, Span)>,
         name: SymbolId,
         name_span: Span,
+        generic_args: Vec<GenericArg>,
         fields: Vec<(SymbolId, Span, ExprId)>,
     },
     ArrayLit(Vec<ExprId>),

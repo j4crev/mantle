@@ -651,7 +651,7 @@ impl LspServer {
 
         let builtin_syms = (!uses_custom_ld).then(|| active_board.builtin_linker_symbols());
         let checked = check_with_options(
-            &ast,
+            &mut ast,
             &interner,
             active_board.ptr_bits,
             active_board.has_fpu,
@@ -906,7 +906,7 @@ fn compute_semantic_tokens(doc: &AnalyzedDoc, src: &str) -> Vec<u32> {
     let mut const_names: HashSet<&str> = HashSet::new();
     let mut alias_names: HashSet<&str> = HashSet::new();
     let mut ns_names: HashSet<&str> = HashSet::new();
-    for item in &doc.ast.items {
+    for item in &doc.ast.items[..doc.checked.orig_item_count] {
         match item {
             Item::Const(c) => {
                 const_names.insert(doc.interner.resolve(c.name));
@@ -1683,7 +1683,7 @@ fn resolve_mmio_block_for_ident<'a>(
         return doc.checked.mmio_blocks.get(idx);
     }
     // Check `const Uart0: Uart = Uart @ ...;`
-    for item in &doc.ast.items {
+    for item in &doc.ast.items[..doc.checked.orig_item_count] {
         if let Item::Const(c) = item
             && doc.interner.resolve(c.name) == ident
             && let crate::ast::TypeKind::Named(tsym) = doc.ast.ty(c.ty).kind
@@ -1756,7 +1756,10 @@ fn doc_symbol(
 
 fn compute_document_symbols(doc: &AnalyzedDoc, uri: &str) -> Vec<JsonVal> {
     let mut out = Vec::new();
-    for (idx, item) in doc.ast.items.iter().enumerate() {
+    for (idx, item) in doc.ast.items[..doc.checked.orig_item_count]
+        .iter()
+        .enumerate()
+    {
         if doc.ast.item_modules[idx] != ModuleId(0) {
             continue;
         }
@@ -1997,7 +2000,10 @@ fn compute_inlay_hints(doc: &AnalyzedDoc, uri: &str) -> Vec<JsonVal> {
     let frame_sizes: HashMap<String, u64> = load_project_frame_sizes(doc, uri).unwrap_or_default();
 
     // 1. MMIO register absolute address hints + function .stack_sizes + untyped `let` hints
-    for (idx, item) in doc.ast.items.iter().enumerate() {
+    for (idx, item) in doc.ast.items[..doc.checked.orig_item_count]
+        .iter()
+        .enumerate()
+    {
         if doc.ast.item_modules[idx] != ModuleId(0) {
             continue;
         }
@@ -2325,7 +2331,7 @@ fn lookup_hover_markdown(
     }
 
     // 5. Struct / Enum / TypeAlias / Const from AST
-    for item in &doc.ast.items {
+    for item in &doc.ast.items[..doc.checked.orig_item_count] {
         match item {
             Item::Struct(s) if doc.interner.resolve(s.name) == ident => {
                 if let Some(st) = doc
@@ -2448,7 +2454,7 @@ fn format_mmio_reg_hover(
 fn lookup_definition_span(doc: &AnalyzedDoc, ident: &str, qualifier: Option<&str>) -> Option<Span> {
     // 1. Qualified MMIO register
     if let Some(qual) = qualifier {
-        for item in &doc.ast.items {
+        for item in &doc.ast.items[..doc.checked.orig_item_count] {
             if let Item::Mmio(m) = item
                 && doc.interner.resolve(m.name) == qual
             {
@@ -2461,7 +2467,7 @@ fn lookup_definition_span(doc: &AnalyzedDoc, ident: &str, qualifier: Option<&str
         }
     }
     // 2. Top-level items
-    for item in &doc.ast.items {
+    for item in &doc.ast.items[..doc.checked.orig_item_count] {
         match item {
             Item::Fn(f) if doc.interner.resolve(f.name) == ident => return Some(f.name_span),
             Item::Mmio(m) if doc.interner.resolve(m.name) == ident => return Some(m.name_span),

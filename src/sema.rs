@@ -54,7 +54,7 @@ pub enum AtomicMethod {
     And,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Ty {
     U8,
     U16,
@@ -248,6 +248,9 @@ pub struct FnEffects {
     pub recursion_max_depth: Option<u64>,
     pub section: Option<String>,
     pub effects: Effects,
+    pub is_mono_generic: bool,
+    pub explicit_no_fp: bool,
+    pub explicit_irq_safe: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -328,11 +331,35 @@ pub enum BarrierIntrinsicOp {
     Isb,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum MonoArg {
+    Ty(Ty),
+    Const(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ImplTarget {
+    Struct(usize),
+    Enum(usize),
+}
+
+#[derive(Debug, Clone)]
+struct PendingMonoFn {
+    template_item_idx: usize,
+    method_idx: Option<usize>,
+    fn_id: usize,
+    module: ModuleId,
+    type_params: Vec<(SymbolId, Ty)>,
+    const_params: Vec<(SymbolId, u64)>,
+    impl_target: Option<ImplTarget>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ResolvedStruct {
     pub module: ModuleId,
     pub exported: bool,
     pub name: SymbolId,
+    pub mono_name: Option<String>,
     pub packed: bool,
     pub transparent: bool,
     pub endian: Option<Endianness>,
@@ -351,6 +378,7 @@ pub struct ResolvedEnum {
     pub module: ModuleId,
     pub exported: bool,
     pub name: SymbolId,
+    pub mono_name: Option<String>,
     pub backing_ty: Ty,
     pub is_tagged: bool,
     pub payload_size: u64,
@@ -631,6 +659,7 @@ pub struct ResolvedExternSymbol {
 #[derive(Debug)]
 pub struct CheckedProgram {
     pub ptr_bits: u8,
+    pub orig_item_count: usize,
     pub mmio_blocks: Vec<ResolvedMmio>,
     pub structs: Vec<ResolvedStruct>,
     pub enums: Vec<ResolvedEnum>,
@@ -640,6 +669,7 @@ pub struct CheckedProgram {
     pub item_fn_ids: HashMap<usize, usize>,
     pub item_impl_fn_ids: HashMap<(usize, usize), usize>,
     pub impl_methods: HashMap<(usize, SymbolId), usize>,
+    pub enum_impl_methods: HashMap<(usize, SymbolId), usize>,
     pub call_targets: HashMap<ExprId, usize>,
     pub entry_fn: Option<usize>,
     pub expr_types: Vec<Ty>,
@@ -656,7 +686,7 @@ pub struct CheckedProgram {
 }
 
 pub fn check(
-    ast: &Ast,
+    ast: &mut Ast,
     interner: &Interner,
     ptr_bits: u8,
     diags: &mut Diagnostics,
@@ -665,7 +695,7 @@ pub fn check(
 }
 
 pub fn check_with_target(
-    ast: &Ast,
+    ast: &mut Ast,
     interner: &Interner,
     ptr_bits: u8,
     has_fpu: bool,
@@ -675,81 +705,77 @@ pub fn check_with_target(
 }
 
 pub fn check_with_options(
-    ast: &Ast,
+    ast: &mut Ast,
     interner: &Interner,
     ptr_bits: u8,
     has_fpu: bool,
     builtin_linker_symbols: Option<&[&str]>,
     diags: &mut Diagnostics,
 ) -> CheckedProgram {
-    let mut checker = Checker {
-        ast,
-        interner,
-        ptr_bits,
-        has_fpu,
-        builtin_linker_symbols,
-        diags,
-        mmio_blocks: Vec::new(),
-        mmio_by_mod: HashMap::new(),
-        structs: Vec::new(),
-        struct_by_mod: HashMap::new(),
-        enums: Vec::new(),
-        enum_by_mod: HashMap::new(),
-        statics: Vec::new(),
-        static_by_mod: HashMap::new(),
-        extern_symbols: Vec::new(),
-        extern_symbol_by_mod: HashMap::new(),
-        fn_sigs: Vec::new(),
-        fn_by_mod: HashMap::new(),
-        item_fn_ids: HashMap::new(),
-        item_impl_fn_ids: HashMap::new(),
-        impl_methods: HashMap::new(),
-        method_receivers: HashMap::new(),
-        current_impl_struct: None,
-        call_targets: HashMap::new(),
-        consts_by_mod: HashMap::new(),
-        const_decls_by_mod: HashMap::new(),
-        const_exported: HashMap::new(),
-        const_visiting: HashSet::new(),
-        type_alias_decls: HashMap::new(),
-        type_alias_exported: HashMap::new(),
-        type_aliases: HashMap::new(),
-        type_alias_visiting: HashSet::new(),
-        struct_layout_visiting: HashSet::new(),
-        entry_fn: None,
-        expr_types: vec![Ty::Error; ast.exprs.len()],
-        expr_res: vec![ExprResolution::None; ast.exprs.len()],
-        expr_volatile: vec![false; ast.exprs.len()],
-        assign_targets: HashMap::new(),
-        match_stmts: HashMap::new(),
-        match_exprs: HashMap::new(),
-        for_range_tys: HashMap::new(),
-        resolved_asms: HashMap::new(),
-        static_reads: HashMap::new(),
-        static_writes: HashMap::new(),
-        fn_static_accesses: HashMap::new(),
-        call_edges_crit: HashMap::new(),
-        critical_ptr_escapes: Vec::new(),
-        call_graph: HashMap::new(),
-        fn_reads_volatile: HashMap::new(),
-        wait_checks: Vec::new(),
-        scopes: Vec::new(),
-        current_mod: ModuleId(0),
-        current_fn: None,
-        current_ret_ty: Ty::Unit,
-        loop_depth: 0,
-        critical_depth: 0,
-        defer_depth: 0,
-    };
+    let orig_item_count = ast.items.len();
+    let mut owned = OwnedChecker::new(ptr_bits, has_fpu, orig_item_count, ast.exprs.len());
 
-    checker.collect_items();
-    checker.check_functions();
+    // Wave 0: collect items and check all non-generic functions and methods.
+    {
+        let mut checker = owned.bind(ast, interner, builtin_linker_symbols, diags);
+        checker.collect_items();
+        checker.check_functions();
+        owned = checker.unbind();
+    }
+
+    // Waves 1..K: clone ASTs for newly instantiated generic functions/methods and check them
+    // until no new monomorphizations are queued.
+    let mut wave = 0usize;
+    while !owned.pending_mono_fns.is_empty() {
+        wave += 1;
+        if wave > 64 {
+            diags.error(
+                "E0039",
+                Span::default(),
+                "generic monomorphization wave limit exceeded (possible infinite generic recursion)",
+            );
+            break;
+        }
+        let pending = std::mem::take(&mut owned.pending_mono_fns);
+        let mut batch: Vec<(usize, PendingMonoFn)> = Vec::with_capacity(pending.len());
+        for task in pending {
+            let orig_decl = match &ast.items[task.template_item_idx] {
+                Item::Fn(f) => f.clone(),
+                Item::Impl(imp) => {
+                    let mi = task.method_idx.unwrap_or(0);
+                    imp.methods[mi].clone()
+                }
+                _ => continue,
+            };
+            let cloned = ast.clone_fn_decl(&orig_decl);
+            let new_item_idx = ast.items.len();
+            ast.push_item(task.module, Item::Fn(cloned));
+            owned.item_fn_ids.insert(new_item_idx, task.fn_id);
+            batch.push((new_item_idx, task));
+        }
+        let new_expr_len = ast.exprs.len();
+        if owned.expr_types.len() < new_expr_len {
+            owned.expr_types.resize(new_expr_len, Ty::Error);
+            owned.expr_res.resize(new_expr_len, ExprResolution::None);
+            owned.expr_volatile.resize(new_expr_len, false);
+        }
+        let mut checker = owned.bind(ast, interner, builtin_linker_symbols, diags);
+        for (item_idx, task) in batch {
+            checker.check_mono_fn(item_idx, task);
+        }
+        owned = checker.unbind();
+    }
+
+    // Final whole-program static safety passes across concrete + monomorphized call graph.
+    let mut checker = owned.bind(ast, interner, builtin_linker_symbols, diags);
+    checker.infer_mono_effects();
     checker.check_wait_volatility();
     checker.check_effects_and_call_graph();
     checker.check_irq_shared_state();
 
     CheckedProgram {
         ptr_bits: checker.ptr_bits,
+        orig_item_count: checker.orig_item_count,
         mmio_blocks: checker.mmio_blocks,
         structs: checker.structs,
         enums: checker.enums,
@@ -759,6 +785,7 @@ pub fn check_with_options(
         item_fn_ids: checker.item_fn_ids,
         item_impl_fn_ids: checker.item_impl_fn_ids,
         impl_methods: checker.impl_methods,
+        enum_impl_methods: checker.enum_impl_methods,
         call_targets: checker.call_targets,
         entry_fn: checker.entry_fn,
         expr_types: checker.expr_types,
@@ -793,11 +820,251 @@ struct StaticAccess {
     span: Span,
 }
 
+struct OwnedChecker {
+    ptr_bits: u8,
+    has_fpu: bool,
+    orig_item_count: usize,
+    mmio_blocks: Vec<ResolvedMmio>,
+    mmio_by_mod: HashMap<(ModuleId, SymbolId), usize>,
+    structs: Vec<ResolvedStruct>,
+    struct_by_mod: HashMap<(ModuleId, SymbolId), usize>,
+    enums: Vec<ResolvedEnum>,
+    enum_by_mod: HashMap<(ModuleId, SymbolId), usize>,
+    statics: Vec<ResolvedStatic>,
+    static_by_mod: HashMap<(ModuleId, SymbolId), usize>,
+    extern_symbols: Vec<ResolvedExternSymbol>,
+    extern_symbol_by_mod: HashMap<(ModuleId, SymbolId), usize>,
+    fn_sigs: Vec<FnSig>,
+    fn_by_mod: HashMap<(ModuleId, SymbolId), usize>,
+    item_fn_ids: HashMap<usize, usize>,
+    item_impl_fn_ids: HashMap<(usize, usize), usize>,
+    impl_methods: HashMap<(usize, SymbolId), usize>,
+    enum_impl_methods: HashMap<(usize, SymbolId), usize>,
+    method_receivers: HashMap<usize, MethodReceiver>,
+    current_impl_target: Option<ImplTarget>,
+    call_targets: HashMap<ExprId, usize>,
+    consts_by_mod: HashMap<(ModuleId, SymbolId), (Ty, u128)>,
+    const_decls_by_mod: HashMap<(ModuleId, SymbolId), usize>,
+    const_exported: HashMap<(ModuleId, SymbolId), bool>,
+    const_visiting: HashSet<(ModuleId, SymbolId)>,
+    type_alias_decls: HashMap<(ModuleId, SymbolId), (TypeId, Span)>,
+    type_alias_exported: HashMap<(ModuleId, SymbolId), bool>,
+    type_aliases: HashMap<(ModuleId, SymbolId), Ty>,
+    type_alias_visiting: HashSet<(ModuleId, SymbolId)>,
+    struct_layout_visiting: HashSet<usize>,
+    // Generic templates & monomorphization state
+    generic_structs: HashMap<(ModuleId, SymbolId), usize>,
+    generic_enums: HashMap<(ModuleId, SymbolId), usize>,
+    generic_type_aliases: HashMap<(ModuleId, SymbolId), usize>,
+    generic_fns: HashMap<(ModuleId, SymbolId), usize>,
+    generic_impls: HashMap<(ModuleId, SymbolId), Vec<usize>>,
+    mono_structs: HashMap<(usize, Vec<MonoArg>), usize>,
+    mono_enums: HashMap<(usize, Vec<MonoArg>), usize>,
+    mono_fns: HashMap<(usize, Vec<MonoArg>), usize>,
+    mono_methods: HashMap<(usize, usize, Vec<MonoArg>), usize>,
+    mono_struct_origin: HashMap<usize, (usize, Vec<MonoArg>)>,
+    mono_enum_origin: HashMap<usize, (usize, Vec<MonoArg>)>,
+    active_type_params: HashMap<SymbolId, Ty>,
+    active_const_params: HashMap<SymbolId, u64>,
+    pending_mono_fns: Vec<PendingMonoFn>,
+    mono_depth: usize,
+    fn_uses_fp: HashSet<usize>,
+    entry_fn: Option<usize>,
+    expr_types: Vec<Ty>,
+    expr_res: Vec<ExprResolution>,
+    expr_volatile: Vec<bool>,
+    assign_targets: HashMap<StmtId, AssignTarget>,
+    match_stmts: HashMap<StmtId, ResolvedMatch>,
+    match_exprs: HashMap<ExprId, ResolvedMatch>,
+    for_range_tys: HashMap<StmtId, Ty>,
+    resolved_asms: HashMap<StmtId, ResolvedAsm>,
+    static_reads: HashMap<usize, HashSet<usize>>,
+    static_writes: HashMap<usize, HashSet<usize>>,
+    fn_static_accesses: HashMap<usize, Vec<StaticAccess>>,
+    call_edges_crit: HashMap<usize, Vec<(usize, bool, Span)>>,
+    critical_ptr_escapes: Vec<(usize, Span)>,
+    call_graph: HashMap<usize, Vec<(usize, Span)>>,
+    fn_reads_volatile: HashMap<usize, bool>,
+    wait_checks: Vec<(ExprId, Span)>,
+    scopes: Vec<HashMap<SymbolId, VarInfo>>,
+    current_mod: ModuleId,
+    current_fn: Option<usize>,
+    current_ret_ty: Ty,
+    loop_depth: usize,
+    critical_depth: usize,
+    defer_depth: usize,
+}
+
+impl OwnedChecker {
+    fn new(ptr_bits: u8, has_fpu: bool, orig_item_count: usize, expr_count: usize) -> Self {
+        Self {
+            ptr_bits,
+            has_fpu,
+            orig_item_count,
+            mmio_blocks: Vec::new(),
+            mmio_by_mod: HashMap::new(),
+            structs: Vec::new(),
+            struct_by_mod: HashMap::new(),
+            enums: Vec::new(),
+            enum_by_mod: HashMap::new(),
+            statics: Vec::new(),
+            static_by_mod: HashMap::new(),
+            extern_symbols: Vec::new(),
+            extern_symbol_by_mod: HashMap::new(),
+            fn_sigs: Vec::new(),
+            fn_by_mod: HashMap::new(),
+            item_fn_ids: HashMap::new(),
+            item_impl_fn_ids: HashMap::new(),
+            impl_methods: HashMap::new(),
+            enum_impl_methods: HashMap::new(),
+            method_receivers: HashMap::new(),
+            current_impl_target: None,
+            call_targets: HashMap::new(),
+            consts_by_mod: HashMap::new(),
+            const_decls_by_mod: HashMap::new(),
+            const_exported: HashMap::new(),
+            const_visiting: HashSet::new(),
+            type_alias_decls: HashMap::new(),
+            type_alias_exported: HashMap::new(),
+            type_aliases: HashMap::new(),
+            type_alias_visiting: HashSet::new(),
+            struct_layout_visiting: HashSet::new(),
+            generic_structs: HashMap::new(),
+            generic_enums: HashMap::new(),
+            generic_type_aliases: HashMap::new(),
+            generic_fns: HashMap::new(),
+            generic_impls: HashMap::new(),
+            mono_structs: HashMap::new(),
+            mono_enums: HashMap::new(),
+            mono_fns: HashMap::new(),
+            mono_methods: HashMap::new(),
+            mono_struct_origin: HashMap::new(),
+            mono_enum_origin: HashMap::new(),
+            active_type_params: HashMap::new(),
+            active_const_params: HashMap::new(),
+            pending_mono_fns: Vec::new(),
+            mono_depth: 0,
+            fn_uses_fp: HashSet::new(),
+            entry_fn: None,
+            expr_types: vec![Ty::Error; expr_count],
+            expr_res: vec![ExprResolution::None; expr_count],
+            expr_volatile: vec![false; expr_count],
+            assign_targets: HashMap::new(),
+            match_stmts: HashMap::new(),
+            match_exprs: HashMap::new(),
+            for_range_tys: HashMap::new(),
+            resolved_asms: HashMap::new(),
+            static_reads: HashMap::new(),
+            static_writes: HashMap::new(),
+            fn_static_accesses: HashMap::new(),
+            call_edges_crit: HashMap::new(),
+            critical_ptr_escapes: Vec::new(),
+            call_graph: HashMap::new(),
+            fn_reads_volatile: HashMap::new(),
+            wait_checks: Vec::new(),
+            scopes: Vec::new(),
+            current_mod: ModuleId(0),
+            current_fn: None,
+            current_ret_ty: Ty::Unit,
+            loop_depth: 0,
+            critical_depth: 0,
+            defer_depth: 0,
+        }
+    }
+
+    fn bind<'a>(
+        self,
+        ast: &'a Ast,
+        interner: &'a Interner,
+        builtin_linker_symbols: Option<&'a [&'a str]>,
+        diags: &'a mut Diagnostics,
+    ) -> Checker<'a> {
+        Checker {
+            ast,
+            interner,
+            ptr_bits: self.ptr_bits,
+            has_fpu: self.has_fpu,
+            orig_item_count: self.orig_item_count,
+            builtin_linker_symbols,
+            diags,
+            mmio_blocks: self.mmio_blocks,
+            mmio_by_mod: self.mmio_by_mod,
+            structs: self.structs,
+            struct_by_mod: self.struct_by_mod,
+            enums: self.enums,
+            enum_by_mod: self.enum_by_mod,
+            statics: self.statics,
+            static_by_mod: self.static_by_mod,
+            extern_symbols: self.extern_symbols,
+            extern_symbol_by_mod: self.extern_symbol_by_mod,
+            fn_sigs: self.fn_sigs,
+            fn_by_mod: self.fn_by_mod,
+            item_fn_ids: self.item_fn_ids,
+            item_impl_fn_ids: self.item_impl_fn_ids,
+            impl_methods: self.impl_methods,
+            enum_impl_methods: self.enum_impl_methods,
+            method_receivers: self.method_receivers,
+            current_impl_target: self.current_impl_target,
+            call_targets: self.call_targets,
+            consts_by_mod: self.consts_by_mod,
+            const_decls_by_mod: self.const_decls_by_mod,
+            const_exported: self.const_exported,
+            const_visiting: self.const_visiting,
+            type_alias_decls: self.type_alias_decls,
+            type_alias_exported: self.type_alias_exported,
+            type_aliases: self.type_aliases,
+            type_alias_visiting: self.type_alias_visiting,
+            struct_layout_visiting: self.struct_layout_visiting,
+            generic_structs: self.generic_structs,
+            generic_enums: self.generic_enums,
+            generic_type_aliases: self.generic_type_aliases,
+            generic_fns: self.generic_fns,
+            generic_impls: self.generic_impls,
+            mono_structs: self.mono_structs,
+            mono_enums: self.mono_enums,
+            mono_fns: self.mono_fns,
+            mono_methods: self.mono_methods,
+            mono_struct_origin: self.mono_struct_origin,
+            mono_enum_origin: self.mono_enum_origin,
+            active_type_params: self.active_type_params,
+            active_const_params: self.active_const_params,
+            pending_mono_fns: self.pending_mono_fns,
+            mono_depth: self.mono_depth,
+            fn_uses_fp: self.fn_uses_fp,
+            entry_fn: self.entry_fn,
+            expr_types: self.expr_types,
+            expr_res: self.expr_res,
+            expr_volatile: self.expr_volatile,
+            assign_targets: self.assign_targets,
+            match_stmts: self.match_stmts,
+            match_exprs: self.match_exprs,
+            for_range_tys: self.for_range_tys,
+            resolved_asms: self.resolved_asms,
+            static_reads: self.static_reads,
+            static_writes: self.static_writes,
+            fn_static_accesses: self.fn_static_accesses,
+            call_edges_crit: self.call_edges_crit,
+            critical_ptr_escapes: self.critical_ptr_escapes,
+            call_graph: self.call_graph,
+            fn_reads_volatile: self.fn_reads_volatile,
+            wait_checks: self.wait_checks,
+            scopes: self.scopes,
+            current_mod: self.current_mod,
+            current_fn: self.current_fn,
+            current_ret_ty: self.current_ret_ty,
+            loop_depth: self.loop_depth,
+            critical_depth: self.critical_depth,
+            defer_depth: self.defer_depth,
+        }
+    }
+}
+
 struct Checker<'a> {
     ast: &'a Ast,
     interner: &'a Interner,
     ptr_bits: u8,
     has_fpu: bool,
+    orig_item_count: usize,
     builtin_linker_symbols: Option<&'a [&'a str]>,
     diags: &'a mut Diagnostics,
     mmio_blocks: Vec<ResolvedMmio>,
@@ -815,8 +1082,9 @@ struct Checker<'a> {
     item_fn_ids: HashMap<usize, usize>,
     item_impl_fn_ids: HashMap<(usize, usize), usize>,
     impl_methods: HashMap<(usize, SymbolId), usize>,
+    enum_impl_methods: HashMap<(usize, SymbolId), usize>,
     method_receivers: HashMap<usize, MethodReceiver>,
-    current_impl_struct: Option<usize>,
+    current_impl_target: Option<ImplTarget>,
     call_targets: HashMap<ExprId, usize>,
     consts_by_mod: HashMap<(ModuleId, SymbolId), (Ty, u128)>,
     const_decls_by_mod: HashMap<(ModuleId, SymbolId), usize>,
@@ -827,6 +1095,22 @@ struct Checker<'a> {
     type_aliases: HashMap<(ModuleId, SymbolId), Ty>,
     type_alias_visiting: HashSet<(ModuleId, SymbolId)>,
     struct_layout_visiting: HashSet<usize>,
+    generic_structs: HashMap<(ModuleId, SymbolId), usize>,
+    generic_enums: HashMap<(ModuleId, SymbolId), usize>,
+    generic_type_aliases: HashMap<(ModuleId, SymbolId), usize>,
+    generic_fns: HashMap<(ModuleId, SymbolId), usize>,
+    generic_impls: HashMap<(ModuleId, SymbolId), Vec<usize>>,
+    mono_structs: HashMap<(usize, Vec<MonoArg>), usize>,
+    mono_enums: HashMap<(usize, Vec<MonoArg>), usize>,
+    mono_fns: HashMap<(usize, Vec<MonoArg>), usize>,
+    mono_methods: HashMap<(usize, usize, Vec<MonoArg>), usize>,
+    mono_struct_origin: HashMap<usize, (usize, Vec<MonoArg>)>,
+    mono_enum_origin: HashMap<usize, (usize, Vec<MonoArg>)>,
+    active_type_params: HashMap<SymbolId, Ty>,
+    active_const_params: HashMap<SymbolId, u64>,
+    pending_mono_fns: Vec<PendingMonoFn>,
+    mono_depth: usize,
+    fn_uses_fp: HashSet<usize>,
     entry_fn: Option<usize>,
     expr_types: Vec<Ty>,
     expr_res: Vec<ExprResolution>,
@@ -854,6 +1138,81 @@ struct Checker<'a> {
 }
 
 impl<'a> Checker<'a> {
+    fn unbind(self) -> OwnedChecker {
+        OwnedChecker {
+            ptr_bits: self.ptr_bits,
+            has_fpu: self.has_fpu,
+            orig_item_count: self.orig_item_count,
+            mmio_blocks: self.mmio_blocks,
+            mmio_by_mod: self.mmio_by_mod,
+            structs: self.structs,
+            struct_by_mod: self.struct_by_mod,
+            enums: self.enums,
+            enum_by_mod: self.enum_by_mod,
+            statics: self.statics,
+            static_by_mod: self.static_by_mod,
+            extern_symbols: self.extern_symbols,
+            extern_symbol_by_mod: self.extern_symbol_by_mod,
+            fn_sigs: self.fn_sigs,
+            fn_by_mod: self.fn_by_mod,
+            item_fn_ids: self.item_fn_ids,
+            item_impl_fn_ids: self.item_impl_fn_ids,
+            impl_methods: self.impl_methods,
+            enum_impl_methods: self.enum_impl_methods,
+            method_receivers: self.method_receivers,
+            current_impl_target: self.current_impl_target,
+            call_targets: self.call_targets,
+            consts_by_mod: self.consts_by_mod,
+            const_decls_by_mod: self.const_decls_by_mod,
+            const_exported: self.const_exported,
+            const_visiting: self.const_visiting,
+            type_alias_decls: self.type_alias_decls,
+            type_alias_exported: self.type_alias_exported,
+            type_aliases: self.type_aliases,
+            type_alias_visiting: self.type_alias_visiting,
+            struct_layout_visiting: self.struct_layout_visiting,
+            generic_structs: self.generic_structs,
+            generic_enums: self.generic_enums,
+            generic_type_aliases: self.generic_type_aliases,
+            generic_fns: self.generic_fns,
+            generic_impls: self.generic_impls,
+            mono_structs: self.mono_structs,
+            mono_enums: self.mono_enums,
+            mono_fns: self.mono_fns,
+            mono_methods: self.mono_methods,
+            mono_struct_origin: self.mono_struct_origin,
+            mono_enum_origin: self.mono_enum_origin,
+            active_type_params: self.active_type_params,
+            active_const_params: self.active_const_params,
+            pending_mono_fns: self.pending_mono_fns,
+            mono_depth: self.mono_depth,
+            fn_uses_fp: self.fn_uses_fp,
+            entry_fn: self.entry_fn,
+            expr_types: self.expr_types,
+            expr_res: self.expr_res,
+            expr_volatile: self.expr_volatile,
+            assign_targets: self.assign_targets,
+            match_stmts: self.match_stmts,
+            match_exprs: self.match_exprs,
+            for_range_tys: self.for_range_tys,
+            resolved_asms: self.resolved_asms,
+            static_reads: self.static_reads,
+            static_writes: self.static_writes,
+            fn_static_accesses: self.fn_static_accesses,
+            call_edges_crit: self.call_edges_crit,
+            critical_ptr_escapes: self.critical_ptr_escapes,
+            call_graph: self.call_graph,
+            fn_reads_volatile: self.fn_reads_volatile,
+            wait_checks: self.wait_checks,
+            scopes: self.scopes,
+            current_mod: self.current_mod,
+            current_fn: self.current_fn,
+            current_ret_ty: self.current_ret_ty,
+            loop_depth: self.loop_depth,
+            critical_depth: self.critical_depth,
+            defer_depth: self.defer_depth,
+        }
+    }
     fn item_mod(&self, idx: usize) -> ModuleId {
         self.ast
             .item_modules
@@ -1006,28 +1365,6 @@ impl<'a> Checker<'a> {
                     ),
                 )
                 .with_note("construct it through an 'export fn' constructor method in its defining module"),
-            );
-        }
-    }
-
-    fn check_method_vis(&mut self, struct_idx: usize, fn_id: usize, span: Span) {
-        let sig = &self.fn_sigs[fn_id];
-        if sig.module != self.current_mod && !sig.exported {
-            let mname = self.interner.resolve(sig.name).to_owned();
-            let sname = self
-                .interner
-                .resolve(self.structs[struct_idx].name)
-                .to_owned();
-            let mod_name = self.module_display(sig.module).to_owned();
-            self.diags.push(
-                Diagnostic::error(
-                    "E0085",
-                    span,
-                    format!(
-                        "method '{mname}' of struct '{sname}' is private to module '{mod_name}'"
-                    ),
-                )
-                .with_note("add 'export' to the method to call it across modules"),
             );
         }
     }
@@ -1479,80 +1816,27 @@ impl<'a> Checker<'a> {
                         || self.enum_by_mod.contains_key(&(m, s.name))
                         || self.mmio_by_mod.contains_key(&(m, s.name))
                         || self.type_alias_decls.contains_key(&(m, s.name))
+                        || self.generic_structs.contains_key(&(m, s.name))
+                        || self.generic_enums.contains_key(&(m, s.name))
+                        || self.generic_type_aliases.contains_key(&(m, s.name))
                     {
                         self.diags.error(
                             "E0033",
                             s.name_span,
                             format!("duplicate type '{}'", self.interner.resolve(s.name)),
                         );
+                    } else if !s.generic_params.is_empty() {
+                        self.generic_structs.insert((m, s.name), item_idx);
                     } else {
                         let idx = self.structs.len();
-                        let mut packed = false;
-                        let mut transparent = false;
-                        let mut has_big_endian = false;
-                        let mut has_little_endian = false;
-                        let mut forced_align: Option<u64> = None;
-                        let mut bitfield_width: Option<RegWidth> = None;
-                        for a in &s.attrs {
-                            match a.kind {
-                                AttrKind::Packed => packed = true,
-                                AttrKind::Transparent => transparent = true,
-                                AttrKind::BigEndian => has_big_endian = true,
-                                AttrKind::LittleEndian => has_little_endian = true,
-                                AttrKind::Align(al) => {
-                                    forced_align =
-                                        Some(forced_align.map_or(al, |prev| prev.max(al)));
-                                }
-                                AttrKind::Bitfield(w) => {
-                                    bitfield_width = Some(w);
-                                }
-                                _ => {
-                                    self.diags.error(
-                                        "E0014",
-                                        a.span,
-                                        "only '@packed', '@transparent', '@big_endian', '@little_endian', '@align(N)', and '@bitfield(T)' are supported on 'struct' declarations",
-                                    );
-                                }
-                            }
-                        }
-                        if has_big_endian && has_little_endian {
-                            self.diags.error(
-                                "E0014",
-                                s.name_span,
-                                "'@big_endian' and '@little_endian' cannot be combined on the same struct",
-                            );
-                        }
-                        let endian = if has_big_endian {
-                            Some(Endianness::Big)
-                        } else if has_little_endian {
-                            Some(Endianness::Little)
-                        } else {
-                            None
-                        };
-                        if packed && forced_align.is_some_and(|a| a > 1) {
-                            self.diags.error(
-                                "E0014",
-                                s.name_span,
-                                "'@packed' cannot be combined with '@align(N)' where N > 1",
-                            );
-                        }
-                        if transparent
-                            && (packed
-                                || forced_align.is_some()
-                                || bitfield_width.is_some()
-                                || endian.is_some())
-                        {
-                            self.diags.error(
-                                "E0014",
-                                s.name_span,
-                                "'@transparent' cannot be combined with '@packed', '@align(N)', '@bitfield(T)', '@big_endian', or '@little_endian'",
-                            );
-                        }
+                        let (packed, transparent, endian, forced_align, bitfield_width) =
+                            self.parse_struct_header_attrs(s);
                         self.struct_by_mod.insert((m, s.name), idx);
                         self.structs.push(ResolvedStruct {
                             module: m,
                             exported: s.exported,
                             name: s.name,
+                            mono_name: None,
                             packed,
                             transparent,
                             endian,
@@ -1572,12 +1856,17 @@ impl<'a> Checker<'a> {
                         || self.enum_by_mod.contains_key(&(m, e.name))
                         || self.mmio_by_mod.contains_key(&(m, e.name))
                         || self.type_alias_decls.contains_key(&(m, e.name))
+                        || self.generic_structs.contains_key(&(m, e.name))
+                        || self.generic_enums.contains_key(&(m, e.name))
+                        || self.generic_type_aliases.contains_key(&(m, e.name))
                     {
                         self.diags.error(
                             "E0033",
                             e.name_span,
                             format!("duplicate type '{}'", self.interner.resolve(e.name)),
                         );
+                    } else if !e.generic_params.is_empty() {
+                        self.generic_enums.insert((m, e.name), item_idx);
                     } else {
                         let idx = self.enums.len();
                         self.enum_by_mod.insert((m, e.name), idx);
@@ -1585,6 +1874,7 @@ impl<'a> Checker<'a> {
                             module: m,
                             exported: e.exported,
                             name: e.name,
+                            mono_name: None,
                             backing_ty: Ty::U8,
                             is_tagged: false,
                             payload_size: 0,
@@ -1599,12 +1889,17 @@ impl<'a> Checker<'a> {
                         || self.enum_by_mod.contains_key(&(m, ta.name))
                         || self.mmio_by_mod.contains_key(&(m, ta.name))
                         || self.type_alias_decls.contains_key(&(m, ta.name))
+                        || self.generic_structs.contains_key(&(m, ta.name))
+                        || self.generic_enums.contains_key(&(m, ta.name))
+                        || self.generic_type_aliases.contains_key(&(m, ta.name))
                     {
                         self.diags.error(
                             "E0033",
                             ta.name_span,
                             format!("duplicate type '{}'", self.interner.resolve(ta.name)),
                         );
+                    } else if !ta.generic_params.is_empty() {
+                        self.generic_type_aliases.insert((m, ta.name), item_idx);
                     } else {
                         self.type_alias_decls.insert((m, ta.name), (ta.ty, ta.span));
                         self.type_alias_exported.insert((m, ta.name), ta.exported);
@@ -1615,6 +1910,9 @@ impl<'a> Checker<'a> {
                         || self.struct_by_mod.contains_key(&(m, mm.name))
                         || self.enum_by_mod.contains_key(&(m, mm.name))
                         || self.type_alias_decls.contains_key(&(m, mm.name))
+                        || self.generic_structs.contains_key(&(m, mm.name))
+                        || self.generic_enums.contains_key(&(m, mm.name))
+                        || self.generic_type_aliases.contains_key(&(m, mm.name))
                     {
                         self.diags.error(
                             "E0100",
@@ -1640,6 +1938,27 @@ impl<'a> Checker<'a> {
                     self.const_decls_by_mod.insert((m, c.name), item_idx);
                     self.const_exported.insert((m, c.name), c.exported);
                 }
+                Item::Fn(f) if !f.generic_params.is_empty() => {
+                    if let std::collections::hash_map::Entry::Vacant(e) =
+                        self.generic_fns.entry((m, f.name))
+                    {
+                        e.insert(item_idx);
+                    } else {
+                        self.diags.error(
+                            "E0030",
+                            f.name_span,
+                            format!("duplicate function '{}'", self.interner.resolve(f.name)),
+                        );
+                    }
+                }
+                Item::Impl(imp)
+                    if !imp.generic_params.is_empty() || !imp.target_args.is_empty() =>
+                {
+                    self.generic_impls
+                        .entry((m, imp.target))
+                        .or_default()
+                        .push(item_idx);
+                }
                 _ => {}
             }
         }
@@ -1649,11 +1968,11 @@ impl<'a> Checker<'a> {
             let m = self.item_mod(item_idx);
             self.current_mod = m;
             match item {
-                Item::TypeAlias(ta) => {
+                Item::TypeAlias(ta) if ta.generic_params.is_empty() => {
                     let _ = self.lookup_type_alias(Some(m), ta.name);
                 }
-                Item::Struct(s) => self.collect_struct(m, s),
-                Item::Enum(e) => self.collect_enum(m, e),
+                Item::Struct(s) if s.generic_params.is_empty() => self.collect_struct(m, s),
+                Item::Enum(e) if e.generic_params.is_empty() => self.collect_enum(m, e),
                 Item::Mmio(mm) => self.collect_mmio(m, mm),
                 _ => {}
             }
@@ -1661,50 +1980,21 @@ impl<'a> Checker<'a> {
 
         // Compute tagged enum payload sizes/alignments now that all struct fields & enum payloads are resolved.
         for idx in 0..self.enums.len() {
-            if self.enums[idx].is_tagged {
-                let payloads: Vec<Ty> =
-                    self.enums[idx].variant_payloads.values().cloned().collect();
-                let mut max_sz = 1u64;
-                let mut max_al = 1u64;
-                for pt in &payloads {
-                    let (sz, al) = self.layout_of(pt, Span::default());
-                    max_sz = max_sz.max(sz);
-                    max_al = max_al.max(al);
-                }
-                self.enums[idx].payload_size = max_sz;
-                self.enums[idx].payload_align = max_al;
-            }
+            self.compute_enum_payload_layout(idx);
         }
 
         // Compute tail padding for `@align(N)` structs now that all struct fields are resolved.
         for idx in 0..self.structs.len() {
-            if !self.structs[idx].packed
-                && let Some(forced) = self.structs[idx].align
-            {
-                let fields: Vec<Ty> = self.structs[idx]
-                    .fields
-                    .iter()
-                    .map(|(_, t)| t.clone())
-                    .collect();
-                let mut offset = 0u64;
-                let mut nat_align = 1u64;
-                for ft in &fields {
-                    let (fs, fa) = self.layout_of(ft, Span::default());
-                    nat_align = nat_align.max(fa);
-                    offset = align_up(offset, fa).saturating_add(fs);
-                }
-                let nat_size = align_up(offset, nat_align);
-                let final_align = nat_align.max(forced);
-                let final_size = align_up(offset, final_align);
-                self.structs[idx].tail_pad = final_size.saturating_sub(nat_size);
-            }
+            self.compute_struct_tail_pad(idx);
         }
 
         // Validate `@transparent`, `@big_endian`, and `@little_endian` field invariants
         // now that all struct fields and enum layouts are resolved.
         for (item_idx, item) in self.ast.items.iter().enumerate() {
             let m = self.item_mod(item_idx);
-            if let Item::Struct(s) = item {
+            if let Item::Struct(s) = item
+                && s.generic_params.is_empty()
+            {
                 self.validate_struct_layout_attrs(m, s);
             }
         }
@@ -1719,8 +2009,10 @@ impl<'a> Checker<'a> {
                         self.collect_const(m, c);
                     }
                 }
-                Item::Fn(f) => self.collect_fn(item_idx, m, f),
-                Item::Impl(imp) => self.collect_impl(item_idx, m, imp),
+                Item::Fn(f) if f.generic_params.is_empty() => self.collect_fn(item_idx, m, f),
+                Item::Impl(imp) if imp.generic_params.is_empty() && imp.target_args.is_empty() => {
+                    self.collect_impl(item_idx, m, imp);
+                }
                 _ => {}
             }
         }
@@ -1778,10 +2070,122 @@ impl<'a> Checker<'a> {
         });
     }
 
+    fn parse_struct_header_attrs(
+        &mut self,
+        s: &StructDecl,
+    ) -> (
+        bool,
+        bool,
+        Option<Endianness>,
+        Option<u64>,
+        Option<RegWidth>,
+    ) {
+        let mut packed = false;
+        let mut transparent = false;
+        let mut has_big_endian = false;
+        let mut has_little_endian = false;
+        let mut forced_align: Option<u64> = None;
+        let mut bitfield_width: Option<RegWidth> = None;
+        for a in &s.attrs {
+            match a.kind {
+                AttrKind::Packed => packed = true,
+                AttrKind::Transparent => transparent = true,
+                AttrKind::BigEndian => has_big_endian = true,
+                AttrKind::LittleEndian => has_little_endian = true,
+                AttrKind::Align(al) => {
+                    forced_align = Some(forced_align.map_or(al, |prev| prev.max(al)));
+                }
+                AttrKind::Bitfield(w) => {
+                    bitfield_width = Some(w);
+                }
+                _ => {
+                    self.diags.error(
+                        "E0014",
+                        a.span,
+                        "only '@packed', '@transparent', '@big_endian', '@little_endian', '@align(N)', and '@bitfield(T)' are supported on 'struct' declarations",
+                    );
+                }
+            }
+        }
+        if has_big_endian && has_little_endian {
+            self.diags.error(
+                "E0014",
+                s.name_span,
+                "'@big_endian' and '@little_endian' cannot be combined on the same struct",
+            );
+        }
+        let endian = if has_big_endian {
+            Some(Endianness::Big)
+        } else if has_little_endian {
+            Some(Endianness::Little)
+        } else {
+            None
+        };
+        if packed && forced_align.is_some_and(|a| a > 1) {
+            self.diags.error(
+                "E0014",
+                s.name_span,
+                "'@packed' cannot be combined with '@align(N)' where N > 1",
+            );
+        }
+        if transparent
+            && (packed || forced_align.is_some() || bitfield_width.is_some() || endian.is_some())
+        {
+            self.diags.error(
+                "E0014",
+                s.name_span,
+                "'@transparent' cannot be combined with '@packed', '@align(N)', '@bitfield(T)', '@big_endian', or '@little_endian'",
+            );
+        }
+        (packed, transparent, endian, forced_align, bitfield_width)
+    }
+
+    fn compute_enum_payload_layout(&mut self, idx: usize) {
+        if self.enums[idx].is_tagged {
+            let payloads: Vec<Ty> = self.enums[idx].variant_payloads.values().cloned().collect();
+            let mut max_sz = 1u64;
+            let mut max_al = 1u64;
+            for pt in &payloads {
+                let (sz, al) = self.layout_of(pt, Span::default());
+                max_sz = max_sz.max(sz);
+                max_al = max_al.max(al);
+            }
+            self.enums[idx].payload_size = max_sz;
+            self.enums[idx].payload_align = max_al;
+        }
+    }
+
+    fn compute_struct_tail_pad(&mut self, idx: usize) {
+        if !self.structs[idx].packed
+            && let Some(forced) = self.structs[idx].align
+        {
+            let fields: Vec<Ty> = self.structs[idx]
+                .fields
+                .iter()
+                .map(|(_, t)| t.clone())
+                .collect();
+            let mut offset = 0u64;
+            let mut nat_align = 1u64;
+            for ft in &fields {
+                let (fs, fa) = self.layout_of(ft, Span::default());
+                nat_align = nat_align.max(fa);
+                offset = align_up(offset, fa).saturating_add(fs);
+            }
+            let nat_size = align_up(offset, nat_align);
+            let final_align = nat_align.max(forced);
+            let final_size = align_up(offset, final_align);
+            self.structs[idx].tail_pad = final_size.saturating_sub(nat_size);
+        }
+    }
+
     fn collect_struct(&mut self, m: ModuleId, s: &StructDecl) {
         let Some(&idx) = self.struct_by_mod.get(&(m, s.name)) else {
             return;
         };
+        self.collect_struct_by_idx(idx, s);
+    }
+
+    fn collect_struct_by_idx(&mut self, idx: usize, s: &StructDecl) {
         if let Some(bw) = self.structs[idx].bitfield_width {
             let width_bits = bw.bits();
             let mut bitfields = HashMap::new();
@@ -1870,6 +2274,10 @@ impl<'a> Checker<'a> {
         let Some(&idx) = self.struct_by_mod.get(&(m, s.name)) else {
             return;
         };
+        self.validate_struct_layout_attrs_by_idx(idx, s);
+    }
+
+    fn validate_struct_layout_attrs_by_idx(&mut self, idx: usize, s: &StructDecl) {
         let transparent = self.structs[idx].transparent;
         let endian = self.structs[idx].endian;
         let is_bitfield = self.structs[idx].bitfield_width.is_some();
@@ -2062,6 +2470,10 @@ impl<'a> Checker<'a> {
         let Some(&idx) = self.enum_by_mod.get(&(m, e.name)) else {
             return;
         };
+        self.collect_enum_by_idx(idx, e);
+    }
+
+    fn collect_enum_by_idx(&mut self, idx: usize, e: &EnumDecl) {
         let is_tagged = e.variants.iter().any(|v| v.payload.is_some());
         let backing_ty = if let Some(bty_id) = e.backing_ty {
             let bty = self.resolve_type(bty_id);
@@ -2128,28 +2540,44 @@ impl<'a> Checker<'a> {
     }
 
     fn collect_impl(&mut self, item_idx: usize, mod_id: ModuleId, imp: &ImplDecl) {
-        let Some(sidx) = self.lookup_struct(Some(mod_id), imp.target) else {
+        let target = if let Some(sidx) = self.lookup_struct(Some(mod_id), imp.target) {
+            ImplTarget::Struct(sidx)
+        } else if let Some(eidx) = self.lookup_enum(Some(mod_id), imp.target) {
+            ImplTarget::Enum(eidx)
+        } else {
             self.diags.error(
                 "E0076",
                 imp.target_span,
                 format!(
-                    "'impl' target '{}' is not a struct defined in this module",
+                    "'impl' target '{}' is not a struct or enum defined in this module",
                     self.interner.resolve(imp.target)
                 ),
             );
             return;
         };
-        let struct_name = self.interner.resolve(self.structs[sidx].name).to_owned();
-        self.current_impl_struct = Some(sidx);
+        let target_name = match target {
+            ImplTarget::Struct(sidx) => self.interner.resolve(self.structs[sidx].name).to_owned(),
+            ImplTarget::Enum(eidx) => self.interner.resolve(self.enums[eidx].name).to_owned(),
+        };
+        let mut has_generic_method = false;
+        self.current_impl_target = Some(target);
         for (m_idx, f) in imp.methods.iter().enumerate() {
-            if self.impl_methods.contains_key(&(sidx, f.name)) {
+            if !f.generic_params.is_empty() {
+                has_generic_method = true;
+                continue;
+            }
+            let dup = match target {
+                ImplTarget::Struct(sidx) => self.impl_methods.contains_key(&(sidx, f.name)),
+                ImplTarget::Enum(eidx) => self.enum_impl_methods.contains_key(&(eidx, f.name)),
+            };
+            if dup {
                 self.diags.error(
                     "E0030",
                     f.name_span,
                     format!(
                         "duplicate method '{}' in 'impl {}'",
                         self.interner.resolve(f.name),
-                        struct_name
+                        target_name
                     ),
                 );
                 continue;
@@ -2159,11 +2587,16 @@ impl<'a> Checker<'a> {
             let mut meta = FnEffects::default();
             for attr in &f.attrs {
                 match &attr.kind {
-                    AttrKind::NoFp => meta.effects.no_fp = true,
+                    AttrKind::NoFp => {
+                        meta.effects.no_fp = true;
+                        meta.explicit_no_fp = true;
+                    }
                     AttrKind::IrqSafe => {
                         meta.effects.irq_safe = true;
                         meta.effects.no_fp = true;
                         meta.effects.no_alloc = true;
+                        meta.explicit_irq_safe = true;
+                        meta.explicit_no_fp = true;
                     }
                     AttrKind::NoAlloc => meta.effects.no_alloc = true,
                     AttrKind::NoMangle => meta.is_no_mangle = true,
@@ -2229,11 +2662,18 @@ impl<'a> Checker<'a> {
             let link_name = if meta.is_no_mangle {
                 raw_name.to_owned()
             } else if mod_id == ModuleId(0) {
-                format!("{struct_name}__{raw_name}")
+                format!("{target_name}__{raw_name}")
             } else {
-                format!("m{}__{struct_name}__{raw_name}", mod_id.0)
+                format!("m{}__{target_name}__{raw_name}", mod_id.0)
             };
-            self.impl_methods.insert((sidx, f.name), fn_id);
+            match target {
+                ImplTarget::Struct(sidx) => {
+                    self.impl_methods.insert((sidx, f.name), fn_id);
+                }
+                ImplTarget::Enum(eidx) => {
+                    self.enum_impl_methods.insert((eidx, f.name), fn_id);
+                }
+            }
             self.item_impl_fn_ids.insert((item_idx, m_idx), fn_id);
             self.method_receivers.insert(fn_id, receiver);
             self.fn_sigs.push(FnSig {
@@ -2248,7 +2688,13 @@ impl<'a> Checker<'a> {
                 span: f.span,
             });
         }
-        self.current_impl_struct = None;
+        if has_generic_method {
+            self.generic_impls
+                .entry((mod_id, imp.target))
+                .or_default()
+                .push(item_idx);
+        }
+        self.current_impl_target = None;
     }
 
     fn collect_mmio(&mut self, mod_id: ModuleId, m: &MmioDecl) {
@@ -2878,7 +3324,9 @@ impl<'a> Checker<'a> {
                 Some((!inner) & mask)
             }
             ExprKind::Ident(sym) => {
-                if emit_diag {
+                if let Some(&v) = self.active_const_params.get(sym) {
+                    Some(v as u128 & mask)
+                } else if emit_diag {
                     self.lookup_const_checked(None, *sym, span).map(|(_, v)| v)
                 } else {
                     self.lookup_const(None, *sym).map(|(_, v)| v)
@@ -3195,6 +3643,7 @@ impl<'a> Checker<'a> {
                     ns,
                     base,
                     base_span,
+                    base_generic_args,
                     member,
                     member_span,
                 } = &node.kind
@@ -3216,8 +3665,33 @@ impl<'a> Checker<'a> {
                         },
                         None => None,
                     };
-                    let Some(found_idx) = self.lookup_enum_checked(target_mod, *base, *base_span)
-                    else {
+                    let found_idx = if !base_generic_args.is_empty() {
+                        let Some(tmpl) =
+                            self.lookup_generic_enum_checked(target_mod, *base, *base_span)
+                        else {
+                            self.diags.error(
+                                "E0074",
+                                *base_span,
+                                format!("unknown enum '{}'", self.interner.resolve(*base)),
+                            );
+                            return None;
+                        };
+                        self.instantiate_enum_from_ast_args(tmpl, base_generic_args, span)?
+                    } else if let Some(idx) = self.lookup_enum(target_mod, *base) {
+                        idx
+                    } else if let Some(tmpl) =
+                        self.lookup_generic_enum_checked(target_mod, *base, *base_span)
+                        && self
+                            .mono_enum_origin
+                            .get(enum_idx)
+                            .is_some_and(|(t, _)| *t == tmpl)
+                    {
+                        *enum_idx
+                    } else if let Some(idx) =
+                        self.lookup_enum_checked(target_mod, *base, *base_span)
+                    {
+                        idx
+                    } else {
                         self.diags.error(
                             "E0074",
                             *base_span,
@@ -3281,6 +3755,7 @@ impl<'a> Checker<'a> {
                     ns,
                     name,
                     name_span,
+                    generic_args,
                     fields,
                 } = &node.kind
                 else {
@@ -3308,8 +3783,32 @@ impl<'a> Checker<'a> {
                     },
                     None => None,
                 };
-                let Some(found_idx) = self.lookup_struct_checked(target_mod, *name, *name_span)
-                else {
+                let found_idx = if !generic_args.is_empty() {
+                    let Some(tmpl) =
+                        self.lookup_generic_struct_checked(target_mod, *name, *name_span)
+                    else {
+                        self.diags.error(
+                            "E0076",
+                            *name_span,
+                            format!("unknown struct '{}'", self.interner.resolve(*name)),
+                        );
+                        return None;
+                    };
+                    self.instantiate_struct_from_ast_args(tmpl, generic_args, span)?
+                } else if let Some(idx) = self.lookup_struct(target_mod, *name) {
+                    idx
+                } else if let Some(tmpl) =
+                    self.lookup_generic_struct_checked(target_mod, *name, *name_span)
+                    && self
+                        .mono_struct_origin
+                        .get(struct_idx)
+                        .is_some_and(|(t, _)| *t == tmpl)
+                {
+                    *struct_idx
+                } else if let Some(idx) = self.lookup_struct_checked(target_mod, *name, *name_span)
+                {
+                    idx
+                } else {
                     self.diags.error(
                         "E0076",
                         *name_span,
@@ -3562,6 +4061,9 @@ impl<'a> Checker<'a> {
                 irq_safe: false,
                 no_alloc: true, // v1 default
             },
+            is_mono_generic: false,
+            explicit_no_fp: false,
+            explicit_irq_safe: false,
         };
 
         for attr in &f.attrs {
@@ -3812,8 +4314,9 @@ impl<'a> Checker<'a> {
                 volatile: *volatile,
                 elem: Box::new(self.resolve_type(*elem)),
             },
-            TypeKind::SelfVal => match self.current_impl_struct {
-                Some(sidx) => Ty::Struct(sidx),
+            TypeKind::SelfVal => match self.current_impl_target {
+                Some(ImplTarget::Struct(sidx)) => Ty::Struct(sidx),
+                Some(ImplTarget::Enum(eidx)) => Ty::Enum(eidx),
                 None => {
                     self.diags.error(
                         "E0031",
@@ -3823,11 +4326,16 @@ impl<'a> Checker<'a> {
                     Ty::Error
                 }
             },
-            TypeKind::SelfRef { mutable } => match self.current_impl_struct {
-                Some(sidx) => Ty::Ptr {
+            TypeKind::SelfRef { mutable } => match self.current_impl_target {
+                Some(ImplTarget::Struct(sidx)) => Ty::Ptr {
                     mutable: *mutable,
                     volatile: false,
                     elem: Box::new(Ty::Struct(sidx)),
+                },
+                Some(ImplTarget::Enum(eidx)) => Ty::Ptr {
+                    mutable: *mutable,
+                    volatile: false,
+                    elem: Box::new(Ty::Enum(eidx)),
                 },
                 None => {
                     self.diags.error(
@@ -3838,6 +4346,31 @@ impl<'a> Checker<'a> {
                     Ty::Error
                 }
             },
+            TypeKind::Generic {
+                ns,
+                name,
+                name_span,
+                args,
+            } => {
+                let target_mod = match ns {
+                    Some((ns_sym, ns_span)) => match self.resolve_ns_alias(*ns_sym) {
+                        Some(m) => Some(m),
+                        None => {
+                            self.diags.error(
+                                "E0081",
+                                *ns_span,
+                                format!(
+                                    "unknown import namespace '{}'",
+                                    self.interner.resolve(*ns_sym)
+                                ),
+                            );
+                            return Ty::Error;
+                        }
+                    },
+                    None => None,
+                };
+                self.resolve_generic_type_ref(target_mod, *name, *name_span, args, node.span)
+            }
             TypeKind::Qualified {
                 ns,
                 ns_span,
@@ -3945,8 +4478,9 @@ impl<'a> Checker<'a> {
                     }
                 }
                 "AtomicUsize" => Ty::Atomic(AtomicKind::Usize),
-                "Self" => match self.current_impl_struct {
-                    Some(sidx) => Ty::Struct(sidx),
+                "Self" => match self.current_impl_target {
+                    Some(ImplTarget::Struct(sidx)) => Ty::Struct(sidx),
+                    Some(ImplTarget::Enum(eidx)) => Ty::Enum(eidx),
                     None => {
                         self.diags.error(
                             "E0031",
@@ -3957,7 +4491,10 @@ impl<'a> Checker<'a> {
                     }
                 },
                 other => {
-                    if let Some(alias_ty) = self.lookup_type_alias(None, *sym) {
+                    if let Some(bound) = self.active_type_params.get(sym).cloned() {
+                        self.check_fp_allowed(&bound, node.span);
+                        bound
+                    } else if let Some(alias_ty) = self.lookup_type_alias(None, *sym) {
                         alias_ty
                     } else if let Some(idx) = self.lookup_struct(None, *sym) {
                         Ty::Struct(idx)
@@ -3976,6 +4513,18 @@ impl<'a> Checker<'a> {
                         } else {
                             Ty::MmioHandle(idx)
                         }
+                    } else if self.lookup_generic_struct(None, *sym).is_some()
+                        || self.lookup_generic_enum(None, *sym).is_some()
+                        || self.lookup_generic_type_alias(None, *sym).is_some()
+                    {
+                        self.diags.error(
+                            "E0039",
+                            node.span,
+                            format!(
+                                "generic type '{other}' requires explicit type/const arguments (e.g. '{other}<...>')"
+                            ),
+                        );
+                        Ty::Error
                     } else if let Some(alias_ty) =
                         self.lookup_type_alias_checked(None, *sym, node.span)
                     {
@@ -4012,16 +4561,1789 @@ impl<'a> Checker<'a> {
                 }
                 Item::Impl(imp) => {
                     let m = self.item_mod(i);
-                    self.current_impl_struct = self.lookup_struct(Some(m), imp.target);
+                    self.current_impl_target = self
+                        .lookup_struct(Some(m), imp.target)
+                        .map(ImplTarget::Struct)
+                        .or_else(|| self.lookup_enum(Some(m), imp.target).map(ImplTarget::Enum));
                     for (m_idx, f) in imp.methods.iter().enumerate() {
                         if let Some(&fn_id) = self.item_impl_fn_ids.get(&(i, m_idx)) {
                             self.check_single_fn(f, fn_id);
                         }
                     }
-                    self.current_impl_struct = None;
+                    self.current_impl_target = None;
                 }
                 _ => continue,
             }
+        }
+    }
+
+    fn check_mono_fn(&mut self, item_idx: usize, task: PendingMonoFn) {
+        let prev_ty = std::mem::take(&mut self.active_type_params);
+        let prev_const = std::mem::take(&mut self.active_const_params);
+        let prev_impl = self.current_impl_target;
+        let prev_mod = self.current_mod;
+
+        for (k, v) in task.type_params {
+            self.active_type_params.insert(k, v);
+        }
+        for (k, v) in task.const_params {
+            self.active_const_params.insert(k, v);
+        }
+        self.current_impl_target = task.impl_target;
+        self.current_mod = task.module;
+
+        if let Item::Fn(f) = &self.ast.items[item_idx] {
+            self.check_single_fn(f, task.fn_id);
+        }
+
+        self.active_type_params = prev_ty;
+        self.active_const_params = prev_const;
+        self.current_impl_target = prev_impl;
+        self.current_mod = prev_mod;
+    }
+
+    fn infer_mono_effects(&mut self) {
+        for fid in 0..self.fn_sigs.len() {
+            let sig = &mut self.fn_sigs[fid];
+            if !sig.meta.is_mono_generic {
+                continue;
+            }
+            let own_fp = self.fn_uses_fp.contains(&fid);
+            if !sig.meta.explicit_no_fp {
+                sig.meta.effects.no_fp = !own_fp;
+            }
+            if !sig.meta.explicit_irq_safe {
+                sig.meta.effects.irq_safe = !own_fp;
+            }
+        }
+        loop {
+            let mut changed = false;
+            for fid in 0..self.fn_sigs.len() {
+                if !self.fn_sigs[fid].meta.is_mono_generic {
+                    continue;
+                }
+                let explicit_no_fp = self.fn_sigs[fid].meta.explicit_no_fp;
+                let explicit_irq_safe = self.fn_sigs[fid].meta.explicit_irq_safe;
+                let Some(callees) = self.call_graph.get(&fid) else {
+                    continue;
+                };
+                let mut drop_no_fp = false;
+                let mut drop_irq_safe = false;
+                for &(callee, _) in callees {
+                    if let Some(csig) = self.fn_sigs.get(callee) {
+                        if !csig.meta.effects.no_fp {
+                            drop_no_fp = true;
+                        }
+                        if !csig.meta.effects.irq_safe {
+                            drop_irq_safe = true;
+                        }
+                    }
+                }
+                if !explicit_no_fp && drop_no_fp && self.fn_sigs[fid].meta.effects.no_fp {
+                    self.fn_sigs[fid].meta.effects.no_fp = false;
+                    changed = true;
+                }
+                if !explicit_irq_safe && drop_irq_safe && self.fn_sigs[fid].meta.effects.irq_safe {
+                    self.fn_sigs[fid].meta.effects.irq_safe = false;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Generic template lookups, monomorphization, and type/const inference
+    // -------------------------------------------------------------------------
+
+    fn lookup_generic_struct(&self, target_mod: Option<ModuleId>, sym: SymbolId) -> Option<usize> {
+        for m in self.candidate_mods(target_mod) {
+            if let Some(&item_idx) = self.generic_structs.get(&(m, sym))
+                && let Item::Struct(s) = &self.ast.items[item_idx]
+                && self.is_visible(m, s.exported)
+            {
+                return Some(item_idx);
+            }
+        }
+        None
+    }
+
+    fn lookup_generic_struct_checked(
+        &mut self,
+        target_mod: Option<ModuleId>,
+        sym: SymbolId,
+        span: Span,
+    ) -> Option<usize> {
+        if let Some(idx) = self.lookup_generic_struct(target_mod, sym) {
+            return Some(idx);
+        }
+        for m in self.candidate_mods(target_mod) {
+            if let Some(&item_idx) = self.generic_structs.get(&(m, sym)) {
+                self.emit_private_item("struct", sym, m, span);
+                return Some(item_idx);
+            }
+        }
+        None
+    }
+
+    fn lookup_generic_enum(&self, target_mod: Option<ModuleId>, sym: SymbolId) -> Option<usize> {
+        for m in self.candidate_mods(target_mod) {
+            if let Some(&item_idx) = self.generic_enums.get(&(m, sym))
+                && let Item::Enum(e) = &self.ast.items[item_idx]
+                && self.is_visible(m, e.exported)
+            {
+                return Some(item_idx);
+            }
+        }
+        None
+    }
+
+    fn lookup_generic_enum_checked(
+        &mut self,
+        target_mod: Option<ModuleId>,
+        sym: SymbolId,
+        span: Span,
+    ) -> Option<usize> {
+        if let Some(idx) = self.lookup_generic_enum(target_mod, sym) {
+            return Some(idx);
+        }
+        for m in self.candidate_mods(target_mod) {
+            if let Some(&item_idx) = self.generic_enums.get(&(m, sym)) {
+                self.emit_private_item("enum", sym, m, span);
+                return Some(item_idx);
+            }
+        }
+        None
+    }
+
+    fn lookup_generic_type_alias(
+        &self,
+        target_mod: Option<ModuleId>,
+        sym: SymbolId,
+    ) -> Option<usize> {
+        for m in self.candidate_mods(target_mod) {
+            if let Some(&item_idx) = self.generic_type_aliases.get(&(m, sym))
+                && let Item::TypeAlias(ta) = &self.ast.items[item_idx]
+                && self.is_visible(m, ta.exported)
+            {
+                return Some(item_idx);
+            }
+        }
+        None
+    }
+
+    fn lookup_generic_type_alias_checked(
+        &mut self,
+        target_mod: Option<ModuleId>,
+        sym: SymbolId,
+        span: Span,
+    ) -> Option<usize> {
+        if let Some(idx) = self.lookup_generic_type_alias(target_mod, sym) {
+            return Some(idx);
+        }
+        for m in self.candidate_mods(target_mod) {
+            if let Some(&item_idx) = self.generic_type_aliases.get(&(m, sym)) {
+                self.emit_private_item("type alias", sym, m, span);
+                return Some(item_idx);
+            }
+        }
+        None
+    }
+
+    fn lookup_generic_fn(&self, target_mod: Option<ModuleId>, sym: SymbolId) -> Option<usize> {
+        for m in self.candidate_mods(target_mod) {
+            if let Some(&item_idx) = self.generic_fns.get(&(m, sym))
+                && let Item::Fn(f) = &self.ast.items[item_idx]
+                && self.is_visible(m, f.exported)
+            {
+                return Some(item_idx);
+            }
+        }
+        None
+    }
+
+    fn lookup_generic_fn_checked(
+        &mut self,
+        target_mod: Option<ModuleId>,
+        sym: SymbolId,
+        span: Span,
+    ) -> Option<usize> {
+        if let Some(idx) = self.lookup_generic_fn(target_mod, sym) {
+            return Some(idx);
+        }
+        for m in self.candidate_mods(target_mod) {
+            if let Some(&item_idx) = self.generic_fns.get(&(m, sym)) {
+                self.emit_private_item("function", sym, m, span);
+                return Some(item_idx);
+            }
+        }
+        None
+    }
+
+    fn mangle_ty(&self, ty: &Ty) -> String {
+        match ty {
+            Ty::U8 => "u8".into(),
+            Ty::U16 => "u16".into(),
+            Ty::U32 => "u32".into(),
+            Ty::U64 => "u64".into(),
+            Ty::Usize => "usize".into(),
+            Ty::I8 => "i8".into(),
+            Ty::I16 => "i16".into(),
+            Ty::I32 => "i32".into(),
+            Ty::I64 => "i64".into(),
+            Ty::Isize => "isize".into(),
+            Ty::F32 => "f32".into(),
+            Ty::F64 => "f64".into(),
+            Ty::Bool => "bool".into(),
+            Ty::Unit => "unit".into(),
+            Ty::Never => "never".into(),
+            Ty::Atomic(ak) => ak.display().into(),
+            Ty::Ptr {
+                mutable,
+                volatile,
+                elem,
+            } => {
+                let m = if *mutable { "m" } else { "c" };
+                let v = if *volatile { "v" } else { "" };
+                format!("p{m}{v}_{}", self.mangle_ty(elem))
+            }
+            Ty::Slice {
+                mutable,
+                volatile,
+                elem,
+            } => {
+                let m = if *mutable { "m" } else { "c" };
+                let v = if *volatile { "v" } else { "" };
+                format!("s{m}{v}_{}", self.mangle_ty(elem))
+            }
+            Ty::Array { elem, len } => format!("a{len}_{}", self.mangle_ty(elem)),
+            Ty::Struct(si) => self.structs[*si]
+                .mono_name
+                .clone()
+                .unwrap_or_else(|| self.interner.resolve(self.structs[*si].name).to_owned()),
+            Ty::Enum(ei) => self.enums[*ei]
+                .mono_name
+                .clone()
+                .unwrap_or_else(|| self.interner.resolve(self.enums[*ei].name).to_owned()),
+            Ty::MmioHandle(bi) => self.interner.resolve(self.mmio_blocks[*bi].name).to_owned(),
+            _ => "err".into(),
+        }
+    }
+
+    fn mangle_mono_name(&self, base: &str, args: &[MonoArg]) -> String {
+        let mut out = base.to_owned();
+        for a in args {
+            out.push_str("__");
+            match a {
+                MonoArg::Ty(t) => out.push_str(&self.mangle_ty(t)),
+                MonoArg::Const(n) => out.push_str(&n.to_string()),
+            }
+        }
+        out
+    }
+
+    fn resolve_generic_args(
+        &mut self,
+        params: &[GenericParam],
+        args: &[GenericArg],
+        owner_name: &str,
+        span: Span,
+    ) -> Option<Vec<MonoArg>> {
+        if params.len() != args.len() {
+            self.diags.error(
+                "E0039",
+                span,
+                format!(
+                    "generic '{}' expects {} argument(s), found {}",
+                    owner_name,
+                    params.len(),
+                    args.len()
+                ),
+            );
+            return None;
+        }
+        let mut resolved = Vec::with_capacity(params.len());
+        for (p, a) in params.iter().zip(args.iter()) {
+            match p.kind {
+                GenericParamKind::Type => match a {
+                    GenericArg::Type(tid) => {
+                        resolved.push(MonoArg::Ty(self.resolve_type(*tid)));
+                    }
+                    GenericArg::Const(eid) => {
+                        self.diags.error(
+                            "E0039",
+                            self.ast.expr(*eid).span,
+                            format!(
+                                "expected type argument for generic parameter '{}', found constant expression",
+                                self.interner.resolve(p.name)
+                            ),
+                        );
+                        resolved.push(MonoArg::Ty(Ty::Error));
+                    }
+                },
+                GenericParamKind::ConstUsize => match a {
+                    GenericArg::Const(eid) => {
+                        if let Some(v) = self.eval_const_int(*eid, &Ty::Usize) {
+                            resolved.push(MonoArg::Const(v as u64));
+                        } else {
+                            self.diags.error(
+                                "E0042",
+                                self.ast.expr(*eid).span,
+                                format!(
+                                    "const generic argument for '{}' must be a compile-time 'usize' constant",
+                                    self.interner.resolve(p.name)
+                                ),
+                            );
+                            resolved.push(MonoArg::Const(0));
+                        }
+                    }
+                    GenericArg::Type(tid) => {
+                        let tnode = self.ast.ty(*tid);
+                        let val_opt = match &tnode.kind {
+                            TypeKind::Named(sym) => {
+                                if let Some(&v) = self.active_const_params.get(sym) {
+                                    Some(v)
+                                } else {
+                                    self.lookup_const_checked(None, *sym, tnode.span)
+                                        .map(|(_, v)| v as u64)
+                                }
+                            }
+                            TypeKind::Qualified {
+                                ns,
+                                ns_span,
+                                name,
+                                name_span,
+                            } => match self.resolve_ns_alias(*ns) {
+                                Some(tm) => self
+                                    .lookup_const_checked(Some(tm), *name, *name_span)
+                                    .map(|(_, v)| v as u64),
+                                None => {
+                                    self.diags.error(
+                                        "E0081",
+                                        *ns_span,
+                                        format!(
+                                            "unknown import namespace '{}'",
+                                            self.interner.resolve(*ns)
+                                        ),
+                                    );
+                                    None
+                                }
+                            },
+                            _ => None,
+                        };
+                        if let Some(v) = val_opt {
+                            resolved.push(MonoArg::Const(v));
+                        } else {
+                            self.diags.error(
+                                "E0039",
+                                tnode.span,
+                                format!(
+                                    "expected 'usize' constant for const generic parameter '{}'",
+                                    self.interner.resolve(p.name)
+                                ),
+                            );
+                            resolved.push(MonoArg::Const(0));
+                        }
+                    }
+                },
+            }
+        }
+        Some(resolved)
+    }
+
+    fn resolve_generic_type_ref(
+        &mut self,
+        target_mod: Option<ModuleId>,
+        name: SymbolId,
+        name_span: Span,
+        args: &[GenericArg],
+        span: Span,
+    ) -> Ty {
+        if let Some(ta_idx) = self.lookup_generic_type_alias(target_mod, name) {
+            return self.instantiate_type_alias(ta_idx, args, span);
+        }
+        if let Some(s_idx) = self.lookup_generic_struct(target_mod, name) {
+            return self
+                .instantiate_struct_from_ast_args(s_idx, args, span)
+                .map(Ty::Struct)
+                .unwrap_or(Ty::Error);
+        }
+        if let Some(e_idx) = self.lookup_generic_enum(target_mod, name) {
+            return self
+                .instantiate_enum_from_ast_args(e_idx, args, span)
+                .map(Ty::Enum)
+                .unwrap_or(Ty::Error);
+        }
+        if let Some(ta_idx) = self.lookup_generic_type_alias_checked(target_mod, name, name_span) {
+            return self.instantiate_type_alias(ta_idx, args, span);
+        }
+        if let Some(s_idx) = self.lookup_generic_struct_checked(target_mod, name, name_span) {
+            return self
+                .instantiate_struct_from_ast_args(s_idx, args, span)
+                .map(Ty::Struct)
+                .unwrap_or(Ty::Error);
+        }
+        if let Some(e_idx) = self.lookup_generic_enum_checked(target_mod, name, name_span) {
+            return self
+                .instantiate_enum_from_ast_args(e_idx, args, span)
+                .map(Ty::Enum)
+                .unwrap_or(Ty::Error);
+        }
+        self.diags.error(
+            "E0031",
+            name_span,
+            format!("unknown generic type '{}'", self.interner.resolve(name)),
+        );
+        Ty::Error
+    }
+
+    fn instantiate_type_alias(
+        &mut self,
+        template_idx: usize,
+        args: &[GenericArg],
+        span: Span,
+    ) -> Ty {
+        if self.mono_depth >= 64 {
+            self.diags.error(
+                "E0039",
+                span,
+                "generic instantiation recursion limit exceeded",
+            );
+            return Ty::Error;
+        }
+        let Item::TypeAlias(ta) = &self.ast.items[template_idx] else {
+            return Ty::Error;
+        };
+        let params = ta.generic_params.clone();
+        let ta_ty = ta.ty;
+        let owner = self.interner.resolve(ta.name).to_owned();
+        let Some(mono_args) = self.resolve_generic_args(&params, args, &owner, span) else {
+            return Ty::Error;
+        };
+        let prev_mod = self.current_mod;
+        let prev_ty = std::mem::take(&mut self.active_type_params);
+        let prev_const = std::mem::take(&mut self.active_const_params);
+        self.current_mod = self.item_mod(template_idx);
+        self.mono_depth += 1;
+        for (p, a) in params.iter().zip(mono_args.iter()) {
+            match a {
+                MonoArg::Ty(t) => {
+                    self.active_type_params.insert(p.name, t.clone());
+                }
+                MonoArg::Const(v) => {
+                    self.active_const_params.insert(p.name, *v);
+                }
+            }
+        }
+        let resolved = self.resolve_type(ta_ty);
+        self.mono_depth -= 1;
+        self.active_type_params = prev_ty;
+        self.active_const_params = prev_const;
+        self.current_mod = prev_mod;
+        resolved
+    }
+
+    fn instantiate_struct_from_ast_args(
+        &mut self,
+        template_idx: usize,
+        args: &[GenericArg],
+        span: Span,
+    ) -> Option<usize> {
+        let Item::Struct(s) = &self.ast.items[template_idx] else {
+            return None;
+        };
+        let params = s.generic_params.clone();
+        let owner = self.interner.resolve(s.name).to_owned();
+        let mono_args = self.resolve_generic_args(&params, args, &owner, span)?;
+        Some(self.instantiate_struct(template_idx, mono_args, span))
+    }
+
+    fn instantiate_struct(
+        &mut self,
+        template_idx: usize,
+        mono_args: Vec<MonoArg>,
+        span: Span,
+    ) -> usize {
+        let key = (template_idx, mono_args.clone());
+        if let Some(&idx) = self.mono_structs.get(&key) {
+            return idx;
+        }
+        if self.mono_depth >= 64 {
+            self.diags.error(
+                "E0039",
+                span,
+                "generic instantiation recursion limit exceeded",
+            );
+            return 0;
+        }
+        let Item::Struct(s) = &self.ast.items[template_idx] else {
+            return 0;
+        };
+        let s_clone = s.clone();
+        let mod_id = self.item_mod(template_idx);
+        let base_name = self.interner.resolve(s_clone.name).to_owned();
+        let mangled = self.mangle_mono_name(&base_name, &mono_args);
+        let (packed, transparent, endian, forced_align, bitfield_width) =
+            self.parse_struct_header_attrs(&s_clone);
+
+        let idx = self.structs.len();
+        self.structs.push(ResolvedStruct {
+            module: mod_id,
+            exported: s_clone.exported,
+            name: s_clone.name,
+            mono_name: Some(mangled),
+            packed,
+            transparent,
+            endian,
+            align: forced_align,
+            tail_pad: 0,
+            bitfield_width,
+            bitfields: HashMap::new(),
+            bitfield_exported: HashMap::new(),
+            fields: Vec::new(),
+            field_exported: Vec::new(),
+            field_index: HashMap::new(),
+        });
+        self.mono_structs.insert(key, idx);
+        self.mono_struct_origin
+            .insert(idx, (template_idx, mono_args.clone()));
+
+        let prev_mod = self.current_mod;
+        let prev_ty = std::mem::take(&mut self.active_type_params);
+        let prev_const = std::mem::take(&mut self.active_const_params);
+        self.current_mod = mod_id;
+        self.mono_depth += 1;
+        for (p, a) in s_clone.generic_params.iter().zip(mono_args.iter()) {
+            match a {
+                MonoArg::Ty(t) => {
+                    self.active_type_params.insert(p.name, t.clone());
+                }
+                MonoArg::Const(v) => {
+                    self.active_const_params.insert(p.name, *v);
+                }
+            }
+        }
+
+        self.collect_struct_by_idx(idx, &s_clone);
+        self.compute_struct_tail_pad(idx);
+        self.validate_struct_layout_attrs_by_idx(idx, &s_clone);
+
+        self.mono_depth -= 1;
+        self.active_type_params = prev_ty;
+        self.active_const_params = prev_const;
+        self.current_mod = prev_mod;
+        idx
+    }
+
+    fn instantiate_enum_from_ast_args(
+        &mut self,
+        template_idx: usize,
+        args: &[GenericArg],
+        span: Span,
+    ) -> Option<usize> {
+        let Item::Enum(e) = &self.ast.items[template_idx] else {
+            return None;
+        };
+        let params = e.generic_params.clone();
+        let owner = self.interner.resolve(e.name).to_owned();
+        let mono_args = self.resolve_generic_args(&params, args, &owner, span)?;
+        Some(self.instantiate_enum(template_idx, mono_args, span))
+    }
+
+    fn instantiate_enum(
+        &mut self,
+        template_idx: usize,
+        mono_args: Vec<MonoArg>,
+        span: Span,
+    ) -> usize {
+        let key = (template_idx, mono_args.clone());
+        if let Some(&idx) = self.mono_enums.get(&key) {
+            return idx;
+        }
+        if self.mono_depth >= 64 {
+            self.diags.error(
+                "E0039",
+                span,
+                "generic instantiation recursion limit exceeded",
+            );
+            return 0;
+        }
+        let Item::Enum(e) = &self.ast.items[template_idx] else {
+            return 0;
+        };
+        let e_clone = e.clone();
+        let mod_id = self.item_mod(template_idx);
+        let base_name = self.interner.resolve(e_clone.name).to_owned();
+        let mangled = self.mangle_mono_name(&base_name, &mono_args);
+
+        let idx = self.enums.len();
+        self.enums.push(ResolvedEnum {
+            module: mod_id,
+            exported: e_clone.exported,
+            name: e_clone.name,
+            mono_name: Some(mangled),
+            backing_ty: Ty::U8,
+            is_tagged: false,
+            payload_size: 0,
+            payload_align: 1,
+            variants: HashMap::new(),
+            variant_payloads: HashMap::new(),
+        });
+        self.mono_enums.insert(key, idx);
+        self.mono_enum_origin
+            .insert(idx, (template_idx, mono_args.clone()));
+
+        let prev_mod = self.current_mod;
+        let prev_ty = std::mem::take(&mut self.active_type_params);
+        let prev_const = std::mem::take(&mut self.active_const_params);
+        self.current_mod = mod_id;
+        self.mono_depth += 1;
+        for (p, a) in e_clone.generic_params.iter().zip(mono_args.iter()) {
+            match a {
+                MonoArg::Ty(t) => {
+                    self.active_type_params.insert(p.name, t.clone());
+                }
+                MonoArg::Const(v) => {
+                    self.active_const_params.insert(p.name, *v);
+                }
+            }
+        }
+
+        self.collect_enum_by_idx(idx, &e_clone);
+        self.compute_enum_payload_layout(idx);
+
+        self.mono_depth -= 1;
+        self.active_type_params = prev_ty;
+        self.active_const_params = prev_const;
+        self.current_mod = prev_mod;
+        idx
+    }
+
+    fn instantiate_fn(
+        &mut self,
+        template_idx: usize,
+        mono_args: Vec<MonoArg>,
+        span: Span,
+    ) -> usize {
+        let key = (template_idx, mono_args.clone());
+        if let Some(&fid) = self.mono_fns.get(&key) {
+            return fid;
+        }
+        if self.mono_depth >= 64 {
+            self.diags.error(
+                "E0039",
+                span,
+                "generic instantiation recursion limit exceeded",
+            );
+            return 0;
+        }
+        let Item::Fn(f) = &self.ast.items[template_idx] else {
+            return 0;
+        };
+        let f_clone = f.clone();
+        let mod_id = self.item_mod(template_idx);
+        let raw_name = self.interner.resolve(f_clone.name).to_owned();
+        let mangled = self.mangle_mono_name(&raw_name, &mono_args);
+        let link_name = if mod_id == ModuleId(0) {
+            mangled
+        } else {
+            format!("m{}__{mangled}", mod_id.0)
+        };
+
+        let mut meta = FnEffects {
+            is_mono_generic: true,
+            ..FnEffects::default()
+        };
+        for attr in &f_clone.attrs {
+            match &attr.kind {
+                AttrKind::NoFp => {
+                    meta.effects.no_fp = true;
+                    meta.explicit_no_fp = true;
+                }
+                AttrKind::IrqSafe => {
+                    meta.effects.irq_safe = true;
+                    meta.effects.no_fp = true;
+                    meta.effects.no_alloc = true;
+                    meta.explicit_irq_safe = true;
+                    meta.explicit_no_fp = true;
+                }
+                AttrKind::NoAlloc => meta.effects.no_alloc = true,
+                AttrKind::Allow(AllowRule::Recursion { max_depth }) => {
+                    meta.allow_recursion = true;
+                    if max_depth.is_some() {
+                        meta.recursion_max_depth = *max_depth;
+                    }
+                }
+                AttrKind::Allow(AllowRule::IrqRace) => meta.allow_irq_race = true,
+                AttrKind::Section(s) if !s.is_empty() => meta.section = Some(s.clone()),
+                _ => {
+                    self.diags.error(
+                        "E0014",
+                        attr.span,
+                        "unsupported attribute on generic function",
+                    );
+                }
+            }
+        }
+
+        let prev_mod = self.current_mod;
+        let prev_ty = std::mem::take(&mut self.active_type_params);
+        let prev_const = std::mem::take(&mut self.active_const_params);
+        self.current_mod = mod_id;
+        self.mono_depth += 1;
+        let mut type_params = Vec::new();
+        let mut const_params = Vec::new();
+        for (p, a) in f_clone.generic_params.iter().zip(mono_args.iter()) {
+            match a {
+                MonoArg::Ty(t) => {
+                    self.active_type_params.insert(p.name, t.clone());
+                    type_params.push((p.name, t.clone()));
+                }
+                MonoArg::Const(v) => {
+                    self.active_const_params.insert(p.name, *v);
+                    const_params.push((p.name, *v));
+                }
+            }
+        }
+
+        let mut params = Vec::with_capacity(f_clone.params.len());
+        let mut sig_has_fp = false;
+        for p in &f_clone.params {
+            let p_ty = self.resolve_type(p.ty);
+            if self.ty_contains_float(&p_ty) {
+                sig_has_fp = true;
+                if meta.explicit_no_fp {
+                    self.diags.error(
+                        "E0304",
+                        p.span,
+                        format!(
+                            "floating-point parameter type '{}' is forbidden in '@no_fp' / '@irq_safe' function '{}'",
+                            p_ty.display(),
+                            raw_name
+                        ),
+                    );
+                }
+            }
+            params.push((p.name, p_ty));
+        }
+        let ret_ty = f_clone
+            .ret_ty
+            .map(|id| self.resolve_type(id))
+            .unwrap_or(Ty::Unit);
+        if self.ty_contains_float(&ret_ty) {
+            sig_has_fp = true;
+            if meta.explicit_no_fp {
+                self.diags.error(
+                    "E0304",
+                    f_clone.name_span,
+                    format!(
+                        "floating-point return type '{}' is forbidden in '@no_fp' / '@irq_safe' function '{}'",
+                        ret_ty.display(),
+                        raw_name
+                    ),
+                );
+            }
+        }
+
+        self.mono_depth -= 1;
+        self.active_type_params = prev_ty;
+        self.active_const_params = prev_const;
+        self.current_mod = prev_mod;
+
+        let fn_id = self.fn_sigs.len();
+        if sig_has_fp {
+            self.fn_uses_fp.insert(fn_id);
+        }
+        self.fn_sigs.push(FnSig {
+            id: fn_id,
+            module: mod_id,
+            exported: f_clone.exported,
+            name: f_clone.name,
+            link_name,
+            params,
+            ret_ty,
+            meta,
+            span: f_clone.span,
+        });
+        self.mono_fns.insert(key, fn_id);
+        self.pending_mono_fns.push(PendingMonoFn {
+            template_item_idx: template_idx,
+            method_idx: None,
+            fn_id,
+            module: mod_id,
+            type_params,
+            const_params,
+            impl_target: None,
+        });
+        fn_id
+    }
+
+    fn resolve_or_instantiate_impl_method(
+        &mut self,
+        target: ImplTarget,
+        method: SymbolId,
+        explicit_method_args: &[GenericArg],
+        arg_tys: &[Ty],
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> Option<usize> {
+        // Fast path: non-generic method already registered on this concrete target.
+        if explicit_method_args.is_empty() {
+            let existing = match target {
+                ImplTarget::Struct(si) => self.impl_methods.get(&(si, method)).copied(),
+                ImplTarget::Enum(ei) => self.enum_impl_methods.get(&(ei, method)).copied(),
+            };
+            if let Some(fid) = existing {
+                return Some(fid);
+            }
+        }
+
+        // Look up defining module, base type name, and target generic arguments (if monomorphized).
+        let (decl_mod, target_sym, target_mangled, target_mono_args): (
+            ModuleId,
+            SymbolId,
+            String,
+            Vec<MonoArg>,
+        ) = match target {
+            ImplTarget::Struct(si) => {
+                let st = &self.structs[si];
+                let tname = st
+                    .mono_name
+                    .clone()
+                    .unwrap_or_else(|| self.interner.resolve(st.name).to_owned());
+                let targs = self
+                    .mono_struct_origin
+                    .get(&si)
+                    .map(|(_, a)| a.clone())
+                    .unwrap_or_default();
+                (st.module, st.name, tname, targs)
+            }
+            ImplTarget::Enum(ei) => {
+                let en = &self.enums[ei];
+                let tname = en
+                    .mono_name
+                    .clone()
+                    .unwrap_or_else(|| self.interner.resolve(en.name).to_owned());
+                let targs = self
+                    .mono_enum_origin
+                    .get(&ei)
+                    .map(|(_, a)| a.clone())
+                    .unwrap_or_default();
+                (en.module, en.name, tname, targs)
+            }
+        };
+
+        let impl_indices = self.generic_impls.get(&(decl_mod, target_sym))?.clone();
+        let mut found: Option<(usize, usize)> = None;
+        for imp_idx in impl_indices {
+            if let Item::Impl(imp) = &self.ast.items[imp_idx] {
+                for (m_idx, m) in imp.methods.iter().enumerate() {
+                    if m.name == method {
+                        found = Some((imp_idx, m_idx));
+                        break;
+                    }
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        let (imp_idx, m_idx) = found?;
+        let Item::Impl(imp) = &self.ast.items[imp_idx] else {
+            return None;
+        };
+        let imp_params = imp.generic_params.clone();
+        let f_clone = imp.methods[m_idx].clone();
+        let method_params = f_clone.generic_params.clone();
+
+        // Bind impl generic params positionally from target's concrete mono args.
+        let mut type_params: Vec<(SymbolId, Ty)> = Vec::new();
+        let mut const_params: Vec<(SymbolId, u64)> = Vec::new();
+        let mut combined_args: Vec<MonoArg> = Vec::new();
+        for (p, a) in imp_params.iter().zip(target_mono_args.iter()) {
+            combined_args.push(a.clone());
+            match a {
+                MonoArg::Ty(t) => type_params.push((p.name, t.clone())),
+                MonoArg::Const(v) => const_params.push((p.name, *v)),
+            }
+        }
+
+        // Bind method-level generic params (explicit turbofish or inferred from args/expected).
+        if !method_params.is_empty() {
+            let mname = self.interner.resolve(method).to_owned();
+            let method_mono_args = if !explicit_method_args.is_empty() {
+                self.resolve_generic_args(&method_params, explicit_method_args, &mname, span)?
+            } else {
+                // Skip receiver param when unifying explicit call args
+                let has_recv = f_clone.params.first().is_some_and(|p| {
+                    matches!(
+                        self.ast.ty(p.ty).kind,
+                        TypeKind::SelfVal | TypeKind::SelfRef { .. }
+                    )
+                });
+                let param_slice = if has_recv {
+                    &f_clone.params[1..]
+                } else {
+                    &f_clone.params[..]
+                };
+                self.infer_generic_params_from_call(
+                    &method_params,
+                    param_slice,
+                    f_clone.ret_ty,
+                    arg_tys,
+                    expected,
+                    &mname,
+                    span,
+                )?
+            };
+            for (p, a) in method_params.iter().zip(method_mono_args.iter()) {
+                combined_args.push(a.clone());
+                match a {
+                    MonoArg::Ty(t) => type_params.push((p.name, t.clone())),
+                    MonoArg::Const(v) => const_params.push((p.name, *v)),
+                }
+            }
+        } else if !explicit_method_args.is_empty() {
+            self.diags.error(
+                "E0039",
+                span,
+                format!(
+                    "method '{}' takes no generic arguments",
+                    self.interner.resolve(method)
+                ),
+            );
+            return None;
+        }
+
+        let cache_key = (imp_idx, m_idx, combined_args.clone());
+        if let Some(&fid) = self.mono_methods.get(&cache_key) {
+            return Some(fid);
+        }
+
+        let raw_name = self.interner.resolve(f_clone.name).to_owned();
+        let method_suffix = if method_params.is_empty() {
+            raw_name.clone()
+        } else {
+            let m_only = &combined_args[imp_params.len()..];
+            self.mangle_mono_name(&raw_name, m_only)
+        };
+        let link_name = if decl_mod == ModuleId(0) {
+            format!("{target_mangled}__{method_suffix}")
+        } else {
+            format!("m{}__{target_mangled}__{method_suffix}", decl_mod.0)
+        };
+
+        let mut meta = FnEffects {
+            is_mono_generic: true,
+            ..FnEffects::default()
+        };
+        for attr in &f_clone.attrs {
+            match &attr.kind {
+                AttrKind::NoFp => {
+                    meta.effects.no_fp = true;
+                    meta.explicit_no_fp = true;
+                }
+                AttrKind::IrqSafe => {
+                    meta.effects.irq_safe = true;
+                    meta.effects.no_fp = true;
+                    meta.effects.no_alloc = true;
+                    meta.explicit_irq_safe = true;
+                    meta.explicit_no_fp = true;
+                }
+                AttrKind::NoAlloc => meta.effects.no_alloc = true,
+                AttrKind::Allow(AllowRule::Recursion { max_depth }) => {
+                    meta.allow_recursion = true;
+                    if max_depth.is_some() {
+                        meta.recursion_max_depth = *max_depth;
+                    }
+                }
+                AttrKind::Allow(AllowRule::IrqRace) => meta.allow_irq_race = true,
+                AttrKind::Section(s) if !s.is_empty() => meta.section = Some(s.clone()),
+                _ => {
+                    self.diags
+                        .error("E0014", attr.span, "unsupported attribute on 'impl' method");
+                }
+            }
+        }
+
+        let receiver = if let Some(first) = f_clone.params.first() {
+            match self.ast.ty(first.ty).kind {
+                TypeKind::SelfVal => MethodReceiver::Value,
+                TypeKind::SelfRef { mutable: false } => MethodReceiver::RefConst,
+                TypeKind::SelfRef { mutable: true } => MethodReceiver::RefMut,
+                _ => MethodReceiver::None,
+            }
+        } else {
+            MethodReceiver::None
+        };
+
+        let prev_mod = self.current_mod;
+        let prev_impl = self.current_impl_target;
+        let prev_ty = std::mem::take(&mut self.active_type_params);
+        let prev_const = std::mem::take(&mut self.active_const_params);
+        self.current_mod = decl_mod;
+        self.current_impl_target = Some(target);
+        for (k, v) in &type_params {
+            self.active_type_params.insert(*k, v.clone());
+        }
+        for (k, v) in &const_params {
+            self.active_const_params.insert(*k, *v);
+        }
+
+        let mut params = Vec::with_capacity(f_clone.params.len());
+        let mut sig_has_fp = false;
+        for p in &f_clone.params {
+            let p_ty = self.resolve_type(p.ty);
+            if self.ty_contains_float(&p_ty) {
+                sig_has_fp = true;
+                if meta.explicit_no_fp {
+                    self.diags.error(
+                        "E0304",
+                        p.span,
+                        format!(
+                            "floating-point parameter type '{}' is forbidden in '@no_fp' / '@irq_safe' method '{}'",
+                            p_ty.display(),
+                            raw_name
+                        ),
+                    );
+                }
+            }
+            params.push((p.name, p_ty));
+        }
+        let ret_ty = f_clone
+            .ret_ty
+            .map(|id| self.resolve_type(id))
+            .unwrap_or(Ty::Unit);
+        if self.ty_contains_float(&ret_ty) {
+            sig_has_fp = true;
+            if meta.explicit_no_fp {
+                self.diags.error(
+                    "E0304",
+                    f_clone.name_span,
+                    format!(
+                        "floating-point return type '{}' is forbidden in '@no_fp' / '@irq_safe' method '{}'",
+                        ret_ty.display(),
+                        raw_name
+                    ),
+                );
+            }
+        }
+
+        self.active_type_params = prev_ty;
+        self.active_const_params = prev_const;
+        self.current_impl_target = prev_impl;
+        self.current_mod = prev_mod;
+
+        let fn_id = self.fn_sigs.len();
+        if sig_has_fp {
+            self.fn_uses_fp.insert(fn_id);
+        }
+        self.fn_sigs.push(FnSig {
+            id: fn_id,
+            module: decl_mod,
+            exported: f_clone.exported,
+            name: f_clone.name,
+            link_name,
+            params,
+            ret_ty,
+            meta,
+            span: f_clone.span,
+        });
+        self.method_receivers.insert(fn_id, receiver);
+        self.mono_methods.insert(cache_key, fn_id);
+        if method_params.is_empty() {
+            match target {
+                ImplTarget::Struct(si) => {
+                    self.impl_methods.insert((si, method), fn_id);
+                }
+                ImplTarget::Enum(ei) => {
+                    self.enum_impl_methods.insert((ei, method), fn_id);
+                }
+            }
+        }
+        self.pending_mono_fns.push(PendingMonoFn {
+            template_item_idx: imp_idx,
+            method_idx: Some(m_idx),
+            fn_id,
+            module: decl_mod,
+            type_params,
+            const_params,
+            impl_target: Some(target),
+        });
+        Some(fn_id)
+    }
+
+    fn unify_ast_ty(
+        &self,
+        ast_ty: TypeId,
+        concrete: &Ty,
+        param_map: &HashMap<SymbolId, (usize, GenericParamKind)>,
+        inferred: &mut [Option<MonoArg>],
+    ) {
+        if matches!(concrete, Ty::Error | Ty::IntLit | Ty::FloatLit) {
+            return;
+        }
+        match &self.ast.ty(ast_ty).kind {
+            TypeKind::Named(sym) => {
+                if let Some(&(idx, GenericParamKind::Type)) = param_map.get(sym)
+                    && inferred[idx].is_none()
+                {
+                    inferred[idx] = Some(MonoArg::Ty(concrete.clone()));
+                }
+            }
+            TypeKind::Ptr { elem, .. } => {
+                if let Ty::Ptr { elem: ce, .. } = concrete {
+                    self.unify_ast_ty(*elem, ce, param_map, inferred);
+                }
+            }
+            TypeKind::Slice { elem, .. } => {
+                if let Ty::Slice { elem: ce, .. } = concrete {
+                    self.unify_ast_ty(*elem, ce, param_map, inferred);
+                }
+            }
+            TypeKind::Array { elem, len } => {
+                if let Ty::Array {
+                    elem: ce,
+                    len: clen,
+                } = concrete
+                {
+                    self.unify_ast_ty(*elem, ce, param_map, inferred);
+                    if let ExprKind::Ident(sym) = self.ast.expr(*len).kind
+                        && let Some(&(idx, GenericParamKind::ConstUsize)) = param_map.get(&sym)
+                        && inferred[idx].is_none()
+                    {
+                        inferred[idx] = Some(MonoArg::Const(*clen));
+                    }
+                }
+            }
+            TypeKind::Generic { args, .. } => {
+                let origin_args = match concrete {
+                    Ty::Struct(si) => self.mono_struct_origin.get(si).map(|(_, a)| a.as_slice()),
+                    Ty::Enum(ei) => self.mono_enum_origin.get(ei).map(|(_, a)| a.as_slice()),
+                    _ => None,
+                };
+                if let Some(oargs) = origin_args {
+                    for (ga, oa) in args.iter().zip(oargs.iter()) {
+                        match (ga, oa) {
+                            (GenericArg::Type(tid), MonoArg::Ty(ct)) => {
+                                self.unify_ast_ty(*tid, ct, param_map, inferred);
+                            }
+                            (GenericArg::Type(tid), MonoArg::Const(cv)) => {
+                                if let TypeKind::Named(sym) = self.ast.ty(*tid).kind
+                                    && let Some(&(idx, GenericParamKind::ConstUsize)) =
+                                        param_map.get(&sym)
+                                    && inferred[idx].is_none()
+                                {
+                                    inferred[idx] = Some(MonoArg::Const(*cv));
+                                }
+                            }
+                            (GenericArg::Const(eid), MonoArg::Const(cv)) => {
+                                if let ExprKind::Ident(sym) = self.ast.expr(*eid).kind
+                                    && let Some(&(idx, GenericParamKind::ConstUsize)) =
+                                        param_map.get(&sym)
+                                    && inferred[idx].is_none()
+                                {
+                                    inferred[idx] = Some(MonoArg::Const(*cv));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn infer_generic_params_from_call(
+        &mut self,
+        generic_params: &[GenericParam],
+        formal_params: &[Param],
+        formal_ret: Option<TypeId>,
+        arg_tys: &[Ty],
+        expected: Option<&Ty>,
+        owner_name: &str,
+        span: Span,
+    ) -> Option<Vec<MonoArg>> {
+        let mut param_map: HashMap<SymbolId, (usize, GenericParamKind)> = HashMap::new();
+        for (i, p) in generic_params.iter().enumerate() {
+            param_map.insert(p.name, (i, p.kind));
+        }
+        let mut inferred: Vec<Option<MonoArg>> = vec![None; generic_params.len()];
+        for (fp, aty) in formal_params.iter().zip(arg_tys.iter()) {
+            self.unify_ast_ty(fp.ty, aty, &param_map, &mut inferred);
+        }
+        if let (Some(ret_id), Some(exp)) = (formal_ret, expected) {
+            self.unify_ast_ty(ret_id, exp, &param_map, &mut inferred);
+        }
+        let mut out = Vec::with_capacity(generic_params.len());
+        for (i, slot) in inferred.into_iter().enumerate() {
+            match slot {
+                Some(a) => out.push(a),
+                None => {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0039",
+                            span,
+                            format!(
+                                "cannot infer generic parameter '{}' for '{owner_name}'",
+                                self.interner.resolve(generic_params[i].name)
+                            ),
+                        )
+                        .with_note("specify explicit generic arguments using '::<...>' or add a type annotation"),
+                    );
+                    return None;
+                }
+            }
+        }
+        Some(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_generic_fn_call(
+        &mut self,
+        id: ExprId,
+        template_idx: usize,
+        callee_span: Span,
+        generic_args: &[GenericArg],
+        args: &[ExprId],
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> Ty {
+        let Item::Fn(f) = &self.ast.items[template_idx] else {
+            return Ty::Error;
+        };
+        let gparams = f.generic_params.clone();
+        let fparams = f.params.clone();
+        let fret = f.ret_ty;
+        let fname = self.interner.resolve(f.name).to_owned();
+
+        let mono_args = if !generic_args.is_empty() {
+            match self.resolve_generic_args(&gparams, generic_args, &fname, span) {
+                Some(a) => a,
+                None => {
+                    for a in args {
+                        self.check_expr(*a, None);
+                    }
+                    return Ty::Error;
+                }
+            }
+        } else {
+            let atys: Vec<Ty> = args.iter().map(|&a| self.check_expr(a, None)).collect();
+            match self.infer_generic_params_from_call(
+                &gparams, &fparams, fret, &atys, expected, &fname, span,
+            ) {
+                Some(a) => a,
+                None => return Ty::Error,
+            }
+        };
+
+        let fn_id = self.instantiate_fn(template_idx, mono_args, span);
+        self.check_call_target(id, fn_id, callee_span, args, span)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_path_call_expr(
+        &mut self,
+        id: ExprId,
+        ns: Option<&(SymbolId, Span)>,
+        base: SymbolId,
+        base_span: Span,
+        base_generic_args: &[GenericArg],
+        member: SymbolId,
+        member_span: Span,
+        member_generic_args: &[GenericArg],
+        args: &[ExprId],
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> Ty {
+        let target_mod = match ns {
+            Some((ns_sym, ns_span)) => match self.resolve_ns_alias(*ns_sym) {
+                Some(m) => Some(m),
+                None => {
+                    self.diags.error(
+                        "E0081",
+                        *ns_span,
+                        format!(
+                            "unknown import namespace '{}'",
+                            self.interner.resolve(*ns_sym)
+                        ),
+                    );
+                    for a in args {
+                        self.check_expr(*a, None);
+                    }
+                    return Ty::Error;
+                }
+            },
+            None => None,
+        };
+
+        // Helper closure-style check for tagged enum variant constructor `Enum::Variant(payload)`
+        let resolve_enum_variant_ctor = |this: &mut Self, enum_idx: usize| -> Option<Ty> {
+            let ename = this.enums[enum_idx].name;
+            let &tag = this.enums[enum_idx].variants.get(&member)?;
+            let Some(payload_ty) = this.enums[enum_idx].variant_payloads.get(&member).cloned()
+            else {
+                this.diags.error(
+                    "E0075",
+                    member_span,
+                    format!(
+                        "unit variant '{}::{}' does not take a payload",
+                        this.interner.resolve(ename),
+                        this.interner.resolve(member)
+                    ),
+                );
+                for a in args {
+                    this.check_expr(*a, None);
+                }
+                return Some(Ty::Error);
+            };
+            if args.len() != 1 {
+                this.diags.error(
+                    "E0066",
+                    span,
+                    format!(
+                        "variant '{}::{}' expects 1 payload argument, found {}",
+                        this.interner.resolve(ename),
+                        this.interner.resolve(member),
+                        args.len()
+                    ),
+                );
+                for a in args {
+                    this.check_expr(*a, None);
+                }
+                return Some(Ty::Error);
+            }
+            let aty = this.check_expr(args[0], Some(&payload_ty));
+            this.expect_assignable(&payload_ty, &aty, this.ast.expr(args[0]).span);
+            this.expr_volatile[id.0 as usize] = this.expr_volatile[args[0].0 as usize];
+            this.expr_res[id.0 as usize] = ExprResolution::TaggedEnumInit {
+                enum_idx,
+                tag,
+                payload_ty,
+            };
+            this.expr_types[id.0 as usize] = Ty::Enum(enum_idx);
+            Some(Ty::Enum(enum_idx))
+        };
+
+        // 0. `Self::member(...)` inside an `impl` block
+        if ns.is_none()
+            && base_generic_args.is_empty()
+            && self.interner.resolve(base) == "Self"
+            && let Some(target) = self.current_impl_target
+        {
+            if let ImplTarget::Enum(eidx) = target
+                && self.enums[eidx].variants.contains_key(&member)
+                && let Some(ty) = resolve_enum_variant_ctor(self, eidx)
+            {
+                return ty;
+            }
+            return self.check_assoc_fn_call(
+                id,
+                target,
+                member,
+                member_span,
+                member_generic_args,
+                args,
+                expected,
+                span,
+            );
+        }
+
+        // 1. Concrete enum variant constructor or enum associated function
+        if base_generic_args.is_empty()
+            && let Some(enum_idx) = self.lookup_enum(target_mod, base)
+        {
+            if self.enums[enum_idx].variants.contains_key(&member)
+                && let Some(ty) = resolve_enum_variant_ctor(self, enum_idx)
+            {
+                return ty;
+            }
+            if self.enum_impl_methods.contains_key(&(enum_idx, member))
+                || self.has_generic_impl_method(ImplTarget::Enum(enum_idx), member)
+            {
+                return self.check_assoc_fn_call(
+                    id,
+                    ImplTarget::Enum(enum_idx),
+                    member,
+                    member_span,
+                    member_generic_args,
+                    args,
+                    expected,
+                    span,
+                );
+            }
+            self.diags.error(
+                "E0075",
+                member_span,
+                format!(
+                    "enum '{}' has no variant or associated function '{}'",
+                    self.interner.resolve(self.enums[enum_idx].name),
+                    self.interner.resolve(member)
+                ),
+            );
+            for a in args {
+                self.check_expr(*a, None);
+            }
+            return Ty::Error;
+        }
+
+        // 2. Generic enum variant constructor or generic enum associated function
+        if let Some(enum_tmpl) = self.lookup_generic_enum_checked(target_mod, base, base_span) {
+            let enum_idx_opt = if !base_generic_args.is_empty() {
+                self.instantiate_enum_from_ast_args(enum_tmpl, base_generic_args, span)
+            } else if let Some(Ty::Enum(exp_ei)) = expected
+                && self
+                    .mono_enum_origin
+                    .get(exp_ei)
+                    .is_some_and(|(t, _)| *t == enum_tmpl)
+            {
+                Some(*exp_ei)
+            } else {
+                // Try inferring generic args from variant payload argument
+                let Item::Enum(e) = &self.ast.items[enum_tmpl] else {
+                    return Ty::Error;
+                };
+                let gparams = e.generic_params.clone();
+                let payload_tid = e
+                    .variants
+                    .iter()
+                    .find(|v| v.name == member)
+                    .and_then(|v| v.payload);
+                if let (Some(ptid), Some(&arg0)) = (payload_tid, args.first()) {
+                    let aty = self.check_expr(arg0, None);
+                    let mut pmap = HashMap::new();
+                    for (i, p) in gparams.iter().enumerate() {
+                        pmap.insert(p.name, (i, p.kind));
+                    }
+                    let mut inf = vec![None; gparams.len()];
+                    self.unify_ast_ty(ptid, &aty, &pmap, &mut inf);
+                    if inf.iter().all(Option::is_some) {
+                        let margs: Vec<MonoArg> = inf.into_iter().map(Option::unwrap).collect();
+                        Some(self.instantiate_enum(enum_tmpl, margs, span))
+                    } else {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E0039",
+                                span,
+                                format!(
+                                    "cannot infer generic arguments for '{}::{}'",
+                                    self.interner.resolve(base),
+                                    self.interner.resolve(member)
+                                ),
+                            )
+                            .with_note("specify explicit arguments like 'Result::<u32, Err>::Ok(...)' or add a type annotation"),
+                        );
+                        return Ty::Error;
+                    }
+                } else {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0039",
+                            span,
+                            format!(
+                                "cannot infer generic arguments for '{}::{}'",
+                                self.interner.resolve(base),
+                                self.interner.resolve(member)
+                            ),
+                        )
+                        .with_note("specify explicit generic arguments using '::<...>' or add a type annotation"),
+                    );
+                    for a in args {
+                        self.check_expr(*a, None);
+                    }
+                    return Ty::Error;
+                }
+            };
+            let Some(enum_idx) = enum_idx_opt else {
+                for a in args {
+                    self.check_expr(*a, None);
+                }
+                return Ty::Error;
+            };
+            if self.enums[enum_idx].variants.contains_key(&member)
+                && let Some(ty) = resolve_enum_variant_ctor(self, enum_idx)
+            {
+                return ty;
+            }
+            return self.check_assoc_fn_call(
+                id,
+                ImplTarget::Enum(enum_idx),
+                member,
+                member_span,
+                member_generic_args,
+                args,
+                expected,
+                span,
+            );
+        }
+
+        // 3. Generic struct associated function `Ring::<u8, 64>::new()` or `let r: Ring<u8, 64> = Ring::new()`
+        if let Some(st_tmpl) = self.lookup_generic_struct_checked(target_mod, base, base_span) {
+            let sidx_opt = if !base_generic_args.is_empty() {
+                self.instantiate_struct_from_ast_args(st_tmpl, base_generic_args, span)
+            } else if let Some(Ty::Struct(exp_si)) = expected
+                && self
+                    .mono_struct_origin
+                    .get(exp_si)
+                    .is_some_and(|(t, _)| *t == st_tmpl)
+            {
+                Some(*exp_si)
+            } else {
+                // Try inferring struct's generic args from associated function parameters + args
+                self.infer_generic_struct_from_assoc_call(st_tmpl, member, args, expected, span)
+            };
+            let Some(sidx) = sidx_opt else {
+                for a in args {
+                    self.check_expr(*a, None);
+                }
+                return Ty::Error;
+            };
+            return self.check_assoc_fn_call(
+                id,
+                ImplTarget::Struct(sidx),
+                member,
+                member_span,
+                member_generic_args,
+                args,
+                expected,
+                span,
+            );
+        }
+
+        // 4. Concrete struct associated function (also via type alias)
+        let target_opt = self
+            .lookup_struct(target_mod, base)
+            .map(ImplTarget::Struct)
+            .or_else(|| match self.lookup_type_alias(target_mod, base) {
+                Some(Ty::Struct(si)) => Some(ImplTarget::Struct(si)),
+                Some(Ty::Enum(ei)) => Some(ImplTarget::Enum(ei)),
+                _ => None,
+            })
+            .or_else(|| {
+                self.lookup_struct_checked(target_mod, base, base_span)
+                    .map(ImplTarget::Struct)
+            })
+            .or_else(|| {
+                self.lookup_enum_checked(target_mod, base, base_span)
+                    .map(ImplTarget::Enum)
+            })
+            .or_else(
+                || match self.lookup_type_alias_checked(target_mod, base, base_span) {
+                    Some(Ty::Struct(si)) => Some(ImplTarget::Struct(si)),
+                    Some(Ty::Enum(ei)) => Some(ImplTarget::Enum(ei)),
+                    _ => None,
+                },
+            );
+        if let Some(target) = target_opt {
+            if let ImplTarget::Enum(eidx) = target
+                && self.enums[eidx].variants.contains_key(&member)
+                && let Some(ty) = resolve_enum_variant_ctor(self, eidx)
+            {
+                return ty;
+            }
+            return self.check_assoc_fn_call(
+                id,
+                target,
+                member,
+                member_span,
+                member_generic_args,
+                args,
+                expected,
+                span,
+            );
+        }
+
+        self.diags.error(
+            "E0074",
+            base_span,
+            format!("unknown enum or struct '{}'", self.interner.resolve(base)),
+        );
+        for a in args {
+            self.check_expr(*a, None);
+        }
+        Ty::Error
+    }
+
+    fn has_generic_impl_method(&self, target: ImplTarget, method: SymbolId) -> bool {
+        let (decl_mod, target_sym) = match target {
+            ImplTarget::Struct(si) => (self.structs[si].module, self.structs[si].name),
+            ImplTarget::Enum(ei) => (self.enums[ei].module, self.enums[ei].name),
+        };
+        let Some(indices) = self.generic_impls.get(&(decl_mod, target_sym)) else {
+            return false;
+        };
+        indices.iter().any(|&idx| {
+            matches!(&self.ast.items[idx], Item::Impl(imp) if imp.methods.iter().any(|m| m.name == method))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_assoc_fn_call(
+        &mut self,
+        id: ExprId,
+        target: ImplTarget,
+        member: SymbolId,
+        member_span: Span,
+        member_generic_args: &[GenericArg],
+        args: &[ExprId],
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> Ty {
+        let fn_id_opt = self
+            .resolve_or_instantiate_impl_method(
+                target,
+                member,
+                member_generic_args,
+                &[],
+                expected,
+                member_span,
+            )
+            .or_else(|| {
+                if member_generic_args.is_empty() && !args.is_empty() {
+                    let atys: Vec<Ty> = args.iter().map(|&a| self.check_expr(a, None)).collect();
+                    self.resolve_or_instantiate_impl_method(
+                        target,
+                        member,
+                        member_generic_args,
+                        &atys,
+                        expected,
+                        member_span,
+                    )
+                } else {
+                    None
+                }
+            });
+        if let Some(fn_id) = fn_id_opt {
+            self.check_method_vis_target(target, fn_id, member_span);
+            let rty = self.check_call_target(id, fn_id, member_span, args, span);
+            self.expr_types[id.0 as usize] = rty.clone();
+            return rty;
+        }
+        let tname = match target {
+            ImplTarget::Struct(si) => self.interner.resolve(self.structs[si].name),
+            ImplTarget::Enum(ei) => self.interner.resolve(self.enums[ei].name),
+        };
+        self.diags.error(
+            "E0065",
+            member_span,
+            format!(
+                "type '{tname}' has no associated function '{}'",
+                self.interner.resolve(member)
+            ),
+        );
+        for a in args {
+            self.check_expr(*a, None);
+        }
+        Ty::Error
+    }
+
+    fn infer_generic_struct_from_lit(
+        &mut self,
+        tmpl_idx: usize,
+        fields: &[(SymbolId, Span, ExprId)],
+        span: Span,
+    ) -> Option<usize> {
+        let Item::Struct(s) = &self.ast.items[tmpl_idx] else {
+            return None;
+        };
+        let gparams = s.generic_params.clone();
+        let sfields = s.fields.clone();
+        let sname = self.interner.resolve(s.name).to_owned();
+        let mut pmap: HashMap<SymbolId, (usize, GenericParamKind)> = HashMap::new();
+        for (i, p) in gparams.iter().enumerate() {
+            pmap.insert(p.name, (i, p.kind));
+        }
+        let mut inferred: Vec<Option<MonoArg>> = vec![None; gparams.len()];
+        for &(f_sym, _, f_expr) in fields {
+            if let Some(sf) = sfields.iter().find(|f| f.name == f_sym) {
+                let aty = self.check_expr(f_expr, None);
+                self.unify_ast_ty(sf.ty, &aty, &pmap, &mut inferred);
+            }
+        }
+        if inferred.iter().all(Option::is_some) {
+            let margs: Vec<MonoArg> = inferred.into_iter().map(Option::unwrap).collect();
+            Some(self.instantiate_struct(tmpl_idx, margs, span))
+        } else {
+            self.diags.push(
+                Diagnostic::error(
+                    "E0039",
+                    span,
+                    format!("cannot infer generic arguments for struct '{sname}' literal"),
+                )
+                .with_note("specify explicit generic arguments like 'Pair::<u8, u32> { ... }' or add a type annotation"),
+            );
+            None
+        }
+    }
+
+    fn infer_generic_struct_from_assoc_call(
+        &mut self,
+        tmpl_idx: usize,
+        member: SymbolId,
+        args: &[ExprId],
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> Option<usize> {
+        let Item::Struct(s) = &self.ast.items[tmpl_idx] else {
+            return None;
+        };
+        let mod_id = self.item_mod(tmpl_idx);
+        let sname_sym = s.name;
+        let sname = self.interner.resolve(sname_sym).to_owned();
+        let impl_indices = self.generic_impls.get(&(mod_id, sname_sym))?.clone();
+        for imp_idx in impl_indices {
+            let Item::Impl(imp) = &self.ast.items[imp_idx] else {
+                continue;
+            };
+            let Some(m) = imp.methods.iter().find(|m| m.name == member) else {
+                continue;
+            };
+            let gparams = imp.generic_params.clone();
+            let fparams = m.params.clone();
+            let fret = m.ret_ty;
+            let atys: Vec<Ty> = args.iter().map(|&a| self.check_expr(a, None)).collect();
+            let margs = self.infer_generic_params_from_call(
+                &gparams, &fparams, fret, &atys, expected, &sname, span,
+            )?;
+            return Some(self.instantiate_struct(tmpl_idx, margs, span));
+        }
+        self.diags.push(
+            Diagnostic::error(
+                "E0039",
+                span,
+                format!(
+                    "cannot infer generic arguments for '{sname}::{}'",
+                    self.interner.resolve(member)
+                ),
+            )
+            .with_note(
+                "specify explicit generic arguments using '::<...>' or add a type annotation",
+            ),
+        );
+        None
+    }
+
+    fn check_method_vis_target(&mut self, target: ImplTarget, fn_id: usize, span: Span) {
+        let sig = &self.fn_sigs[fn_id];
+        if sig.module != self.current_mod && !sig.exported {
+            let mname = self.interner.resolve(sig.name).to_owned();
+            let tname = match target {
+                ImplTarget::Struct(si) => self.interner.resolve(self.structs[si].name).to_owned(),
+                ImplTarget::Enum(ei) => self.interner.resolve(self.enums[ei].name).to_owned(),
+            };
+            let mod_name = self.module_display(sig.module).to_owned();
+            self.diags.push(
+                Diagnostic::error(
+                    "E0085",
+                    span,
+                    format!("method '{mname}' of '{tname}' is private to module '{mod_name}'"),
+                )
+                .with_note("add 'export' to the method to call it across modules"),
+            );
         }
     }
 
@@ -4222,6 +6544,9 @@ impl<'a> Checker<'a> {
     fn check_fp_allowed(&mut self, ty: &Ty, span: Span) {
         if !self.ty_contains_float(ty) {
             return;
+        }
+        if let Some(fid) = self.current_fn {
+            self.fn_uses_fp.insert(fid);
         }
         if !self.has_fpu {
             self.diags.push(
@@ -6049,6 +8374,9 @@ impl<'a> Checker<'a> {
                     self.mark_var_used(*sym);
                     self.check_fp_allowed(&ty, span);
                     ty
+                } else if let Some(&cval) = self.active_const_params.get(sym) {
+                    self.expr_res[id.0 as usize] = ExprResolution::ConstInt(cval as u128);
+                    Ty::Usize
                 } else if let Some(sid) = self.lookup_static(None, *sym) {
                     self.record_static_read(sid, span);
                     self.expr_res[id.0 as usize] = ExprResolution::Static(sid);
@@ -6728,9 +9056,13 @@ impl<'a> Checker<'a> {
             ExprKind::Call {
                 callee,
                 callee_span,
+                generic_args,
                 args,
             } => {
-                if self.lookup_fn(None, *callee).is_none() {
+                if generic_args.is_empty()
+                    && self.lookup_fn(None, *callee).is_none()
+                    && self.lookup_generic_fn(None, *callee).is_none()
+                {
                     let cname = self.interner.resolve(*callee);
                     if cname == "assert" {
                         if args.len() != 1 {
@@ -6948,6 +9280,27 @@ impl<'a> Checker<'a> {
                         return Ty::Unit;
                     }
                 }
+                if let Some(g_idx) = self.lookup_generic_fn_checked(None, *callee, *callee_span) {
+                    return self.check_generic_fn_call(
+                        id,
+                        g_idx,
+                        *callee_span,
+                        generic_args,
+                        args,
+                        expected,
+                        span,
+                    );
+                }
+                if !generic_args.is_empty() {
+                    self.diags.error(
+                        "E0039",
+                        *callee_span,
+                        format!(
+                            "function '{}' takes no generic arguments",
+                            self.interner.resolve(*callee)
+                        ),
+                    );
+                }
                 let Some(fn_id) = self.lookup_fn_checked(None, *callee, *callee_span) else {
                     self.diags.error(
                         "E0065",
@@ -6966,9 +9319,33 @@ impl<'a> Checker<'a> {
                 ns_span,
                 callee,
                 callee_span,
+                generic_args,
                 args,
             } => {
                 if let Some(target_mod) = self.resolve_ns_alias(*ns) {
+                    if let Some(g_idx) =
+                        self.lookup_generic_fn_checked(Some(target_mod), *callee, *callee_span)
+                    {
+                        return self.check_generic_fn_call(
+                            id,
+                            g_idx,
+                            *callee_span,
+                            generic_args,
+                            args,
+                            expected,
+                            span,
+                        );
+                    }
+                    if !generic_args.is_empty() {
+                        self.diags.error(
+                            "E0039",
+                            *callee_span,
+                            format!(
+                                "function '{}' takes no generic arguments",
+                                self.interner.resolve(*callee)
+                            ),
+                        );
+                    }
                     let Some(fn_id) =
                         self.lookup_fn_checked(Some(target_mod), *callee, *callee_span)
                     else {
@@ -6990,9 +9367,16 @@ impl<'a> Checker<'a> {
                 } else if let Some(place) = self.resolve_ident_atomic_place(*ns, *ns_span) {
                     self.mark_var_used(*ns);
                     self.check_atomic_method(id, place, *callee, *callee_span, args, span)
-                } else if let Some(ret) =
-                    self.try_check_ident_struct_method(id, *ns, *callee, *callee_span, args, span)
-                {
+                } else if let Some(ret) = self.try_check_ident_struct_method(
+                    id,
+                    *ns,
+                    *callee,
+                    *callee_span,
+                    generic_args,
+                    args,
+                    expected,
+                    span,
+                ) {
                     ret
                 } else {
                     self.diags.error(
@@ -7013,12 +9397,22 @@ impl<'a> Checker<'a> {
                 receiver,
                 method,
                 method_span,
+                generic_args,
                 args,
             } => {
                 if let Some(place) = self.resolve_expr_atomic_place(*receiver) {
                     self.check_atomic_method(id, place, *method, *method_span, args, span)
                 } else {
-                    self.check_expr_struct_method(id, *receiver, *method, *method_span, args, span)
+                    self.check_expr_struct_method(
+                        id,
+                        *receiver,
+                        *method,
+                        *method_span,
+                        generic_args,
+                        args,
+                        expected,
+                        span,
+                    )
                 }
             }
             ExprKind::Unary { op, expr } => {
@@ -7386,6 +9780,7 @@ impl<'a> Checker<'a> {
                 ns,
                 base,
                 base_span,
+                base_generic_args,
                 member,
                 member_span,
             } => {
@@ -7406,7 +9801,55 @@ impl<'a> Checker<'a> {
                     },
                     None => None,
                 };
-                let Some(enum_idx) = self.lookup_enum_checked(target_mod, *base, *base_span) else {
+                let enum_idx = if ns.is_none()
+                    && base_generic_args.is_empty()
+                    && self.interner.resolve(*base) == "Self"
+                {
+                    match self.current_impl_target {
+                        Some(ImplTarget::Enum(ei)) => Some(ei),
+                        _ => None,
+                    }
+                } else if !base_generic_args.is_empty() {
+                    if let Some(tmpl) =
+                        self.lookup_generic_enum_checked(target_mod, *base, *base_span)
+                    {
+                        self.instantiate_enum_from_ast_args(tmpl, base_generic_args, span)
+                    } else {
+                        None
+                    }
+                } else if let Some(idx) = self.lookup_enum(target_mod, *base) {
+                    Some(idx)
+                } else if let Some(tmpl) =
+                    self.lookup_generic_enum_checked(target_mod, *base, *base_span)
+                {
+                    if let Some(Ty::Enum(exp_ei)) = expected
+                        && self
+                            .mono_enum_origin
+                            .get(exp_ei)
+                            .is_some_and(|(t, _)| *t == tmpl)
+                    {
+                        Some(*exp_ei)
+                    } else {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E0039",
+                                span,
+                                format!(
+                                    "cannot infer generic arguments for '{}::{}'",
+                                    self.interner.resolve(*base),
+                                    self.interner.resolve(*member)
+                                ),
+                            )
+                            .with_note(
+                                "specify explicit arguments like 'Option::<u32>::None' or add a type annotation",
+                            ),
+                        );
+                        return Ty::Error;
+                    }
+                } else {
+                    self.lookup_enum_checked(target_mod, *base, *base_span)
+                };
+                let Some(enum_idx) = enum_idx else {
                     self.diags.error(
                         "E0074",
                         *base_span,
@@ -7449,147 +9892,29 @@ impl<'a> Checker<'a> {
                 ns,
                 base,
                 base_span,
+                base_generic_args,
                 member,
                 member_span,
+                member_generic_args,
                 args,
-            } => {
-                let target_mod = match ns {
-                    Some((ns_sym, ns_span)) => match self.resolve_ns_alias(*ns_sym) {
-                        Some(m) => Some(m),
-                        None => {
-                            self.diags.error(
-                                "E0081",
-                                *ns_span,
-                                format!(
-                                    "unknown import namespace '{}'",
-                                    self.interner.resolve(*ns_sym)
-                                ),
-                            );
-                            for a in args {
-                                self.check_expr(*a, None);
-                            }
-                            return Ty::Error;
-                        }
-                    },
-                    None => None,
-                };
-                // 1. Tagged enum variant constructor `Enum::Variant(payload)`
-                if let Some(enum_idx) = self.lookup_enum(target_mod, *base) {
-                    let ename = self.enums[enum_idx].name;
-                    let Some(&tag) = self.enums[enum_idx].variants.get(member) else {
-                        self.diags.error(
-                            "E0075",
-                            *member_span,
-                            format!(
-                                "enum '{}' has no variant '{}'",
-                                self.interner.resolve(ename),
-                                self.interner.resolve(*member)
-                            ),
-                        );
-                        for a in args {
-                            self.check_expr(*a, None);
-                        }
-                        return Ty::Error;
-                    };
-                    let Some(payload_ty) =
-                        self.enums[enum_idx].variant_payloads.get(member).cloned()
-                    else {
-                        self.diags.error(
-                            "E0075",
-                            *member_span,
-                            format!(
-                                "unit variant '{}::{}' does not take a payload",
-                                self.interner.resolve(ename),
-                                self.interner.resolve(*member)
-                            ),
-                        );
-                        for a in args {
-                            self.check_expr(*a, None);
-                        }
-                        return Ty::Error;
-                    };
-                    if args.len() != 1 {
-                        self.diags.error(
-                            "E0066",
-                            span,
-                            format!(
-                                "variant '{}::{}' expects 1 payload argument, found {}",
-                                self.interner.resolve(ename),
-                                self.interner.resolve(*member),
-                                args.len()
-                            ),
-                        );
-                        for a in args {
-                            self.check_expr(*a, None);
-                        }
-                        return Ty::Error;
-                    }
-                    let aty = self.check_expr(args[0], Some(&payload_ty));
-                    self.expect_assignable(&payload_ty, &aty, self.ast.expr(args[0]).span);
-                    self.expr_volatile[id.0 as usize] = self.expr_volatile[args[0].0 as usize];
-                    self.expr_res[id.0 as usize] = ExprResolution::TaggedEnumInit {
-                        enum_idx,
-                        tag,
-                        payload_ty,
-                    };
-                    self.expr_types[id.0 as usize] = Ty::Enum(enum_idx);
-                    return Ty::Enum(enum_idx);
-                }
-                // 2. Associated function call `Struct::func(args...)` (also works through type alias)
-                let struct_idx = self
-                    .lookup_struct(target_mod, *base)
-                    .or_else(|| {
-                        if let Some(Ty::Struct(si)) = self.lookup_type_alias(target_mod, *base) {
-                            Some(si)
-                        } else {
-                            None
-                        }
-                    })
-                    .or_else(|| self.lookup_struct_checked(target_mod, *base, *base_span))
-                    .or_else(|| {
-                        if let Some(Ty::Struct(si)) =
-                            self.lookup_type_alias_checked(target_mod, *base, *base_span)
-                        {
-                            Some(si)
-                        } else {
-                            None
-                        }
-                    });
-                if let Some(sidx) = struct_idx {
-                    if let Some(&fn_id) = self.impl_methods.get(&(sidx, *member)) {
-                        self.check_method_vis(sidx, fn_id, *member_span);
-                        let rty = self.check_call_target(id, fn_id, *member_span, args, span);
-                        self.expr_types[id.0 as usize] = rty.clone();
-                        return rty;
-                    }
-                    self.diags.error(
-                        "E0065",
-                        *member_span,
-                        format!(
-                            "struct '{}' has no associated function '{}'",
-                            self.interner.resolve(self.structs[sidx].name),
-                            self.interner.resolve(*member)
-                        ),
-                    );
-                    for a in args {
-                        self.check_expr(*a, None);
-                    }
-                    return Ty::Error;
-                }
-                self.diags.error(
-                    "E0074",
-                    *base_span,
-                    format!("unknown enum or struct '{}'", self.interner.resolve(*base)),
-                );
-                for a in args {
-                    self.check_expr(*a, None);
-                }
-                Ty::Error
-            }
+            } => self.check_path_call_expr(
+                id,
+                ns.as_ref(),
+                *base,
+                *base_span,
+                base_generic_args,
+                *member,
+                *member_span,
+                member_generic_args,
+                args,
+                expected,
+                span,
+            ),
             ExprKind::StructLit {
                 ns,
                 name,
                 name_span,
+                generic_args,
                 fields,
             } => {
                 let target_mod = match ns {
@@ -7609,13 +9934,49 @@ impl<'a> Checker<'a> {
                     },
                     None => None,
                 };
-                let Some(struct_idx) = self.lookup_struct_checked(target_mod, *name, *name_span)
-                else {
+                let struct_idx = if ns.is_none()
+                    && generic_args.is_empty()
+                    && self.interner.resolve(*name) == "Self"
+                {
+                    match self.current_impl_target {
+                        Some(ImplTarget::Struct(si)) => Some(si),
+                        _ => None,
+                    }
+                } else if !generic_args.is_empty() {
+                    if let Some(tmpl) =
+                        self.lookup_generic_struct_checked(target_mod, *name, *name_span)
+                    {
+                        self.instantiate_struct_from_ast_args(tmpl, generic_args, span)
+                    } else {
+                        None
+                    }
+                } else if let Some(idx) = self.lookup_struct(target_mod, *name) {
+                    Some(idx)
+                } else if let Some(tmpl) =
+                    self.lookup_generic_struct_checked(target_mod, *name, *name_span)
+                {
+                    if let Some(Ty::Struct(exp_si)) = expected
+                        && self
+                            .mono_struct_origin
+                            .get(exp_si)
+                            .is_some_and(|(t, _)| *t == tmpl)
+                    {
+                        Some(*exp_si)
+                    } else {
+                        self.infer_generic_struct_from_lit(tmpl, fields, span)
+                    }
+                } else {
+                    self.lookup_struct_checked(target_mod, *name, *name_span)
+                };
+                let Some(struct_idx) = struct_idx else {
                     self.diags.error(
                         "E0076",
                         *name_span,
                         format!("unknown struct '{}'", self.interner.resolve(*name)),
                     );
+                    for &(_, _, f_expr) in fields {
+                        self.check_expr(f_expr, None);
+                    }
                     return Ty::Error;
                 };
                 self.check_struct_lit_vis(struct_idx, *name_span);
@@ -7962,13 +10323,16 @@ impl<'a> Checker<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_check_ident_struct_method(
         &mut self,
         id: ExprId,
         ident: SymbolId,
         method: SymbolId,
         method_span: Span,
+        generic_args: &[GenericArg],
         args: &[ExprId],
+        expected: Option<&Ty>,
         span: Span,
     ) -> Option<Ty> {
         let place = if let Some(v) = self.lookup_var(ident).cloned() {
@@ -7993,16 +10357,29 @@ impl<'a> Checker<'a> {
                 is_local_root: false,
             }
         };
-        Some(self.dispatch_struct_method(id, Some(place), None, method, method_span, args, span))
+        Some(self.dispatch_struct_method(
+            id,
+            Some(place),
+            None,
+            method,
+            method_span,
+            generic_args,
+            args,
+            expected,
+            span,
+        ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_expr_struct_method(
         &mut self,
         id: ExprId,
         receiver: ExprId,
         method: SymbolId,
         method_span: Span,
+        generic_args: &[GenericArg],
         args: &[ExprId],
+        expected: Option<&Ty>,
         span: Span,
     ) -> Ty {
         if let Some(place) = self.try_resolve_place_no_err(receiver) {
@@ -8012,12 +10389,24 @@ impl<'a> Checker<'a> {
                 Some(receiver),
                 method,
                 method_span,
+                generic_args,
                 args,
+                expected,
                 span,
             )
         } else {
             let _ = self.check_expr(receiver, None);
-            self.dispatch_struct_method(id, None, Some(receiver), method, method_span, args, span)
+            self.dispatch_struct_method(
+                id,
+                None,
+                Some(receiver),
+                method,
+                method_span,
+                generic_args,
+                args,
+                expected,
+                span,
+            )
         }
     }
 
@@ -8029,7 +10418,9 @@ impl<'a> Checker<'a> {
         receiver_expr: Option<ExprId>,
         method: SymbolId,
         method_span: Span,
+        generic_args: &[GenericArg],
         args: &[ExprId],
+        expected: Option<&Ty>,
         span: Span,
     ) -> Ty {
         let rty = if let Some(ref p) = place_opt {
@@ -8039,14 +10430,16 @@ impl<'a> Checker<'a> {
         } else {
             Ty::Error
         };
-        let (sidx, is_ptr, ptr_mut, ptr_vol) = match &rty {
-            Ty::Struct(si) => (*si, false, false, false),
+        let (target, is_ptr, ptr_mut, ptr_vol) = match &rty {
+            Ty::Struct(si) => (ImplTarget::Struct(*si), false, false, false),
+            Ty::Enum(ei) => (ImplTarget::Enum(*ei), false, false, false),
             Ty::Ptr {
                 mutable,
                 volatile,
                 elem,
             } => match elem.as_ref() {
-                Ty::Struct(si) => (*si, true, *mutable, *volatile),
+                Ty::Struct(si) => (ImplTarget::Struct(*si), true, *mutable, *volatile),
+                Ty::Enum(ei) => (ImplTarget::Enum(*ei), true, *mutable, *volatile),
                 _ => {
                     for a in args {
                         self.check_expr(*a, None);
@@ -8088,22 +10481,55 @@ impl<'a> Checker<'a> {
             }
         };
 
-        let Some(&fn_id) = self.impl_methods.get(&(sidx, method)) else {
-            for a in args {
-                self.check_expr(*a, None);
+        // Pre-evaluate argument types only if we need them to infer method-level generic args.
+        let mut prechecked_args: Option<Vec<Ty>> = None;
+        let fn_id_opt = if let Some(fid) = self.resolve_or_instantiate_impl_method(
+            target,
+            method,
+            generic_args,
+            &[],
+            expected,
+            method_span,
+        ) {
+            Some(fid)
+        } else if generic_args.is_empty() && !args.is_empty() {
+            // Check if this is a generic method whose params can be inferred from args
+            let atys: Vec<Ty> = args.iter().map(|&a| self.check_expr(a, None)).collect();
+            let fid = self.resolve_or_instantiate_impl_method(
+                target,
+                method,
+                generic_args,
+                &atys,
+                expected,
+                method_span,
+            );
+            prechecked_args = Some(atys);
+            fid
+        } else {
+            None
+        };
+
+        let Some(fn_id) = fn_id_opt else {
+            if prechecked_args.is_none() {
+                for a in args {
+                    self.check_expr(*a, None);
+                }
             }
+            let tname = match target {
+                ImplTarget::Struct(si) => self.interner.resolve(self.structs[si].name),
+                ImplTarget::Enum(ei) => self.interner.resolve(self.enums[ei].name),
+            };
             self.diags.error(
                 "E0065",
                 method_span,
                 format!(
-                    "struct '{}' has no method '{}'",
-                    self.interner.resolve(self.structs[sidx].name),
+                    "type '{tname}' has no method '{}'",
                     self.interner.resolve(method)
                 ),
             );
             return Ty::Error;
         };
-        self.check_method_vis(sidx, fn_id, method_span);
+        self.check_method_vis_target(target, fn_id, method_span);
 
         let recv_kind = self
             .method_receivers
@@ -8111,18 +10537,23 @@ impl<'a> Checker<'a> {
             .copied()
             .unwrap_or(MethodReceiver::None);
         if recv_kind == MethodReceiver::None {
+            let tname = match target {
+                ImplTarget::Struct(si) => self.interner.resolve(self.structs[si].name),
+                ImplTarget::Enum(ei) => self.interner.resolve(self.enums[ei].name),
+            };
             self.diags.error(
                 "E0065",
                 method_span,
                 format!(
-                    "'{}' is an associated function, call it with '{}::{}()'",
+                    "'{}' is an associated function, call it with '{tname}::{}()'",
                     self.interner.resolve(method),
-                    self.interner.resolve(self.structs[sidx].name),
                     self.interner.resolve(method)
                 ),
             );
-            for a in args {
-                self.check_expr(*a, None);
+            if prechecked_args.is_none() {
+                for a in args {
+                    self.check_expr(*a, None);
+                }
             }
             return Ty::Error;
         }
@@ -8726,9 +11157,21 @@ impl<'a> Checker<'a> {
                             },
                             None => None,
                         };
-                        let Some(found_idx) =
+                        let found_idx = if let Some(idx) = self.lookup_enum(target_mod, *base) {
+                            Some(idx)
+                        } else if let Ty::Enum(exp_idx) = scrut_ty
+                            && let Some(tmpl) =
+                                self.lookup_generic_enum_checked(target_mod, *base, *base_span)
+                            && self
+                                .mono_enum_origin
+                                .get(&exp_idx)
+                                .is_some_and(|(t, _)| *t == tmpl)
+                        {
+                            Some(exp_idx)
+                        } else {
                             self.lookup_enum_checked(target_mod, *base, *base_span)
-                        else {
+                        };
+                        let Some(found_idx) = found_idx else {
                             self.diags.error(
                                 "E0074",
                                 *base_span,
