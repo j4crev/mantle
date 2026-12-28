@@ -27,10 +27,10 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             asset: aarch64-linux
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             asset: aarch64-macos
-          - os: macos-14
+          - os: macos-15
             target: x86_64-apple-darwin
             asset: x86_64-macos
     runs-on: ${{ matrix.os }}
