@@ -2035,13 +2035,19 @@ fn compute_inlay_hints(doc: &AnalyzedDoc, uri: &str) -> Vec<JsonVal> {
             }
             Item::Fn(f) => {
                 if let Some(&fid) = doc.checked.item_fn_ids.get(&idx) {
-                    let link_name = &doc.checked.fn_sigs[fid].link_name;
+                    let sig = &doc.checked.fn_sigs[fid];
+                    let link_name = &sig.link_name;
                     if let Some(&sz) = frame_sizes.get(link_name)
                         && let Some((fname, _, (el, ec))) =
                             doc.files.resolve_zero_based_range(f.name_span)
                         && fname == uri
                     {
-                        hints.push(inlay_hint(el, ec, &format!(" /* stack: {sz} B */"), 2));
+                        let label = if let Some(budget) = sig.meta.task_stack_budget {
+                            format!(" /* stack: {sz} / {budget} B */")
+                        } else {
+                            format!(" /* stack: {sz} B */")
+                        };
+                        hints.push(inlay_hint(el, ec, &label, 2));
                     }
                 }
                 collect_let_inlay_hints(doc, uri, &f.body, &mut hints);
@@ -2269,6 +2275,14 @@ fn lookup_hover_markdown(
             }
             if sig.meta.is_naked {
                 attrs.push("@naked".to_owned());
+            }
+            if let Some(budget) = sig.meta.task_stack_budget {
+                attrs.push(format!("@task(stack = {budget})"));
+            }
+            if sig.meta.is_alloc {
+                attrs.push("@alloc".to_owned());
+            } else if sig.meta.explicit_no_alloc && !sig.meta.is_irq && !sig.meta.effects.irq_safe {
+                attrs.push("@no_alloc".to_owned());
             }
             if sig.meta.is_test {
                 if sig.meta.test_should_trap {

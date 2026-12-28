@@ -5,9 +5,9 @@ use crate::diag::Span;
 use crate::intern::{Interner, SymbolId};
 use crate::sema::{
     AssignTarget, AtomicKind, AtomicMethod, AtomicOrder, BarrierIntrinsicOp, BitIntrinsicOp,
-    CacheIntrinsicOp, CheckedProgram, ConstValue, ExprResolution, FnEffects, MaybeUninitMethod,
-    MmioBase, MmioLocation, PlaceBase, PlaceProj, ResolvedAsmOperand, ResolvedMatch,
-    ResolvedPattern, ResolvedPlace, RotIntrinsicOp, Ty,
+    CacheIntrinsicOp, CheckedProgram, ConstValue, ExprResolution, FnEffects, IndirectCallTarget,
+    MaybeUninitMethod, MmioBase, MmioLocation, PlaceBase, PlaceProj, ResolvedAsmOperand,
+    ResolvedMatch, ResolvedPattern, ResolvedPlace, RotIntrinsicOp, Ty,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -64,6 +64,7 @@ pub enum MirConst {
         id: usize,
         len: usize,
     },
+    FnPtr(String),
     Struct {
         struct_idx: usize,
         fields: Vec<MirConst>,
@@ -108,6 +109,10 @@ pub struct MirProgram {
     pub rodata: Vec<Vec<u8>>,
     pub functions: Vec<MirFunction>,
     pub entry_fn: Option<String>,
+    pub address_taken_fns: Vec<String>,
+    pub indirect_call_targets: HashMap<String, Vec<String>>,
+    pub indirect_stack_caps: HashMap<String, Vec<u64>>,
+    pub fn_ptr_stack_caps: Vec<(String, u64)>,
     pub has_fpu: bool,
 }
 
@@ -221,12 +226,16 @@ pub enum Operand {
     BoolConst(bool),
     StrConst { id: usize, len: usize },
     ExternSymbolAddr(usize),
+    FnAddr(String, Ty),
 }
 
 impl Operand {
     pub fn ty(&self) -> Ty {
         match self {
-            Operand::Local(_, t) | Operand::IntConst(_, t) | Operand::FloatConst(_, t) => t.clone(),
+            Operand::Local(_, t)
+            | Operand::IntConst(_, t)
+            | Operand::FloatConst(_, t)
+            | Operand::FnAddr(_, t) => t.clone(),
             Operand::BoolConst(_) => Ty::Bool,
             Operand::ExternSymbolAddr(_) => Ty::Usize,
             Operand::StrConst { .. } => Ty::Slice {
@@ -339,6 +348,11 @@ pub enum Rvalue {
         args: Vec<Operand>,
         ret_ty: Ty,
     },
+    IndirectCall {
+        callee: Operand,
+        args: Vec<Operand>,
+        ret_ty: Ty,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -404,6 +418,10 @@ pub enum MirStmt {
         callee: String,
         args: Vec<Operand>,
     },
+    IndirectCallVoid {
+        callee: Operand,
+        args: Vec<Operand>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -423,7 +441,11 @@ pub enum Terminator {
     Unreachable,
 }
 
-fn lower_const_value(cv: &ConstValue, rodata: &mut Vec<Vec<u8>>) -> MirConst {
+fn lower_const_value(
+    cv: &ConstValue,
+    checked: &CheckedProgram,
+    rodata: &mut Vec<Vec<u8>>,
+) -> MirConst {
     if cv.is_zero() {
         return MirConst::Zero;
     }
@@ -438,16 +460,20 @@ fn lower_const_value(cv: &ConstValue, rodata: &mut Vec<Vec<u8>>) -> MirConst {
             rodata.push(bytes.clone());
             MirConst::Str { id, len }
         }
+        ConstValue::FnPtr(fid) => MirConst::FnPtr(checked.fn_sigs[*fid].link_name.clone()),
         ConstValue::Struct { struct_idx, fields } => MirConst::Struct {
             struct_idx: *struct_idx,
             fields: fields
                 .iter()
-                .map(|f| lower_const_value(f, rodata))
+                .map(|f| lower_const_value(f, checked, rodata))
                 .collect(),
         },
         ConstValue::Array { elem_ty, elems } => MirConst::Array {
             elem_ty: elem_ty.clone(),
-            elems: elems.iter().map(|e| lower_const_value(e, rodata)).collect(),
+            elems: elems
+                .iter()
+                .map(|e| lower_const_value(e, checked, rodata))
+                .collect(),
         },
         ConstValue::ArrayRepeat {
             elem_ty,
@@ -455,7 +481,7 @@ fn lower_const_value(cv: &ConstValue, rodata: &mut Vec<Vec<u8>>) -> MirConst {
             len,
         } => MirConst::ArrayRepeat {
             elem_ty: elem_ty.clone(),
-            value: Box::new(lower_const_value(value, rodata)),
+            value: Box::new(lower_const_value(value, checked, rodata)),
             len: *len,
         },
     }
@@ -488,7 +514,10 @@ pub fn lower(ast: &Ast, checked: &CheckedProgram, interner: &Interner) -> MirPro
                 is_internal: false,
                 mutable: s.mutable,
                 ty: s.ty.clone(),
-                init: s.init.as_ref().map(|cv| lower_const_value(cv, &mut rodata)),
+                init: s
+                    .init
+                    .as_ref()
+                    .map(|cv| lower_const_value(cv, checked, &mut rodata)),
                 section: s.section.clone(),
                 align,
             }
@@ -598,6 +627,34 @@ pub fn lower(ast: &Ast, checked: &CheckedProgram, interner: &Interner) -> MirPro
     let entry_fn = checked
         .entry_fn
         .map(|fid| checked.fn_sigs[fid].link_name.clone());
+    let address_taken_fns: Vec<String> = checked
+        .address_taken_fns
+        .iter()
+        .map(|&fid| checked.fn_sigs[fid].link_name.clone())
+        .collect();
+    let indirect_call_targets: HashMap<String, Vec<String>> = checked
+        .indirect_call_targets
+        .iter()
+        .map(|(&caller, targets)| {
+            (
+                checked.fn_sigs[caller].link_name.clone(),
+                targets
+                    .iter()
+                    .map(|&t| checked.fn_sigs[t].link_name.clone())
+                    .collect(),
+            )
+        })
+        .collect();
+    let indirect_stack_caps: HashMap<String, Vec<u64>> = checked
+        .indirect_stack_caps
+        .iter()
+        .map(|(&caller, caps)| (checked.fn_sigs[caller].link_name.clone(), caps.clone()))
+        .collect();
+    let fn_ptr_stack_caps: Vec<(String, u64)> = checked
+        .fn_ptr_stack_caps
+        .iter()
+        .map(|&(fid, cap, _)| (checked.fn_sigs[fid].link_name.clone(), cap))
+        .collect();
     MirProgram {
         structs,
         enums,
@@ -607,6 +664,10 @@ pub fn lower(ast: &Ast, checked: &CheckedProgram, interner: &Interner) -> MirPro
         rodata,
         functions,
         entry_fn,
+        address_taken_fns,
+        indirect_call_targets,
+        indirect_stack_caps,
+        fn_ptr_stack_caps,
         has_fpu: checked.has_fpu,
     }
 }
@@ -1445,6 +1506,8 @@ impl<'a> FnBuilder<'a> {
                         | ExprResolution::MaybeUninitUninit(_)
                         | ExprResolution::MaybeUninitZeroed(_)
                         | ExprResolution::TryOp { .. }
+                        | ExprResolution::FnValue(_)
+                        | ExprResolution::IndirectCall { .. }
                 ) && let ExprKind::Call { args, .. }
                 | ExprKind::NsCall { args, .. }
                 | ExprKind::PathCall { args, .. } = &self.ast.expr(*e).kind
@@ -2298,6 +2361,8 @@ impl<'a> FnBuilder<'a> {
             | ExprResolution::MaybeUninitZeroed(_)
             | ExprResolution::MaybeUninitMethod { .. }
             | ExprResolution::TryOp { .. }
+            | ExprResolution::FnValue(_)
+            | ExprResolution::IndirectCall { .. }
             | ExprResolution::AddrOf(_)
             | ExprResolution::Slice { .. }
             | ExprResolution::AtomicOp { .. }
@@ -3233,6 +3298,115 @@ impl<'a> FnBuilder<'a> {
         };
 
         match self.checked.expr_res[id.0 as usize].clone() {
+            ExprResolution::FnValue(fid) => {
+                let sym = self.checked.fn_sigs[fid].link_name.clone();
+                return Operand::FnAddr(sym, ty);
+            }
+            ExprResolution::IndirectCall { target, ret_ty, .. } => {
+                let args: Vec<ExprId> = match &self.ast.expr(id).kind {
+                    ExprKind::Call { args, .. }
+                    | ExprKind::NsCall { args, .. }
+                    | ExprKind::MethodCall { args, .. }
+                    | ExprKind::IndirectCall { args, .. } => args.clone(),
+                    _ => Vec::new(),
+                };
+                let callee_op = match target {
+                    IndirectCallTarget::Expr(ce) => self.lower_expr(ce),
+                    IndirectCallTarget::Local(sym) => match self.lookup_binding(sym) {
+                        LocalBinding::Local(lid, vty) => Operand::Local(lid, vty),
+                        LocalBinding::ConstStatic(sid, vty) => {
+                            let place = MirPlace {
+                                base: MirPlaceBase::Static(sid),
+                                projs: Vec::new(),
+                                ty: vty.clone(),
+                                volatile: false,
+                            };
+                            let lid = self.alloc_local(vty.clone());
+                            self.push_stmt(MirStmt::Assign(lid, Rvalue::PlaceRead(place)));
+                            Operand::Local(lid, vty)
+                        }
+                    },
+                    IndirectCallTarget::Static(sid) => {
+                        let vty = self.checked.statics[sid].ty.clone();
+                        let place = MirPlace {
+                            base: MirPlaceBase::Static(sid),
+                            projs: Vec::new(),
+                            ty: vty.clone(),
+                            volatile: false,
+                        };
+                        let lid = self.alloc_local(vty.clone());
+                        self.push_stmt(MirStmt::Assign(lid, Rvalue::PlaceRead(place)));
+                        Operand::Local(lid, vty)
+                    }
+                    IndirectCallTarget::StructField {
+                        receiver_place,
+                        receiver_expr,
+                        struct_idx,
+                        field_idx,
+                        is_ptr,
+                    } => {
+                        let fty = self.checked.structs[struct_idx].fields[field_idx].1.clone();
+                        let mut mp = if is_ptr {
+                            let ptr_op = if let Some(rp) = receiver_place {
+                                let p = self.lower_resolved_place(&rp);
+                                let lid = self.alloc_local(p.ty.clone());
+                                self.push_stmt(MirStmt::Assign(lid, Rvalue::PlaceRead(p.clone())));
+                                Operand::Local(lid, p.ty)
+                            } else {
+                                self.lower_expr(receiver_expr.unwrap())
+                            };
+                            MirPlace {
+                                base: MirPlaceBase::Ptr(ptr_op),
+                                projs: Vec::new(),
+                                ty: Ty::Struct(struct_idx),
+                                volatile: false,
+                            }
+                        } else if let Some(rp) = receiver_place {
+                            self.lower_resolved_place(&rp)
+                        } else {
+                            let val = self.lower_expr(receiver_expr.unwrap());
+                            let tmp = self.alloc_local(Ty::Struct(struct_idx));
+                            self.push_stmt(MirStmt::Assign(tmp, Rvalue::Use(val)));
+                            MirPlace {
+                                base: MirPlaceBase::Local(tmp),
+                                projs: Vec::new(),
+                                ty: Ty::Struct(struct_idx),
+                                volatile: false,
+                            }
+                        };
+                        mp.projs.push(MirProj::Field {
+                            struct_idx,
+                            field_idx,
+                            field_ty: fty.clone(),
+                        });
+                        mp.ty = fty.clone();
+                        let lid = self.alloc_local(fty.clone());
+                        self.push_stmt(MirStmt::Assign(lid, Rvalue::PlaceRead(mp)));
+                        Operand::Local(lid, fty)
+                    }
+                };
+                let lowered_args: Vec<Operand> = args.iter().map(|&a| self.lower_expr(a)).collect();
+                if ret_ty == Ty::Unit || ret_ty == Ty::Never {
+                    self.push_stmt(MirStmt::IndirectCallVoid {
+                        callee: callee_op,
+                        args: lowered_args,
+                    });
+                    if ret_ty == Ty::Never {
+                        self.terminate(Terminator::Unreachable);
+                    }
+                    return Operand::IntConst(0, Ty::Unit);
+                }
+                let lid = self.alloc_local(ret_ty.clone());
+                self.push_stmt(MirStmt::Assign(
+                    lid,
+                    Rvalue::IndirectCall {
+                        callee: callee_op,
+                        args: lowered_args,
+                        ret_ty: ret_ty.clone(),
+                    },
+                ));
+                return Operand::Local(lid, ret_ty);
+            }
             ExprResolution::MmioRead { loc, width } => {
                 let addr = self.lower_mmio_location(&loc);
                 let lid = self.alloc_local(ty.clone());
@@ -4461,6 +4635,9 @@ impl<'a> FnBuilder<'a> {
                 Operand::Local(lid, ty)
             }
             ExprKind::Try(_) => unreachable!("TryOp handled via ExprResolution"),
+            ExprKind::IndirectCall { .. } => {
+                unreachable!("IndirectCall handled via ExprResolution")
+            }
             ExprKind::Path { .. } => unreachable!("enum variant handled via ExprResolution"),
             ExprKind::SizeOf(_) | ExprKind::AlignOf(_) | ExprKind::OffsetOf { .. } => {
                 unreachable!("layout queries handled via ExprResolution::ConstInt")

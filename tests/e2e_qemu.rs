@@ -4350,3 +4350,169 @@ fn main() -> ! {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_phase3_fn_ptr_vtables_stack_caps_and_task_budgets() {
+    // 1. Live QEMU execution of driver vtables, dispatch tables, and effect-typed fn pointers
+    let dir = temp_build_dir("phase3_fn_ptrs");
+    let test_src = dir.join("vtable_test.mantle");
+    fs::write(
+        &test_src,
+        r#"struct Ops {
+    xf: @irq_safe fn(u32) -> u32,
+}
+
+@irq_safe
+fn add_ten(x: u32) -> u32 { return x +% 10; }
+
+@irq_safe
+fn mul_three(x: u32) -> u32 { return x *% 3; }
+
+static VTABLE: [Ops; 2] = [
+    Ops { xf: add_ten },
+    Ops { xf: mul_three },
+];
+
+fn apply_all(cb: @no_fp fn(u32) -> u32, x: u32) -> u32 {
+    return cb(x);
+}
+
+@test
+fn test_vtables_and_indirect_calls() {
+    let v0: u32 = VTABLE[0].xf(5);
+    assert_eq(v0, 15);
+    let v1: u32 = VTABLE[1].xf(v0);
+    assert_eq(v1, 45);
+    let v2: u32 = apply_all(add_ten, v1);
+    assert_eq(v2, 55);
+}
+"#,
+    )
+    .unwrap();
+    let test_opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("build_test"),
+        ..CompileOptions::default()
+    };
+    let report =
+        mantle::driver::test_file(&test_src, &test_opts).expect("Phase 3 fn-ptr QEMU tests failed");
+    assert_eq!(report.passed, 1, "stdout:\n{}", report.raw_stdout);
+    assert_eq!(report.failed, 0, "stdout:\n{}", report.raw_stdout);
+
+    // 2. Multi-root `@task(stack = ...)` auditing: spawning a heavy task does NOT charge main,
+    //    and each task is audited independently against its own declared budget.
+    let task_ok_src = dir.join("task_ok.mantle");
+    fs::write(
+        &task_ok_src,
+        r#"mmio Power @ 0x0010_0000 { finisher: wo u32 @ 0x00 }
+static mut SINK: u8 = 0;
+
+@task(stack = "2K")
+fn heavy_worker() -> ! {
+    let mut buf: [u8; 512] = [0; 512];
+    let p: *volatile u8 = &mut buf[0] as *volatile u8;
+    *p = 7;
+    SINK = *p;
+    loop { asm("wfi"); }
+}
+
+fn spawn(entry: fn() -> !) -> usize {
+    return entry as usize;
+}
+
+@entry
+fn main() -> ! {
+    let _addr: usize = spawn(heavy_worker);
+    Power.finisher = 0x5555;
+    loop { asm("wfi"); }
+}
+"#,
+    )
+    .unwrap();
+    let mut small_main_board = BoardProfile::riscv64_qemu_virt();
+    small_main_board.stack_size = 256; // Main budget is 256 B (< 512 B task frame!) -> proves task isn't charged to main!
+    let ok_opts = CompileOptions {
+        board: small_main_board.clone(),
+        opt: OptLevel::O0,
+        build_dir: dir.join("build_task_ok"),
+        ..CompileOptions::default()
+    };
+    let built = mantle::driver::build_file(&task_ok_src, &ok_opts)
+        .expect("task should audit independently from small main stack budget");
+    let size_txt = mantle::stack_audit::format_size_report(&ok_opts.board, &built.audit);
+    assert!(
+        size_txt.contains("@task 'heavy_worker'"),
+        "expected @task root in size report:\n{size_txt}"
+    );
+    let size_json = mantle::stack_audit::format_size_json(&ok_opts.board, &built.audit);
+    assert!(
+        size_json.contains("\"tasks\"") && size_json.contains("\"heavy_worker\""),
+        "expected tasks array in size JSON:\n{size_json}"
+    );
+
+    // 3. Task exceeding its own declared stack budget fails the build
+    let task_bad_src = dir.join("task_bad.mantle");
+    fs::write(
+        &task_bad_src,
+        r#"static mut SINK: u8 = 0;
+@task(stack = 128)
+fn tiny_task() -> ! {
+    let mut buf: [u8; 512] = [0; 512];
+    let p: *volatile u8 = &mut buf[0] as *volatile u8;
+    *p = 1;
+    SINK = *p;
+    loop {}
+}
+@entry
+fn main() -> ! { loop {} }
+"#,
+    )
+    .unwrap();
+    let bad_opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O0,
+        build_dir: dir.join("build_task_bad"),
+        ..CompileOptions::default()
+    };
+    let err = mantle::driver::build_file(&task_bad_src, &bad_opts)
+        .expect_err("expected task stack budget failure");
+    assert!(
+        err.contains("task 'tiny_task' stack budget exceeded"),
+        "unexpected error: {err}"
+    );
+
+    // 4. Function pointer `@stack(N)` cap violated fails post-link audit
+    let cap_bad_src = dir.join("cap_bad.mantle");
+    fs::write(
+        &cap_bad_src,
+        r#"fn big_cb(x: u32) -> u32 {
+    let mut buf: [u8; 512] = [0; 512];
+    let p: *volatile u8 = &mut buf[0] as *volatile u8;
+    *p = x as u8;
+    return *p as u32;
+}
+fn run(cb: @stack(128) fn(u32) -> u32) -> u32 { return cb(3); }
+@entry
+fn main() -> ! {
+    let _ = run(big_cb);
+    loop {}
+}
+"#,
+    )
+    .unwrap();
+    let cap_opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O0,
+        build_dir: dir.join("build_cap_bad"),
+        ..CompileOptions::default()
+    };
+    let cap_err = mantle::driver::build_file(&cap_bad_src, &cap_opts)
+        .expect_err("expected @stack(128) contract violation");
+    assert!(
+        cap_err.contains("function pointer '@stack(128)' contract violated"),
+        "unexpected error: {cap_err}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

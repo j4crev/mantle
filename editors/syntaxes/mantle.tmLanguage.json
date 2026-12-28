@@ -62,7 +62,7 @@
       "patterns": [
         {
           "name": "meta.attribute.mantle",
-          "match": "(@)(entry|naked|irq|irq_safe|no_fp|no_alloc|alloc|per_core|no_mangle|test|align|packed|transparent|big_endian|little_endian|bitfield|section|allow)\\b",
+          "match": "(@)(entry|naked|task|stack|irq|irq_safe|no_fp|no_alloc|alloc|per_core|no_mangle|test|align|packed|transparent|big_endian|little_endian|bitfield|section|allow)\\b",
           "captures": {
             "1": { "name": "punctuation.definition.attribute.mantle" },
             "2": { "name": "entity.name.function.macro.mantle" }

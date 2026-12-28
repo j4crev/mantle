@@ -34,6 +34,12 @@ Untyped integer literals (`42`, `0x1000_0000`, `0b1010_0101`, `0o755`, `'A'`, `'
 - Access length with `s.len`, index with `s[i]`, iterate with `for b in s { ... }`, and sub-slice arrays, slices, or raw pointers with `buf[lo..hi]`, `buf[..hi]`, `buf[lo..]`, or `buf[..]` (pointer slicing requires an explicit upper bound `ptr[lo..hi]`).
 - Literal array indices and sub-slice bounds against `[T; N]` are checked at compile time (`E0502`); dynamic out-of-bounds array/slice indexing and sub-slicing trap via `@llvm.trap()` (single target trap instruction, zero runtime calls). Raw pointer indexing (`ptr[i]`) remains unchecked.
 
+### Function Pointers (`fn(...) -> R`)
+- First-class effect-typed function pointers: `fn(A, B) -> R`, `@no_fp fn(...)`, `@no_alloc fn(...)`, `@irq_safe fn(...)`, `@stack(N) fn(...)`, and `extern "C" fn(...)`.
+- Sound effect widening: `@irq_safe fn(...)` widens to `@no_fp fn(...)` / `@no_alloc fn(...)` / `fn(...)`; narrowing or invoking an insufficiently-annotated function pointer inside `@irq_safe` / `@no_fp` / `@no_alloc` is rejected (`E0303`).
+- Supports static vtables and dispatch tables in `.rodata` (`static OPS: Ops = Ops { apply: my_fn };`, `static TABLE: [fn(u32) -> u32; 2] = [f1, f2];`), indirect calls (`cb(x)`, `ops.apply(x)`, `TABLE[i](x)`), and `fn_ptr as usize` casts.
+- By default, Mantle analyzes indirect calls against the closed set of signature- and effect-compatible address-taken functions, keeping `.stack_sizes`, `E0401`, `E0601`, and `E0201` sound with zero annotation tax. Opt-in `@stack(N)` caps are verified post-link against `.stack_sizes`.
+
 ### Pointers (`*const T`, `*T`, `*volatile T`, `*const volatile T`) & Linker Symbols
 - Take addresses with `&place` (`*const T`) and `&mut place` (`*T`, requires mutable base); dereference with `*p`.
 - Mutable pointers implicitly widen to `const` (preserving `volatile`). Auto-deref field access (`p.field`) works on `*Struct` / `*volatile Struct`, and element indexing (`p[i]`) works on all pointer types.
@@ -369,6 +375,7 @@ fn atomic_add(x: u64) -> u64 {
 | Attribute | Purpose |
 | :--- | :--- |
 | `@entry` | Marks the program entry point (`() -> !`). Non-naked `@entry` automatically emits a target-native `__mantle_reset` startup trampoline (SP setup, `.data` copy from Flash, `.bss` zeroing, jump to entry); combine with `@naked` for a 100% manual assembly entry. |
+| `@task(stack = "8K")` | Marks an independent multi-task entry root (`(...) -> !`, emitted in `.text.task`). Audited independently in `.stack_sizes` against its own declared stack budget (plus preemptive `@irq` layers) without charging spawned task stacks onto callers that pass its function pointer to `spawn()`. |
 | `@naked` | Suppresses compiler prologue/epilogue; body may only contain `asm(...)` statements. |
 | `@irq` / `@irq(priority = N, vector = ...)` | Hardware interrupt handler: must be `() -> ()`, implies `@irq_safe` (`@no_fp` + `@no_alloc`), accounted for preemptively in `.stack_sizes` by priority group (default priority `0`), emits `"interrupt"="machine"` + `align 4` on RISC-V, installs into `.vectors` on Cortex-M (`vector = "systick" \| "nmi" \| "hard_fault" \| "svcall" \| "pendsv" \| "irqN" \| N`, `N >= 2`), and on AArch64 emits a 2048-byte aligned `VBAR_EL1` vector table + caller-saved context-save (`208 B`) + `eret` trampolines (`vector = "sync" \| "irq" \| "fiq" \| "serror"`). |
 | `@test` / `@test(should_trap)` | Bare-metal unit test (`() -> ()`, cannot combine with `@entry`/`@irq`/`@naked`). Dead-stripped from normal builds; executed headlessly in QEMU via `mantle test [--filter <substr>]` alongside built-in `assert(cond)` and `assert_eq(a, b)`. `@test(should_trap)` expects a hardware trap and fails if the test completes normally. |

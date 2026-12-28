@@ -352,10 +352,21 @@ fn emit_llvm_ir_inner(
             .enumerate()
             .map(|(idx, f)| (f.name.as_str(), idx))
             .collect();
+        let address_taken_set: HashSet<&str> = program
+            .address_taken_fns
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
         let mut reachable = vec![false; n_fns];
         let mut queue: VecDeque<usize> = VecDeque::new();
         for (idx, f) in program.functions.iter().enumerate() {
-            if f.meta.is_entry || f.meta.is_irq || f.meta.is_no_mangle || f.meta.section.is_some() {
+            if f.meta.is_entry
+                || f.meta.is_task
+                || f.meta.is_irq
+                || f.meta.is_no_mangle
+                || f.meta.section.is_some()
+                || address_taken_set.contains(f.name.as_str())
+            {
                 reachable[idx] = true;
                 queue.push_back(idx);
             }
@@ -809,11 +820,13 @@ fn emit_llvm_ir_inner(
         }
         let is_internal = whole_program
             && !func.meta.is_entry
+            && !func.meta.is_task
             && !func.meta.is_naked
             && !func.meta.is_irq
             && !func.meta.is_test
             && !func.meta.is_no_mangle
             && func.meta.section.is_none()
+            && !program.address_taken_fns.iter().any(|n| n == &func.name)
             && !asm_referenced_syms.contains(&func.name);
         let safe_csrw_saved = if is_riscv && any_emitted_critical && !func.meta.is_naked {
             compute_safe_csrw_locals(program, func, &fn_may_modify_mstatus)
@@ -1224,6 +1237,7 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                 let int_ty = if self.ptr_bits == 32 { "i32" } else { "i64" };
                 IrVal::Owned(format!("ptrtoint (ptr @{name} to {int_ty})"))
             }
+            Operand::FnAddr(name, _) => IrVal::Owned(format!("@{name}")),
             Operand::StrConst { id, len } => {
                 let t0 = self.next_tmp();
                 let t1 = self.next_tmp();
@@ -1842,6 +1856,11 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                 let arg_str = self.emit_call_args(args);
                 writeln!(self.out, "  call void @{callee}({arg_str})").unwrap();
             }
+            MirStmt::IndirectCallVoid { callee, args } => {
+                let fn_ptr = self.emit_operand(callee);
+                let arg_str = self.emit_call_args(args);
+                writeln!(self.out, "  call void {fn_ptr}({arg_str})").unwrap();
+            }
         }
     }
 
@@ -2138,14 +2157,16 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                     return v;
                 }
                 let res = self.next_tmp();
-                if matches!(eff_from, Ty::Ptr { .. }) && matches!(eff_to, Ty::Ptr { .. }) {
+                if matches!(eff_from, Ty::Ptr { .. } | Ty::FnPtr { .. })
+                    && matches!(eff_to, Ty::Ptr { .. } | Ty::FnPtr { .. })
+                {
                     return v;
                 }
-                if matches!(eff_from, Ty::Ptr { .. }) {
+                if matches!(eff_from, Ty::Ptr { .. } | Ty::FnPtr { .. }) {
                     writeln!(self.out, "  {res} = ptrtoint ptr {v} to {dst_lt}").unwrap();
                     return res;
                 }
-                if matches!(eff_to, Ty::Ptr { .. }) {
+                if matches!(eff_to, Ty::Ptr { .. } | Ty::FnPtr { .. }) {
                     writeln!(self.out, "  {res} = inttoptr {src_lt} {v} to ptr").unwrap();
                     return res;
                 }
@@ -2474,6 +2495,22 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                 .unwrap();
                 res
             }
+            Rvalue::IndirectCall {
+                callee,
+                args,
+                ret_ty,
+            } => {
+                let fn_ptr = self.emit_operand(callee);
+                let arg_str = self.emit_call_args(args);
+                let res = self.next_tmp();
+                writeln!(
+                    self.out,
+                    "  {res} = call {} {fn_ptr}({arg_str})",
+                    llvm_ty(ret_ty, self.program, self.ptr_bits)
+                )
+                .unwrap();
+                res
+            }
         }
     }
 
@@ -2603,6 +2640,7 @@ fn emit_mir_const(
     let ptr_int = if ptr_bits == 32 { "i32" } else { "i64" };
     match c {
         MirConst::Zero => "zeroinitializer".into(),
+        MirConst::FnPtr(name) => format!("@{name}"),
         MirConst::Int(v, cty) => {
             if matches!(cty, Ty::Ptr { .. }) || matches!(ty, Ty::Ptr { .. }) {
                 if *v == 0 {
@@ -2768,7 +2806,12 @@ fn ty_align(ty: &Ty, program: &MirProgram, ptr_bits: u8) -> u64 {
         Ty::U16 | Ty::I16 => 2,
         Ty::U32 | Ty::I32 | Ty::F32 => 4,
         Ty::U64 | Ty::I64 | Ty::F64 => 8,
-        Ty::Usize | Ty::Isize | Ty::Ptr { .. } | Ty::MmioHandle(_) | Ty::Slice { .. } => ptr_bytes,
+        Ty::Usize
+        | Ty::Isize
+        | Ty::Ptr { .. }
+        | Ty::FnPtr { .. }
+        | Ty::MmioHandle(_)
+        | Ty::Slice { .. } => ptr_bytes,
         Ty::Atomic(ak) => atomic_align(*ak, ptr_bits) as u64,
         Ty::Enum(idx) => {
             let en = &program.enums[*idx];
@@ -2825,7 +2868,7 @@ fn llvm_ty(ty: &Ty, program: &MirProgram, ptr_bits: u8) -> Cow<'static, str> {
             Cow::Owned(format!("[{len} x {}]", llvm_ty(elem, program, ptr_bits)))
         }
         Ty::MaybeUninit(inner) => llvm_ty(inner, program, ptr_bits),
-        Ty::Ptr { .. } => Cow::Borrowed("ptr"),
+        Ty::Ptr { .. } | Ty::FnPtr { .. } => Cow::Borrowed("ptr"),
         Ty::Struct(idx) => {
             let st = &program.structs[*idx];
             if st.transparent {
@@ -3451,7 +3494,7 @@ fn const_is_all_zero(c: &MirConst) -> bool {
         MirConst::Int(v, _) => *v == 0,
         MirConst::Float(v, _) => v.to_bits() == 0,
         MirConst::Bool(b) => !*b,
-        MirConst::Str { .. } => false,
+        MirConst::Str { .. } | MirConst::FnPtr(_) => false,
         MirConst::Struct { fields, .. } => fields.iter().all(const_is_all_zero),
         MirConst::Array { elems, .. } => elems.iter().all(const_is_all_zero),
         MirConst::ArrayRepeat { value, len, .. } => *len == 0 || const_is_all_zero(value),
@@ -3466,7 +3509,7 @@ fn ty_size(ty: &Ty, program: &MirProgram, ptr_bits: u8) -> u64 {
         Ty::U16 | Ty::I16 => 2,
         Ty::U32 | Ty::I32 | Ty::F32 => 4,
         Ty::U64 | Ty::I64 | Ty::F64 | Ty::IntLit | Ty::FloatLit => 8,
-        Ty::Usize | Ty::Isize | Ty::Ptr { .. } | Ty::MmioHandle(_) => ptr_bytes,
+        Ty::Usize | Ty::Isize | Ty::Ptr { .. } | Ty::FnPtr { .. } | Ty::MmioHandle(_) => ptr_bytes,
         Ty::Slice { .. } => ptr_bytes * 2,
         Ty::Atomic(ak) => atomic_align(*ak, ptr_bits) as u64,
         Ty::Array { elem, len } => ty_size(elem, program, ptr_bits).saturating_mul(*len),
@@ -4271,6 +4314,12 @@ fn compute_ssa_locals(func: &MirFunction, program: &MirProgram) -> Vec<bool> {
                                 check_op(a, bb_idx, stmt_idx, &def_loc, &mut eligible);
                             }
                         }
+                        Rvalue::IndirectCall { callee, args, .. } => {
+                            check_op(callee, bb_idx, stmt_idx, &def_loc, &mut eligible);
+                            for a in args {
+                                check_op(a, bb_idx, stmt_idx, &def_loc, &mut eligible);
+                            }
+                        }
                     }
                     record_def(
                         dst.0 as usize,
@@ -4331,6 +4380,12 @@ fn compute_ssa_locals(func: &MirFunction, program: &MirProgram) -> Vec<bool> {
                     check_read(saved.0 as usize, bb_idx, stmt_idx, &def_loc, &mut eligible);
                 }
                 MirStmt::CallVoid { args, .. } => {
+                    for a in args {
+                        check_op(a, bb_idx, stmt_idx, &def_loc, &mut eligible);
+                    }
+                }
+                MirStmt::IndirectCallVoid { callee, args } => {
+                    check_op(callee, bb_idx, stmt_idx, &def_loc, &mut eligible);
                     for a in args {
                         check_op(a, bb_idx, stmt_idx, &def_loc, &mut eligible);
                     }
@@ -4464,7 +4519,8 @@ fn compute_fn_local_upper_bounds(func: &MirFunction, ptr_bits: u8) -> Vec<Option
                 | MirStmt::CriticalExit { .. }
                 | MirStmt::Barrier(_)
                 | MirStmt::CacheOp { .. }
-                | MirStmt::CallVoid { .. } => {}
+                | MirStmt::CallVoid { .. }
+                | MirStmt::IndirectCallVoid { .. } => {}
             }
             if let MirStmt::Assign(
                 _,
@@ -4746,14 +4802,16 @@ fn stmt_uses_float(stmt: &MirStmt, func: &MirFunction) -> bool {
                 }
                 Rvalue::Cast { from, to, .. } => from.is_float() || to.is_float(),
                 Rvalue::PlaceRead(p) => p.ty.is_float(),
-                Rvalue::Call { args, ret_ty, .. } => {
+                Rvalue::Call { args, ret_ty, .. } | Rvalue::IndirectCall { args, ret_ty, .. } => {
                     ret_ty.is_float() || args.iter().any(|a| a.ty().is_float())
                 }
                 _ => false,
             }
         }
         MirStmt::PlaceAssign { place, value } => place.ty.is_float() || value.ty().is_float(),
-        MirStmt::CallVoid { args, .. } => args.iter().any(|a| a.ty().is_float()),
+        MirStmt::CallVoid { args, .. } | MirStmt::IndirectCallVoid { args, .. } => {
+            args.iter().any(|a| a.ty().is_float())
+        }
         _ => false,
     }
 }
@@ -4771,7 +4829,9 @@ fn compute_fn_may_modify_mstatus(program: &MirProgram) -> HashSet<String> {
         for bb in &f.blocks {
             for stmt in &bb.stmts {
                 match stmt {
-                    MirStmt::Asm(_) => f_dirty = true,
+                    MirStmt::Asm(_)
+                    | MirStmt::IndirectCallVoid { .. }
+                    | MirStmt::Assign(_, Rvalue::IndirectCall { .. }) => f_dirty = true,
                     MirStmt::CallVoid { callee, .. } => {
                         if extern_names.contains(callee.as_str()) {
                             f_dirty = true;
@@ -4851,7 +4911,9 @@ fn compute_safe_csrw_locals(
                             exited = true;
                             break;
                         }
-                        MirStmt::Asm(_) => {
+                        MirStmt::Asm(_)
+                        | MirStmt::IndirectCallVoid { .. }
+                        | MirStmt::Assign(_, Rvalue::IndirectCall { .. }) => {
                             safe = false;
                             break;
                         }

@@ -134,6 +134,19 @@ impl Ast {
                 volatile,
                 elem: self.clone_type(elem),
             },
+            TypeKind::FnPtr {
+                effects,
+                is_extern_c,
+                max_stack,
+                params,
+                ret_ty,
+            } => TypeKind::FnPtr {
+                effects,
+                is_extern_c,
+                max_stack,
+                params: params.iter().map(|&t| self.clone_type(t)).collect(),
+                ret_ty: ret_ty.map(|t| self.clone_type(t)),
+            },
             TypeKind::SelfVal => TypeKind::SelfVal,
             TypeKind::SelfRef { mutable } => TypeKind::SelfRef { mutable },
         };
@@ -383,6 +396,10 @@ impl Ast {
                     .iter()
                     .map(|a| self.clone_generic_arg(a))
                     .collect(),
+                args: args.iter().map(|&e| self.clone_expr(e)).collect(),
+            },
+            ExprKind::IndirectCall { callee, args } => ExprKind::IndirectCall {
+                callee: self.clone_expr(callee),
                 args: args.iter().map(|&e| self.clone_expr(e)).collect(),
             },
             ExprKind::Unary { op, expr } => ExprKind::Unary {
@@ -764,6 +781,7 @@ impl Endianness {
 pub enum AttrKind {
     Entry,
     Naked,
+    Task { stack_bytes: u64 },
     Test { should_trap: bool },
     Irq { priority: u32, vector: Option<u32> },
     NoFp,
@@ -826,6 +844,13 @@ pub struct TypeNode {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct FnPtrEffects {
+    pub no_fp: bool,
+    pub irq_safe: bool,
+    pub no_alloc: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum TypeKind {
     Named(SymbolId),
@@ -856,6 +881,13 @@ pub enum TypeKind {
         mutable: bool,
         volatile: bool,
         elem: TypeId,
+    },
+    FnPtr {
+        effects: FnPtrEffects,
+        is_extern_c: bool,
+        max_stack: Option<u64>,
+        params: Vec<TypeId>,
+        ret_ty: Option<TypeId>,
     },
     SelfVal,
     SelfRef {
@@ -1125,6 +1157,10 @@ pub enum ExprKind {
         method: SymbolId,
         method_span: Span,
         generic_args: Vec<GenericArg>,
+        args: Vec<ExprId>,
+    },
+    IndirectCall {
+        callee: ExprId,
         args: Vec<ExprId>,
     },
     Unary {

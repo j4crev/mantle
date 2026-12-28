@@ -81,6 +81,16 @@ pub struct ElfSectionInfo {
 }
 
 #[derive(Debug, Clone)]
+pub struct TaskStackReport {
+    pub name: String,
+    pub budget_bytes: u64,
+    pub task_bytes: u64,
+    pub total_bytes: u64,
+    pub chain: Vec<(String, u64)>,
+    pub bounded: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct ElfAuditReport {
     pub entry_addr: u64,
     pub text_bytes: u64,
@@ -91,6 +101,7 @@ pub struct ElfAuditReport {
     pub frame_sizes: HashMap<String, u64>,
     pub call_graph: HashMap<String, Vec<String>>,
     pub stack: StackUsage,
+    pub task_stacks: Vec<TaskStackReport>,
 }
 
 /// Audits a linked ELF32 or ELF64 little-endian binary for:
@@ -299,8 +310,11 @@ pub fn audit_elf64(
         }
     }
 
-    let (stack, call_graph) =
-        compute_stack_usage(mir, &frame_sizes, stack_budget, irq_hw_frame_bytes)?;
+    let StackAuditResult {
+        stack,
+        call_graph,
+        task_stacks,
+    } = compute_stack_usage(mir, &frame_sizes, stack_budget, irq_hw_frame_bytes)?;
 
     Ok(ElfAuditReport {
         entry_addr,
@@ -312,6 +326,7 @@ pub fn audit_elf64(
         frame_sizes,
         call_graph,
         stack,
+        task_stacks,
     })
 }
 
@@ -443,12 +458,18 @@ pub fn read_elf_frame_sizes(data: &[u8]) -> Option<HashMap<String, u64>> {
     Some(frame_sizes)
 }
 
+struct StackAuditResult {
+    stack: StackUsage,
+    call_graph: HashMap<String, Vec<String>>,
+    task_stacks: Vec<TaskStackReport>,
+}
+
 fn compute_stack_usage(
     mir: &MirProgram,
     frame_sizes: &HashMap<String, u64>,
     stack_budget: u64,
     irq_hw_frame_bytes: u64,
-) -> Result<(StackUsage, HashMap<String, Vec<String>>), String> {
+) -> Result<StackAuditResult, String> {
     let known_non_irq_fns: HashSet<&str> = mir
         .functions
         .iter()
@@ -496,6 +517,13 @@ fn compute_stack_usage(
                 }
             }
         }
+        if let Some(ind_targets) = mir.indirect_call_targets.get(&f.name) {
+            for target in ind_targets {
+                if !callees.contains(target) {
+                    callees.push(target.clone());
+                }
+            }
+        }
         call_graph.insert(f.name.clone(), callees);
     }
 
@@ -515,7 +543,12 @@ fn compute_stack_usage(
     }
 
     if main_roots.is_empty() && irq_by_priority.is_empty() {
-        main_roots = mir.functions.iter().map(|f| f.name.clone()).collect();
+        main_roots = mir
+            .functions
+            .iter()
+            .filter(|f| !f.meta.is_task)
+            .map(|f| f.name.clone())
+            .collect();
     }
 
     enum WalkOutcome {
@@ -526,6 +559,7 @@ fn compute_stack_usage(
     fn walk(
         node: &str,
         call_graph: &HashMap<String, Vec<String>>,
+        indirect_stack_caps: &HashMap<String, Vec<u64>>,
         frame_sizes: &HashMap<String, u64>,
         recursion_depth: &HashMap<String, Option<u64>>,
         stack_path: &mut Vec<String>,
@@ -535,6 +569,15 @@ fn compute_stack_usage(
 
         let mut best_child_bytes = 0u64;
         let mut best_child_chain: Vec<(String, u64)> = Vec::new();
+
+        if let Some(caps) = indirect_stack_caps.get(node) {
+            for &cap in caps {
+                if cap >= best_child_bytes {
+                    best_child_bytes = cap;
+                    best_child_chain = vec![(format!("<indirect @stack({cap})>"), cap)];
+                }
+            }
+        }
 
         if let Some(callees) = call_graph.get(node) {
             for callee in callees {
@@ -561,7 +604,14 @@ fn compute_stack_usage(
                             vec![(format!("{} (x{} recursion)", callee, depth), extra)];
                     }
                 } else {
-                    match walk(callee, call_graph, frame_sizes, recursion_depth, stack_path) {
+                    match walk(
+                        callee,
+                        call_graph,
+                        indirect_stack_caps,
+                        frame_sizes,
+                        recursion_depth,
+                        stack_path,
+                    ) {
                         WalkOutcome::Unbounded(cyc) => {
                             stack_path.pop();
                             return WalkOutcome::Unbounded(cyc);
@@ -584,6 +634,37 @@ fn compute_stack_usage(
         WalkOutcome::Bounded(own_frame.saturating_add(best_child_bytes), full_chain)
     }
 
+    // Verify all explicit `@stack(N)` function-pointer conversion contracts post-link.
+    for (fn_name, cap) in &mir.fn_ptr_stack_caps {
+        let mut sp = Vec::new();
+        match walk(
+            fn_name,
+            &call_graph,
+            &mir.indirect_stack_caps,
+            frame_sizes,
+            &recursion_depth,
+            &mut sp,
+        ) {
+            WalkOutcome::Unbounded(cycle) => {
+                return Err(format!(
+                    "function pointer '@stack({cap})' contract violated: target '{fn_name}' has unbounded recursion ({})",
+                    cycle.join(" -> ")
+                ));
+            }
+            WalkOutcome::Bounded(bytes, chain) if bytes > *cap => {
+                let trace = chain
+                    .iter()
+                    .map(|(n, b)| format!("{n} ({b} B)"))
+                    .collect::<Vec<_>>()
+                    .join(" -> ");
+                return Err(format!(
+                    "function pointer '@stack({cap})' contract violated: target '{fn_name}' requires {bytes} bytes, exceeds cap of {cap} bytes\n  call path: {trace}"
+                ));
+            }
+            _ => {}
+        }
+    }
+
     let mut main_bytes = 0u64;
     let mut main_chain: Vec<(String, u64)> = Vec::new();
     let mut stack_path = Vec::new();
@@ -592,12 +673,17 @@ fn compute_stack_usage(
         match walk(
             root,
             &call_graph,
+            &mir.indirect_stack_caps,
             frame_sizes,
             &recursion_depth,
             &mut stack_path,
         ) {
             WalkOutcome::Unbounded(cycle) => {
-                return Ok((StackUsage::Unbounded { cycle }, call_graph));
+                return Ok(StackAuditResult {
+                    stack: StackUsage::Unbounded { cycle },
+                    call_graph,
+                    task_stacks: Vec::new(),
+                });
             }
             WalkOutcome::Bounded(bytes, chain) => {
                 if bytes > main_bytes || main_chain.is_empty() {
@@ -620,12 +706,17 @@ fn compute_stack_usage(
             match walk(
                 irq_root,
                 &call_graph,
+                &mir.indirect_stack_caps,
                 frame_sizes,
                 &recursion_depth,
                 &mut stack_path,
             ) {
                 WalkOutcome::Unbounded(cycle) => {
-                    return Ok((StackUsage::Unbounded { cycle }, call_graph));
+                    return Ok(StackAuditResult {
+                        stack: StackUsage::Unbounded { cycle },
+                        call_graph,
+                        task_stacks: Vec::new(),
+                    });
                 }
                 WalkOutcome::Bounded(bytes, chain) => {
                     if bytes > best_call_bytes || best_chain.is_empty() {
@@ -687,8 +778,60 @@ fn compute_stack_usage(
         return Err(msg);
     }
 
-    Ok((
-        StackUsage::Bounded {
+    // Audit each independent `@task(stack = ...)` root against its own declared stack budget
+    // (including preemptive `@irq` layers that can interrupt any running task).
+    let mut task_stacks: Vec<TaskStackReport> = Vec::new();
+    for f in &mir.functions {
+        if !f.meta.is_task {
+            continue;
+        }
+        let budget = f.meta.task_stack_budget.unwrap_or(stack_budget);
+        let mut tsp = Vec::new();
+        match walk(
+            &f.name,
+            &call_graph,
+            &mir.indirect_stack_caps,
+            frame_sizes,
+            &recursion_depth,
+            &mut tsp,
+        ) {
+            WalkOutcome::Unbounded(_) => {
+                task_stacks.push(TaskStackReport {
+                    name: f.name.clone(),
+                    budget_bytes: budget,
+                    task_bytes: 0,
+                    total_bytes: 0,
+                    chain: Vec::new(),
+                    bounded: false,
+                });
+            }
+            WalkOutcome::Bounded(t_bytes, t_chain) => {
+                let total = t_bytes.saturating_add(total_irq_bytes);
+                if total > budget {
+                    let trace = t_chain
+                        .iter()
+                        .map(|(n, b)| format!("{n} ({b} B)"))
+                        .collect::<Vec<_>>()
+                        .join(" -> ");
+                    return Err(format!(
+                        "task '{}' stack budget exceeded: worst-case stack requires {total} bytes ({t_bytes} B task + {total_irq_bytes} B irq), budget is {budget} bytes\n  task path: {trace}",
+                        f.name
+                    ));
+                }
+                task_stacks.push(TaskStackReport {
+                    name: f.name.clone(),
+                    budget_bytes: budget,
+                    task_bytes: t_bytes,
+                    total_bytes: total,
+                    chain: t_chain,
+                    bounded: true,
+                });
+            }
+        }
+    }
+
+    Ok(StackAuditResult {
+        stack: StackUsage::Bounded {
             max_bytes: worst_bytes,
             main_bytes,
             budget_bytes: stack_budget,
@@ -696,7 +839,8 @@ fn compute_stack_usage(
             irq_layers,
         },
         call_graph,
-    ))
+        task_stacks,
+    })
 }
 
 /// Formats a detailed Flash/RAM section breakdown and call-graph stack-frame tree for `mantle size`.
@@ -915,6 +1059,32 @@ pub fn format_size_report(board: &BoardProfile, audit: &ElfAuditReport) -> Strin
             .unwrap();
         }
     }
+    for task in &audit.task_stacks {
+        if task.bounded {
+            let pct = if task.budget_bytes > 0 {
+                (task.total_bytes as f64 / task.budget_bytes as f64) * 100.0
+            } else {
+                0.0
+            };
+            writeln!(
+                out,
+                "  @task '{}' ({} / {} B, {pct:.2}%, {} B own path):",
+                task.name, task.total_bytes, task.budget_bytes, task.task_bytes
+            )
+            .unwrap();
+            let mut visited = Vec::new();
+            format_call_tree(
+                &mut out,
+                &task.name,
+                "    ",
+                &audit.call_graph,
+                &audit.frame_sizes,
+                &mut visited,
+            );
+        } else {
+            writeln!(out, "  @task '{}': UNBOUNDED", task.name).unwrap();
+        }
+    }
     out
 }
 
@@ -1096,17 +1266,52 @@ pub fn format_size_json(board: &BoardProfile, audit: &ElfAuditReport) -> String 
                 })
                 .collect();
             writeln!(out, "    \"irq_layers\": [{}]", layer_items.join(", ")).unwrap();
-            writeln!(out, "  }}").unwrap();
+            writeln!(
+                out,
+                "  }}{}",
+                if audit.task_stacks.is_empty() {
+                    ""
+                } else {
+                    ","
+                }
+            )
+            .unwrap();
         }
         StackUsage::Unbounded { cycle } => {
             let cyc: Vec<String> = cycle.iter().map(|c| format!("\"{}\"", esc(c))).collect();
             writeln!(
                 out,
-                "  \"stack\": {{\"bounded\": false, \"cycle\": [{}]}}",
-                cyc.join(", ")
+                "  \"stack\": {{\"bounded\": false, \"cycle\": [{}]}}{}",
+                cyc.join(", "),
+                if audit.task_stacks.is_empty() {
+                    ""
+                } else {
+                    ","
+                }
             )
             .unwrap();
         }
+    }
+    if !audit.task_stacks.is_empty() {
+        writeln!(out, "  \"tasks\": [").unwrap();
+        for (idx, t) in audit.task_stacks.iter().enumerate() {
+            let comma = if idx + 1 < audit.task_stacks.len() {
+                ","
+            } else {
+                ""
+            };
+            writeln!(
+                out,
+                "    {{\"name\": \"{}\", \"bounded\": {}, \"task_bytes\": {}, \"total_bytes\": {}, \"budget_bytes\": {}}}{comma}",
+                esc(&t.name),
+                t.bounded,
+                t.task_bytes,
+                t.total_bytes,
+                t.budget_bytes
+            )
+            .unwrap();
+        }
+        writeln!(out, "  ]").unwrap();
     }
     writeln!(out, "}}").unwrap();
     out

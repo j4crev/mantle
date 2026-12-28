@@ -417,6 +417,7 @@ SECTIONS {{
         __text_start = .;
         KEEP(*(.vectors))
         KEEP(*(.text.entry))
+        KEEP(*(.text.task))
         KEEP(*(.text.irq))
         *(.text .text.*)
         __text_end = .;
@@ -493,6 +494,7 @@ SECTIONS {{
     .text : {{
         __text_start = .;
         KEEP(*(.text.entry))
+        KEEP(*(.text.task))
         KEEP(*(.text.irq))
         *(.text .text.*)
         KEEP(*(.text.vectors))

@@ -363,6 +363,31 @@ impl<'a> Parser<'a> {
         let kind = match name {
             "entry" => AttrKind::Entry,
             "naked" => AttrKind::Naked,
+            "task" => {
+                self.expect(TokenKind::LParen, "'('")?;
+                let key_tok = self.expect(TokenKind::Ident, "'stack'")?;
+                if self.slice(key_tok) != "stack" {
+                    self.diags.error(
+                        "E0026",
+                        key_tok.span,
+                        format!(
+                            "unknown option '{}' for '@task' (expected 'stack = <bytes|\"8K\">')",
+                            self.slice(key_tok)
+                        ),
+                    );
+                    return None;
+                }
+                self.expect(TokenKind::Eq, "'='")?;
+                let stack_bytes = self.parse_byte_size_arg("task stack budget")?;
+                let rp = self.expect(TokenKind::RParen, "')'")?;
+                span = span.merge(rp.span);
+                if stack_bytes == 0 {
+                    self.diags
+                        .error("E0027", span, "'@task' stack budget must be greater than 0");
+                    return None;
+                }
+                AttrKind::Task { stack_bytes }
+            }
             "test" => {
                 if self.eat(TokenKind::LParen).is_some() {
                     let opt_tok = self.expect(TokenKind::Ident, "'should_trap'")?;
@@ -1414,8 +1439,71 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_byte_size_arg(&mut self, what: &str) -> Option<u64> {
+        let tok = self.cur();
+        if tok.kind == TokenKind::IntLit {
+            return self.parse_u64_lit(what).map(|(v, _)| v);
+        }
+        if tok.kind == TokenKind::StrLit {
+            self.bump();
+            let bytes = match decode_string_literal(self.slice(tok)) {
+                Ok(b) => b,
+                Err(e) => {
+                    self.diags.error("E0016", tok.span, e);
+                    return None;
+                }
+            };
+            let s = String::from_utf8_lossy(&bytes);
+            let cleaned: String = s.chars().filter(|&c| c != '_').collect();
+            let (num_str, mult) = if let Some(r) = cleaned
+                .strip_suffix("KiB")
+                .or_else(|| cleaned.strip_suffix('K'))
+                .or_else(|| cleaned.strip_suffix('k'))
+            {
+                (r, 1024u64)
+            } else if let Some(r) = cleaned
+                .strip_suffix("MiB")
+                .or_else(|| cleaned.strip_suffix('M'))
+                .or_else(|| cleaned.strip_suffix('m'))
+            {
+                (r, 1024u64 * 1024)
+            } else if let Some(r) = cleaned.strip_suffix('B') {
+                (r, 1u64)
+            } else {
+                (cleaned.as_str(), 1u64)
+            };
+            match num_str
+                .parse::<u64>()
+                .ok()
+                .and_then(|v| v.checked_mul(mult))
+            {
+                Some(v) => return Some(v),
+                None => {
+                    self.diags.error(
+                        "E0013",
+                        tok.span,
+                        format!("invalid {what} '{s}' (expected integer bytes or e.g. \"8K\")"),
+                    );
+                    return None;
+                }
+            }
+        }
+        self.diags.error(
+            "E0013",
+            tok.span,
+            format!("expected {what} (integer bytes or size string like \"8K\")"),
+        );
+        None
+    }
+
     fn parse_type(&mut self) -> Option<TypeId> {
         let tok = self.cur();
+        if matches!(
+            tok.kind,
+            TokenKind::At | TokenKind::KwExtern | TokenKind::KwFn
+        ) {
+            return self.parse_fn_ptr_type();
+        }
         match tok.kind {
             TokenKind::Bang => {
                 self.bump();
@@ -1528,6 +1616,82 @@ impl<'a> Parser<'a> {
                 None
             }
         }
+    }
+
+    fn parse_fn_ptr_type(&mut self) -> Option<TypeId> {
+        let start_span = self.cur().span;
+        let mut effects = FnPtrEffects::default();
+        let mut max_stack: Option<u64> = None;
+        while self.eat(TokenKind::At).is_some() {
+            let name_tok = self.expect(TokenKind::Ident, "function pointer attribute name")?;
+            match self.slice(name_tok) {
+                "no_fp" => effects.no_fp = true,
+                "no_alloc" => effects.no_alloc = true,
+                "irq_safe" => {
+                    effects.irq_safe = true;
+                    effects.no_fp = true;
+                    effects.no_alloc = true;
+                }
+                "stack" => {
+                    self.expect(TokenKind::LParen, "'('")?;
+                    let cap = self.parse_byte_size_arg("stack cap")?;
+                    self.expect(TokenKind::RParen, "')'")?;
+                    max_stack = Some(cap);
+                }
+                other => {
+                    self.diags.error(
+                        "E0017",
+                        name_tok.span,
+                        format!(
+                            "unknown function pointer attribute '@{other}' (supported: '@irq_safe', '@no_fp', '@no_alloc', '@stack(N)')"
+                        ),
+                    );
+                    return None;
+                }
+            }
+        }
+        let mut is_extern_c = false;
+        if self.eat(TokenKind::KwExtern).is_some() {
+            is_extern_c = true;
+            if self.at(TokenKind::StrLit) {
+                let abi_tok = self.bump();
+                if self.slice(abi_tok) != "\"C\"" {
+                    self.diags.error(
+                        "E0016",
+                        abi_tok.span,
+                        "only \"C\" ABI is supported on extern function pointer types",
+                    );
+                }
+            }
+        }
+        self.expect(TokenKind::KwFn, "'fn'")?;
+        self.expect(TokenKind::LParen, "'('")?;
+        let mut params = Vec::new();
+        while !self.at(TokenKind::RParen) && !self.at_eof() {
+            params.push(self.parse_type()?);
+            if self.eat(TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+        let rp = self.expect(TokenKind::RParen, "')'")?;
+        let mut end_span = rp.span;
+        let ret_ty = if self.eat(TokenKind::Arrow).is_some() {
+            let r = self.parse_type()?;
+            end_span = self.ast.ty(r).span;
+            Some(r)
+        } else {
+            None
+        };
+        Some(self.ast.alloc_type(
+            TypeKind::FnPtr {
+                effects,
+                is_extern_c,
+                max_stack,
+                params,
+                ret_ty,
+            },
+            start_span.merge(end_span),
+        ))
     }
 
     fn parse_block(&mut self) -> Option<(Vec<StmtId>, Span)> {
@@ -2746,6 +2910,19 @@ impl<'a> Parser<'a> {
             } else if let Some(q_tok) = self.eat(TokenKind::Question) {
                 let span = self.ast.expr(expr).span.merge(q_tok.span);
                 expr = self.ast.alloc_expr(ExprKind::Try(expr), span);
+            } else if self.eat(TokenKind::LParen).is_some() {
+                let mut args = Vec::new();
+                while !self.at(TokenKind::RParen) && !self.at_eof() {
+                    args.push(self.parse_expr()?);
+                    if self.eat(TokenKind::Comma).is_none() {
+                        break;
+                    }
+                }
+                let rp = self.expect(TokenKind::RParen, "')'")?;
+                let span = self.ast.expr(expr).span.merge(rp.span);
+                expr = self
+                    .ast
+                    .alloc_expr(ExprKind::IndirectCall { callee: expr, args }, span);
             } else {
                 break;
             }

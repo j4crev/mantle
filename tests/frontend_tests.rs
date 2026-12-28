@@ -5188,3 +5188,121 @@ fn main() -> ! {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn phase3_fn_ptrs_effects_indirect_safety_and_tasks() {
+    // 1. Effect-typed fn pointers, sound widening, static vtables, dispatch tables, and `@task`
+    let ir = check_ok(
+        r#"
+struct DriverOps {
+    apply: @no_fp fn(u32) -> u32,
+}
+
+@irq_safe
+fn fast_inc(x: u32) -> u32 { return x +% 1; }
+
+@no_fp
+fn fast_dbl(x: u32) -> u32 { return x *% 2; }
+
+static OPS: DriverOps = DriverOps { apply: fast_inc };
+static TABLE: [@no_fp fn(u32) -> u32; 2] = [fast_inc, fast_dbl];
+
+fn register_c(cb: extern "C" fn(u32) -> u32) -> u32 {
+    return cb(10);
+}
+
+@task(stack = "4K")
+fn worker() -> ! {
+    loop {}
+}
+
+@no_fp
+fn spawn(entry: fn() -> !) -> usize {
+    return entry as usize;
+}
+
+@no_fp
+fn run(idx: usize, x: u32) -> u32 {
+    let cb: @no_fp fn(u32) -> u32 = fast_inc; // @irq_safe widens to @no_fp
+    let a: u32 = cb(x);
+    let b: u32 = OPS.apply(a);
+    let c: u32 = TABLE[idx](b);
+    let _ = spawn(worker);
+    return c;
+}
+
+fn call_c() -> u32 {
+    return register_c(fast_dbl);
+}
+"#,
+    );
+    assert!(ir.contains("@OPS = ") && ir.contains("@fast_inc"));
+    assert!(ir.contains("call i32 %"));
+    assert!(ir.contains("section \".text.task\""));
+
+    // 2. Effect narrowing rejected (`E0303`)
+    check_err_code(
+        r#"
+fn plain(x: u32) -> u32 { return x; }
+fn bad() {
+    let _f: @irq_safe fn(u32) -> u32 = plain;
+}
+"#,
+        "E0303",
+    );
+    // Calling non-@irq_safe fn ptr from @irq_safe rejected (`E0303`)
+    check_err_code(
+        r#"
+@irq_safe
+fn bad(cb: fn(u32) -> u32) -> u32 {
+    return cb(1);
+}
+"#,
+        "E0303",
+    );
+
+    // 3. Sound indirect recursion detection (`E0401`)
+    check_err_code(
+        r#"
+fn b(x: u32) -> u32 { return a(x); }
+fn a(x: u32) -> u32 {
+    let f: fn(u32) -> u32 = b;
+    return f(x);
+}
+"#,
+        "E0401",
+    );
+
+    // 4. Sound indirect IRQ shared-state race detection (`E0601`)
+    check_err_code(
+        r#"
+static mut SHARED: u32 = 0;
+
+@irq_safe
+fn writer() { SHARED = 1; }
+
+static CB: @irq_safe fn() = writer;
+
+@irq
+fn timer_isr() {
+    CB();
+}
+
+@entry
+fn main() -> ! {
+    let _x: u32 = SHARED;
+    loop {}
+}
+"#,
+        "E0601",
+    );
+
+    // 5. `@task` must return `!` (`E0302`)
+    check_err_code(
+        r#"
+@task(stack = "4K")
+fn bad_task() -> u32 { return 0; }
+"#,
+        "E0302",
+    );
+}

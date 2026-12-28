@@ -107,6 +107,15 @@ pub enum Ty {
         volatile: bool,
         elem: Box<Ty>,
     },
+    FnPtr {
+        params: Vec<Ty>,
+        ret: Box<Ty>,
+        no_fp: bool,
+        irq_safe: bool,
+        no_alloc: bool,
+        is_extern_c: bool,
+        max_stack: Option<u64>,
+    },
     MaybeUninit(Box<Ty>),
     Struct(usize),
     Enum(usize),
@@ -191,7 +200,11 @@ impl Ty {
     }
 
     pub fn is_scalar_asm_ty(&self) -> bool {
-        self.is_int() || matches!(self, Ty::Bool | Ty::Enum(_) | Ty::Ptr { .. })
+        self.is_int()
+            || matches!(
+                self,
+                Ty::Bool | Ty::Enum(_) | Ty::Ptr { .. } | Ty::FnPtr { .. }
+            )
     }
 
     pub fn display(&self) -> String {
@@ -233,6 +246,39 @@ impl Ty {
                 (true, true) => format!("*volatile {}", elem.display()),
                 (false, true) => format!("*const volatile {}", elem.display()),
             },
+            Ty::FnPtr {
+                params,
+                ret,
+                no_fp,
+                irq_safe,
+                no_alloc,
+                is_extern_c,
+                max_stack,
+            } => {
+                let mut prefix = String::new();
+                if *irq_safe {
+                    prefix.push_str("@irq_safe ");
+                } else {
+                    if *no_fp {
+                        prefix.push_str("@no_fp ");
+                    }
+                    if *no_alloc {
+                        prefix.push_str("@no_alloc ");
+                    }
+                }
+                if let Some(cap) = max_stack {
+                    prefix.push_str(&format!("@stack({cap}) "));
+                }
+                if *is_extern_c {
+                    prefix.push_str("extern \"C\" ");
+                }
+                let ps: Vec<String> = params.iter().map(|p| p.display()).collect();
+                if **ret == Ty::Unit {
+                    format!("{prefix}fn({})", ps.join(", "))
+                } else {
+                    format!("{prefix}fn({}) -> {}", ps.join(", "), ret.display())
+                }
+            }
             Ty::MaybeUninit(inner) => format!("MaybeUninit<{}>", inner.display()),
             Ty::Struct(id) => format!("struct#{id}"),
             Ty::Enum(id) => format!("enum#{id}"),
@@ -259,6 +305,8 @@ pub struct Effects {
 pub struct FnEffects {
     pub is_entry: bool,
     pub is_naked: bool,
+    pub is_task: bool,
+    pub task_stack_budget: Option<u64>,
     pub is_extern: bool,
     pub is_test: bool,
     pub test_should_trap: bool,
@@ -444,6 +492,7 @@ pub enum ConstValue {
     Float(f64, Ty),
     Bool(bool),
     Str(Vec<u8>),
+    FnPtr(usize),
     Struct {
         struct_idx: usize,
         fields: Vec<ConstValue>,
@@ -466,7 +515,7 @@ impl ConstValue {
             ConstValue::Int(v, _) => *v == 0,
             ConstValue::Float(v, _) => *v == 0.0 && v.is_sign_positive(),
             ConstValue::Bool(b) => !*b,
-            ConstValue::Str(_) => false,
+            ConstValue::Str(_) | ConstValue::FnPtr(_) => false,
             ConstValue::Struct { fields, .. } => fields.iter().all(ConstValue::is_zero),
             ConstValue::Array { elems, .. } => elems.iter().all(ConstValue::is_zero),
             ConstValue::ArrayRepeat { value, .. } => value.is_zero(),
@@ -592,8 +641,28 @@ pub struct ResolvedAsm {
 }
 
 #[derive(Debug, Clone)]
+pub enum IndirectCallTarget {
+    Expr(ExprId),
+    Local(SymbolId),
+    Static(usize),
+    StructField {
+        receiver_place: Option<ResolvedPlace>,
+        receiver_expr: Option<ExprId>,
+        struct_idx: usize,
+        field_idx: usize,
+        is_ptr: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub enum ExprResolution {
     None,
+    FnValue(usize),
+    IndirectCall {
+        target: IndirectCallTarget,
+        params: Vec<Ty>,
+        ret_ty: Ty,
+    },
     MmioRead {
         loc: MmioLocation,
         width: RegWidth,
@@ -746,6 +815,10 @@ pub struct CheckedProgram {
     pub static_reads: HashMap<usize, HashSet<usize>>,
     pub static_writes: HashMap<usize, HashSet<usize>>,
     pub call_graph: HashMap<usize, Vec<(usize, Span)>>,
+    pub address_taken_fns: Vec<usize>,
+    pub indirect_call_targets: HashMap<usize, Vec<usize>>,
+    pub indirect_stack_caps: HashMap<usize, Vec<u64>>,
+    pub fn_ptr_stack_caps: Vec<(usize, u64, Span)>,
     pub has_fpu: bool,
 }
 
@@ -854,11 +927,14 @@ pub fn check_with_full_options(
 
     // Final whole-program static safety passes across concrete + monomorphized call graph.
     let mut checker = owned.bind(ast, interner, builtin_linker_symbols, diags);
+    checker.link_indirect_call_edges();
     checker.infer_mono_effects();
     checker.check_wait_volatility();
     checker.check_effects_and_call_graph();
     checker.check_irq_shared_state();
 
+    let mut address_taken_fns: Vec<usize> = checker.address_taken_fns.into_iter().collect();
+    address_taken_fns.sort_unstable();
     CheckedProgram {
         ptr_bits: checker.ptr_bits,
         orig_item_count: checker.orig_item_count,
@@ -884,6 +960,10 @@ pub fn check_with_full_options(
         static_reads: checker.static_reads,
         static_writes: checker.static_writes,
         call_graph: checker.call_graph,
+        address_taken_fns,
+        indirect_call_targets: checker.indirect_call_targets,
+        indirect_stack_caps: checker.indirect_stack_caps,
+        fn_ptr_stack_caps: checker.fn_ptr_stack_caps,
         has_fpu: checker.has_fpu,
     }
 }
@@ -971,6 +1051,13 @@ struct OwnedChecker {
     call_edges_crit: HashMap<usize, Vec<(usize, bool, Span)>>,
     critical_ptr_escapes: Vec<(usize, Span)>,
     call_graph: HashMap<usize, Vec<(usize, Span)>>,
+    address_taken_fns: HashSet<usize>,
+    indirect_call_sites: Vec<(usize, Ty, bool, Span)>,
+    indirect_call_expr_types: HashMap<ExprId, Ty>,
+    indirect_call_targets: HashMap<usize, Vec<usize>>,
+    indirect_stack_caps: HashMap<usize, Vec<u64>>,
+    fn_ptr_stack_caps: Vec<(usize, u64, Span)>,
+    fn_value_no_alloc_checks: Vec<(usize, Span)>,
     fn_reads_volatile: HashMap<usize, bool>,
     wait_checks: Vec<(ExprId, Span)>,
     scopes: Vec<HashMap<SymbolId, VarInfo>>,
@@ -1054,6 +1141,13 @@ impl OwnedChecker {
             call_edges_crit: HashMap::new(),
             critical_ptr_escapes: Vec::new(),
             call_graph: HashMap::new(),
+            address_taken_fns: HashSet::new(),
+            indirect_call_sites: Vec::new(),
+            indirect_call_expr_types: HashMap::new(),
+            indirect_call_targets: HashMap::new(),
+            indirect_stack_caps: HashMap::new(),
+            fn_ptr_stack_caps: Vec::new(),
+            fn_value_no_alloc_checks: Vec::new(),
             fn_reads_volatile: HashMap::new(),
             wait_checks: Vec::new(),
             scopes: Vec::new(),
@@ -1141,6 +1235,13 @@ impl OwnedChecker {
             call_edges_crit: self.call_edges_crit,
             critical_ptr_escapes: self.critical_ptr_escapes,
             call_graph: self.call_graph,
+            address_taken_fns: self.address_taken_fns,
+            indirect_call_sites: self.indirect_call_sites,
+            indirect_call_expr_types: self.indirect_call_expr_types,
+            indirect_call_targets: self.indirect_call_targets,
+            indirect_stack_caps: self.indirect_stack_caps,
+            fn_ptr_stack_caps: self.fn_ptr_stack_caps,
+            fn_value_no_alloc_checks: self.fn_value_no_alloc_checks,
             fn_reads_volatile: self.fn_reads_volatile,
             wait_checks: self.wait_checks,
             scopes: self.scopes,
@@ -1222,6 +1323,13 @@ struct Checker<'a> {
     call_edges_crit: HashMap<usize, Vec<(usize, bool, Span)>>,
     critical_ptr_escapes: Vec<(usize, Span)>,
     call_graph: HashMap<usize, Vec<(usize, Span)>>,
+    address_taken_fns: HashSet<usize>,
+    indirect_call_sites: Vec<(usize, Ty, bool, Span)>,
+    indirect_call_expr_types: HashMap<ExprId, Ty>,
+    indirect_call_targets: HashMap<usize, Vec<usize>>,
+    indirect_stack_caps: HashMap<usize, Vec<u64>>,
+    fn_ptr_stack_caps: Vec<(usize, u64, Span)>,
+    fn_value_no_alloc_checks: Vec<(usize, Span)>,
     fn_reads_volatile: HashMap<usize, bool>,
     wait_checks: Vec<(ExprId, Span)>,
     scopes: Vec<HashMap<SymbolId, VarInfo>>,
@@ -1299,6 +1407,13 @@ impl<'a> Checker<'a> {
             call_edges_crit: self.call_edges_crit,
             critical_ptr_escapes: self.critical_ptr_escapes,
             call_graph: self.call_graph,
+            address_taken_fns: self.address_taken_fns,
+            indirect_call_sites: self.indirect_call_sites,
+            indirect_call_expr_types: self.indirect_call_expr_types,
+            indirect_call_targets: self.indirect_call_targets,
+            indirect_stack_caps: self.indirect_stack_caps,
+            fn_ptr_stack_caps: self.fn_ptr_stack_caps,
+            fn_value_no_alloc_checks: self.fn_value_no_alloc_checks,
             fn_reads_volatile: self.fn_reads_volatile,
             wait_checks: self.wait_checks,
             scopes: self.scopes,
@@ -1642,6 +1757,7 @@ impl<'a> Checker<'a> {
             Ty::Usize
             | Ty::Isize
             | Ty::Ptr { .. }
+            | Ty::FnPtr { .. }
             | Ty::MmioHandle(_)
             | Ty::Atomic(AtomicKind::Usize) => (ptr_bytes, ptr_bytes),
             Ty::Slice { .. } => (ptr_bytes * 2, ptr_bytes),
@@ -3915,6 +4031,39 @@ impl<'a> Checker<'a> {
                 );
                 None
             }
+            Ty::FnPtr { .. } => {
+                let fid_opt = match &node.kind {
+                    ExprKind::Ident(sym) => self.lookup_fn_checked(None, *sym, span),
+                    ExprKind::Field {
+                        base,
+                        field,
+                        field_span,
+                    } => {
+                        if let ExprKind::Ident(ns_sym) = self.ast.expr(*base).kind
+                            && let Some(target_mod) = self.resolve_ns_alias(ns_sym)
+                        {
+                            self.lookup_fn_checked(Some(target_mod), *field, *field_span)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                let Some(fid) = fid_opt else {
+                    self.diags.error(
+                        "E0042",
+                        span,
+                        format!(
+                            "static initializer for '{}' must be a function name",
+                            expected.display()
+                        ),
+                    );
+                    return None;
+                };
+                let actual = self.build_fn_value_ty(fid, Some(expected), span);
+                self.expect_assignable(expected, &actual, span);
+                Some(ConstValue::FnPtr(fid))
+            }
             Ty::Struct(struct_idx) => {
                 let ExprKind::StructLit {
                     ns,
@@ -4210,6 +4359,8 @@ impl<'a> Checker<'a> {
         let mut meta = FnEffects {
             is_entry: false,
             is_naked: false,
+            is_task: false,
+            task_stack_budget: None,
             is_extern: f.is_extern,
             is_test: false,
             test_should_trap: false,
@@ -4237,6 +4388,10 @@ impl<'a> Checker<'a> {
             match &attr.kind {
                 AttrKind::Entry => meta.is_entry = true,
                 AttrKind::Naked => meta.is_naked = true,
+                AttrKind::Task { stack_bytes } => {
+                    meta.is_task = true;
+                    meta.task_stack_budget = Some(*stack_bytes);
+                }
                 AttrKind::Test { should_trap } => {
                     meta.is_test = true;
                     meta.test_should_trap = *should_trap;
@@ -4350,6 +4505,30 @@ impl<'a> Checker<'a> {
                 f.name_span,
                 "'extern fn' cannot be combined with '@entry', '@naked', '@test', or '@irq'",
             );
+        }
+
+        if meta.is_task {
+            if meta.section.is_none() {
+                meta.section = Some(".text.task".to_owned());
+            }
+            if meta.is_entry || meta.is_irq || meta.is_test || meta.is_naked || f.is_extern {
+                self.diags.error(
+                    "E0302",
+                    f.name_span,
+                    "'@task' cannot be combined with '@entry', '@irq', '@test', '@naked', or 'extern fn'",
+                );
+            }
+            if ret_ty != Ty::Never {
+                self.diags.error(
+                    "E0302",
+                    f.name_span,
+                    format!(
+                        "'@task' function '{}' must return '!' (never), found '{}'",
+                        self.interner.resolve(f.name),
+                        ret_ty.display()
+                    ),
+                );
+            }
         }
 
         if meta.is_test {
@@ -4496,6 +4675,50 @@ impl<'a> Checker<'a> {
                 volatile: *volatile,
                 elem: Box::new(self.resolve_type(*elem)),
             },
+            TypeKind::FnPtr {
+                effects,
+                is_extern_c,
+                max_stack,
+                params,
+                ret_ty,
+            } => {
+                let resolved_params: Vec<Ty> =
+                    params.iter().map(|&p| self.resolve_type(p)).collect();
+                let resolved_ret = ret_ty.map(|r| self.resolve_type(r)).unwrap_or(Ty::Unit);
+                if effects.no_fp {
+                    for p in &resolved_params {
+                        if self.ty_contains_float(p) {
+                            self.diags.error(
+                                "E0304",
+                                node.span,
+                                format!(
+                                    "floating-point parameter type '{}' is forbidden in '@no_fp' / '@irq_safe' function pointer type",
+                                    p.display()
+                                ),
+                            );
+                        }
+                    }
+                    if self.ty_contains_float(&resolved_ret) {
+                        self.diags.error(
+                            "E0304",
+                            node.span,
+                            format!(
+                                "floating-point return type '{}' is forbidden in '@no_fp' / '@irq_safe' function pointer type",
+                                resolved_ret.display()
+                            ),
+                        );
+                    }
+                }
+                Ty::FnPtr {
+                    params: resolved_params,
+                    ret: Box::new(resolved_ret),
+                    no_fp: effects.no_fp,
+                    irq_safe: effects.irq_safe,
+                    no_alloc: effects.no_alloc,
+                    is_extern_c: *is_extern_c,
+                    max_stack: *max_stack,
+                }
+            }
             TypeKind::SelfVal => match self.current_impl_target {
                 Some(ImplTarget::Struct(sidx)) => Ty::Struct(sidx),
                 Some(ImplTarget::Enum(eidx)) => Ty::Enum(eidx),
@@ -4782,6 +5005,224 @@ impl<'a> Checker<'a> {
         self.active_const_params = prev_const;
         self.current_impl_target = prev_impl;
         self.current_mod = prev_mod;
+    }
+
+    fn build_fn_value_ty(&mut self, fid: usize, expected: Option<&Ty>, span: Span) -> Ty {
+        let sig = self.fn_sigs[fid].clone();
+        if sig.meta.is_naked || sig.meta.is_entry || sig.meta.is_irq {
+            self.diags.error(
+                "E0302",
+                span,
+                format!(
+                    "cannot take function pointer to '@entry'/'@naked'/'@irq' function '{}'",
+                    self.interner.resolve(sig.name)
+                ),
+            );
+            return Ty::Error;
+        }
+        self.address_taken_fns.insert(fid);
+        let (exp_no_alloc, exp_extern_c, exp_stack) = match expected {
+            Some(Ty::FnPtr {
+                no_alloc,
+                is_extern_c,
+                max_stack,
+                ..
+            }) => (*no_alloc, *is_extern_c, *max_stack),
+            _ => (false, false, None),
+        };
+        if exp_no_alloc {
+            self.fn_value_no_alloc_checks.push((fid, span));
+        }
+        if let Some(cap) = exp_stack {
+            self.fn_ptr_stack_caps.push((fid, cap, span));
+        }
+        Ty::FnPtr {
+            params: sig.params.iter().map(|(_, t)| t.clone()).collect(),
+            ret: Box::new(sig.ret_ty.clone()),
+            no_fp: sig.meta.effects.no_fp,
+            irq_safe: sig.meta.effects.irq_safe,
+            no_alloc: sig.meta.effects.no_alloc || !sig.meta.is_alloc,
+            is_extern_c: sig.meta.is_extern || exp_extern_c,
+            max_stack: exp_stack,
+        }
+    }
+
+    fn check_indirect_call(
+        &mut self,
+        id: ExprId,
+        target: IndirectCallTarget,
+        callee_ty: Ty,
+        args: &[ExprId],
+        span: Span,
+    ) -> Ty {
+        let Ty::FnPtr {
+            ref params,
+            ref ret,
+            no_fp,
+            irq_safe,
+            no_alloc,
+            ..
+        } = callee_ty
+        else {
+            for &a in args {
+                self.check_expr(a, None);
+            }
+            if callee_ty != Ty::Error {
+                self.diags.error(
+                    "E0065",
+                    span,
+                    format!(
+                        "cannot call value of non-function-pointer type '{}'",
+                        callee_ty.display()
+                    ),
+                );
+            }
+            return Ty::Error;
+        };
+        let params = params.clone();
+        let ret_ty = ret.as_ref().clone();
+        if args.len() != params.len() {
+            self.diags.error(
+                "E0066",
+                span,
+                format!(
+                    "function pointer expects {} argument(s), found {}",
+                    params.len(),
+                    args.len()
+                ),
+            );
+            for &a in args {
+                self.check_expr(a, None);
+            }
+            return ret_ty;
+        }
+        for (&arg, pty) in args.iter().zip(params.iter()) {
+            let aty = self.check_expr(arg, Some(pty));
+            self.expect_assignable(pty, &aty, self.ast.expr(arg).span);
+        }
+        if let Some(cur) = self.current_fn {
+            let cur_meta = &self.fn_sigs[cur].meta;
+            let cur_name = self.interner.resolve(self.fn_sigs[cur].name);
+            if cur_meta.effects.irq_safe && !irq_safe {
+                self.diags.error(
+                    "E0303",
+                    span,
+                    format!(
+                        "'@irq_safe' function '{cur_name}' cannot perform indirect call through non-'@irq_safe' function pointer '{}'",
+                        callee_ty.display()
+                    ),
+                );
+            } else if cur_meta.effects.no_fp && !no_fp {
+                self.diags.error(
+                    "E0303",
+                    span,
+                    format!(
+                        "'@no_fp' function '{cur_name}' cannot perform indirect call through non-'@no_fp' function pointer '{}'",
+                        callee_ty.display()
+                    ),
+                );
+            } else if cur_meta.effects.no_alloc && !no_alloc {
+                self.diags.error(
+                    "E0303",
+                    span,
+                    format!(
+                        "'@no_alloc' function '{cur_name}' cannot perform indirect call through non-'@no_alloc' function pointer '{}'",
+                        callee_ty.display()
+                    ),
+                );
+            }
+            self.indirect_call_sites
+                .push((cur, callee_ty.clone(), self.critical_depth > 0, span));
+            self.indirect_call_expr_types.insert(id, callee_ty);
+        }
+        self.expr_res[id.0 as usize] = ExprResolution::IndirectCall {
+            target,
+            params,
+            ret_ty: ret_ty.clone(),
+        };
+        ret_ty
+    }
+
+    fn matching_address_taken_targets(&self, fp_ty: &Ty) -> Vec<usize> {
+        let Ty::FnPtr {
+            params,
+            ret,
+            no_fp,
+            irq_safe,
+            no_alloc,
+            ..
+        } = fp_ty
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for &fid in &self.address_taken_fns {
+            let sig = &self.fn_sigs[fid];
+            if sig.params.len() != params.len() || sig.ret_ty != **ret {
+                continue;
+            }
+            if !sig
+                .params
+                .iter()
+                .zip(params.iter())
+                .all(|((_, st), pt)| st == pt)
+            {
+                continue;
+            }
+            if *irq_safe && !sig.meta.effects.irq_safe {
+                continue;
+            }
+            if *no_fp && !sig.meta.effects.no_fp {
+                continue;
+            }
+            if *no_alloc && sig.meta.is_alloc {
+                continue;
+            }
+            out.push(fid);
+        }
+        out.sort_unstable();
+        out
+    }
+
+    fn link_indirect_call_edges(&mut self) {
+        let sites = self.indirect_call_sites.clone();
+        for (caller, fp_ty, in_critical, span) in sites {
+            let max_stack = match &fp_ty {
+                Ty::FnPtr { max_stack, .. } => *max_stack,
+                _ => None,
+            };
+            let targets = self.matching_address_taken_targets(&fp_ty);
+            if let Some(cap) = max_stack {
+                self.indirect_stack_caps
+                    .entry(caller)
+                    .or_default()
+                    .push(cap);
+            }
+            for fid in targets {
+                self.call_graph.entry(caller).or_default().push((fid, span));
+                self.call_edges_crit
+                    .entry(caller)
+                    .or_default()
+                    .push((fid, in_critical, span));
+                if max_stack.is_none() {
+                    let list = self.indirect_call_targets.entry(caller).or_default();
+                    if !list.contains(&fid) {
+                        list.push(fid);
+                    }
+                }
+            }
+        }
+    }
+
+    fn indirect_call_expr_reads_volatile(&self, id: ExprId) -> bool {
+        let Some(fp_ty) = self.indirect_call_expr_types.get(&id) else {
+            return false;
+        };
+        let targets = self.matching_address_taken_targets(fp_ty);
+        !targets.is_empty()
+            && targets
+                .iter()
+                .all(|fid| self.fn_reads_volatile.get(fid).copied().unwrap_or(false))
     }
 
     fn compute_allocating_fns(&self) -> HashSet<usize> {
@@ -8738,6 +9179,9 @@ impl<'a> Checker<'a> {
                 } else if let Some((cty, cval)) = self.lookup_const(None, *sym) {
                     self.expr_res[id.0 as usize] = ExprResolution::ConstInt(cval);
                     cty
+                } else if let Some(fid) = self.lookup_fn(None, *sym) {
+                    self.expr_res[id.0 as usize] = ExprResolution::FnValue(fid);
+                    self.build_fn_value_ty(fid, expected, span)
                 } else if let Some(sid) = self.lookup_static_checked(None, *sym, span) {
                     self.record_static_read(sid, span);
                     self.expr_res[id.0 as usize] = ExprResolution::Static(sid);
@@ -8750,6 +9194,9 @@ impl<'a> Checker<'a> {
                 } else if let Some((cty, cval)) = self.lookup_const_checked(None, *sym, span) {
                     self.expr_res[id.0 as usize] = ExprResolution::ConstInt(cval);
                     cty
+                } else if let Some(fid) = self.lookup_fn_checked(None, *sym, span) {
+                    self.expr_res[id.0 as usize] = ExprResolution::FnValue(fid);
+                    self.build_fn_value_ty(fid, expected, span)
                 } else {
                     self.diags.error(
                         "E0060",
@@ -8783,6 +9230,9 @@ impl<'a> Checker<'a> {
                         {
                             self.expr_res[id.0 as usize] = ExprResolution::ConstInt(cval);
                             cty
+                        } else if let Some(fid) = self.lookup_fn(Some(target_mod), *field) {
+                            self.expr_res[id.0 as usize] = ExprResolution::FnValue(fid);
+                            self.build_fn_value_ty(fid, expected, *field_span)
                         } else if let Some(block_idx) =
                             self.lookup_mmio_checked(Some(target_mod), *field, *field_span)
                         {
@@ -8803,6 +9253,11 @@ impl<'a> Checker<'a> {
                         {
                             self.expr_res[id.0 as usize] = ExprResolution::ConstInt(cval);
                             cty
+                        } else if let Some(fid) =
+                            self.lookup_fn_checked(Some(target_mod), *field, *field_span)
+                        {
+                            self.expr_res[id.0 as usize] = ExprResolution::FnValue(fid);
+                            self.build_fn_value_ty(fid, expected, *field_span)
                         } else {
                             self.diags.error(
                                 "E0060",
@@ -9406,6 +9861,37 @@ impl<'a> Checker<'a> {
                 generic_args,
                 args,
             } => {
+                // Local variable or static holding a function pointer takes precedence when present
+                if generic_args.is_empty() {
+                    if let Some(v) = self.lookup_var(*callee).cloned() {
+                        if matches!(v.ty, Ty::FnPtr { .. }) {
+                            self.mark_var_used(*callee);
+                            let ret = self.check_indirect_call(
+                                id,
+                                IndirectCallTarget::Local(*callee),
+                                v.ty,
+                                args,
+                                span,
+                            );
+                            self.expr_types[id.0 as usize] = ret.clone();
+                            return ret;
+                        }
+                    } else if let Some(sid) = self.lookup_static(None, *callee) {
+                        let sty = self.statics[sid].ty.clone();
+                        if matches!(sty, Ty::FnPtr { .. }) {
+                            self.record_static_read(sid, *callee_span);
+                            let ret = self.check_indirect_call(
+                                id,
+                                IndirectCallTarget::Static(sid),
+                                sty,
+                                args,
+                                span,
+                            );
+                            self.expr_types[id.0 as usize] = ret.clone();
+                            return ret;
+                        }
+                    }
+                }
                 if generic_args.is_empty()
                     && self.lookup_fn(None, *callee).is_none()
                     && self.lookup_generic_fn(None, *callee).is_none()
@@ -9794,6 +10280,10 @@ impl<'a> Checker<'a> {
                     )
                 }
             }
+            ExprKind::IndirectCall { callee, args } => {
+                let cty = self.check_expr(*callee, None);
+                self.check_indirect_call(id, IndirectCallTarget::Expr(*callee), cty, args, span)
+            }
             ExprKind::Unary { op, expr } => {
                 let inner_ty = match op {
                     UnaryOp::Not => {
@@ -10129,7 +10619,7 @@ impl<'a> Checker<'a> {
                     self.check_fp_allowed(&src_ty, span);
                     self.check_fp_allowed(&target, span);
                 }
-                let ptr_cast = matches!(&src_ty, Ty::Ptr { .. })
+                let ptr_cast = matches!(&src_ty, Ty::Ptr { .. } | Ty::FnPtr { .. })
                     && (matches!(&target, Ty::Ptr { .. }) || target.is_int())
                     || (src_ty.is_int() && matches!(&target, Ty::Ptr { .. }));
                 let slice_cast = matches!(
@@ -10793,6 +11283,54 @@ impl<'a> Checker<'a> {
         {
             return;
         }
+        // Sound effect subtyping & stack-cap widening for function pointers:
+        // `@irq_safe fn(...)` -> `@no_fp fn(...)` / `@no_alloc fn(...)` -> `fn(...)`
+        if let (
+            Ty::FnPtr {
+                params: ep,
+                ret: er,
+                no_fp: e_nofp,
+                irq_safe: e_irq,
+                no_alloc: e_noalloc,
+                max_stack: e_stk,
+                ..
+            },
+            Ty::FnPtr {
+                params: ap,
+                ret: ar,
+                no_fp: a_nofp,
+                irq_safe: a_irq,
+                no_alloc: a_noalloc,
+                max_stack: a_stk,
+                ..
+            },
+        ) = (expected, actual)
+            && ep == ap
+            && er == ar
+        {
+            let effects_ok =
+                (!*e_irq || *a_irq) && (!*e_nofp || *a_nofp) && (!*e_noalloc || *a_noalloc);
+            let stack_ok = match (e_stk, a_stk) {
+                (None, _) => true,
+                (Some(ec), Some(ac)) => *ac <= *ec,
+                (Some(_), None) => false,
+            };
+            if effects_ok && stack_ok {
+                return;
+            }
+            if !effects_ok {
+                self.diags.error(
+                    "E0303",
+                    span,
+                    format!(
+                        "function pointer effect mismatch: expected '{}', found '{}'",
+                        expected.display(),
+                        actual.display()
+                    ),
+                );
+                return;
+            }
+        }
         self.diags.error(
             "E0073",
             span,
@@ -11158,6 +11696,29 @@ impl<'a> Checker<'a> {
         };
 
         let Some(fn_id) = fn_id_opt else {
+            // Fallback: struct field holding a function pointer (e.g. `vtable.read(buf)` / `dev.ops.write(x)`)
+            if generic_args.is_empty()
+                && let ImplTarget::Struct(si) = target
+                && let Some(&field_idx) = self.structs[si].field_index.get(&method)
+            {
+                let fty = self.structs[si].fields[field_idx].1.clone();
+                if matches!(fty, Ty::FnPtr { .. }) {
+                    self.check_struct_field_vis(si, field_idx, method_span);
+                    return self.check_indirect_call(
+                        id,
+                        IndirectCallTarget::StructField {
+                            receiver_place: place_opt,
+                            receiver_expr,
+                            struct_idx: si,
+                            field_idx,
+                            is_ptr,
+                        },
+                        fty,
+                        args,
+                        span,
+                    );
+                }
+            }
             if prechecked_args.is_none() {
                 for a in args {
                     self.check_expr(*a, None);
@@ -12104,7 +12665,13 @@ impl<'a> Checker<'a> {
                     .and_then(|fid| self.fn_reads_volatile.get(fid))
                     .copied()
                     .unwrap_or(false);
-                target_vol || args.iter().any(|&a| self.expr_reads_volatile(a))
+                let indirect_vol = self.indirect_call_expr_reads_volatile(id);
+                target_vol || indirect_vol || args.iter().any(|&a| self.expr_reads_volatile(a))
+            }
+            ExprKind::IndirectCall { callee, args } => {
+                self.indirect_call_expr_reads_volatile(id)
+                    || self.expr_reads_volatile(*callee)
+                    || args.iter().any(|&a| self.expr_reads_volatile(a))
             }
             ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } | ExprKind::Try(expr) => {
                 self.expr_reads_volatile(*expr)
@@ -12148,7 +12715,8 @@ impl<'a> Checker<'a> {
                     }
             }
             ExprKind::MethodCall { receiver, args, .. } => {
-                self.expr_reads_volatile(*receiver)
+                self.indirect_call_expr_reads_volatile(id)
+                    || self.expr_reads_volatile(*receiver)
                     || args.iter().any(|&a| self.expr_reads_volatile(a))
             }
             ExprKind::MmioAt { addr, .. } => self.expr_reads_volatile(*addr),
@@ -12722,6 +13290,18 @@ impl<'a> Checker<'a> {
     fn check_effects_and_call_graph(&mut self) {
         // 1. Effect compatibility across call edges
         let allocs = self.compute_allocating_fns();
+        for &(fid, sp) in &self.fn_value_no_alloc_checks {
+            if allocs.contains(&fid) {
+                self.diags.error(
+                    "E0303",
+                    sp,
+                    format!(
+                        "allocating function '{}' cannot be converted to a '@no_alloc' / '@irq_safe' function pointer",
+                        self.interner.resolve(self.fn_sigs[fid].name)
+                    ),
+                );
+            }
+        }
         let edges: Vec<(usize, usize, Span)> = self
             .call_graph
             .iter()

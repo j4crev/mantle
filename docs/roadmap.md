@@ -60,11 +60,11 @@ Bridge from single-core MCUs to multi-core SoCs, DPUs, and non-coherent DMA hard
 
 Enable heterogeneous runtime driver tables, C FFI callbacks, and preemptive multi-task schedulers while keeping Mantle's whole-program static safety guarantees intact.
 
-- [ ] **Effect-typed function pointers (`fn(...) -> R`)**
+- [x] **Effect-typed function pointers (`fn(...) -> R`)**
   - Add first-class function pointer types carrying Mantle effects (`fn(u32) -> bool`, `@no_fp fn(u32)`, `@irq_safe fn(u32)`) plus C-ABI function pointers for `extern "C"` callbacks.
   - Enforce sound effect subtyping/widening (`@irq_safe fn(...)` → `@no_fp fn(...)` → `fn(...)`) and `E0303` checking at indirect call sites.
   - Support function pointers in structs (driver vtables), arrays (dispatch tables), parameters, and `static` tables (emitted cleanly into `.rodata`).
-- [ ] **Sound whole-program static analysis for indirect calls**
+- [x] **Sound whole-program static analysis for indirect calls**
   - Default to **closed address-taken target sets**: track all address-taken functions in MIR and link each indirect call site to matching concrete targets (filtered by signature, effects, and nominal/vtable group where applicable).
   - Keep all four Mantle static analyses sound across indirect calls with zero annotation noise:
     - Exact `.stack_sizes` worst-case stack budgeting (`src/stack_audit.rs`)
@@ -72,7 +72,7 @@ Enable heterogeneous runtime driver tables, C FFI callbacks, and preemptive mult
     - Policy 2 cross-context IRQ race detection (`E0601`)
     - `wait` volatile-dependency (`E0201`) and `critical` unbounded-`wait` (`E0603`) checks
   - Optional `@stack(N)` cap on function pointer types (verified post-link against `.stack_sizes` at address-taken conversion sites) strictly as an opt-in contract for `extern "C"` callbacks or breaking overly conservative merged sets—never required by default across `-O0`/`-O2`/multi-arch builds.
-- [ ] **Multi-root / per-task stack auditing**
+- [x] **Multi-root / per-task stack auditing**
   - Extend `src/stack_audit.rs` beyond a single global `@entry` budget to audit multiple independent stack roots (e.g. `@task(stack = "8K")` or per-task / per-core stack budgets).
   - Prevent task spawners (`spawn(entry: fn() -> !, ...)`) from falsely charging a spawned task's stack onto the caller's stack; audit each task root (and shared vs dedicated IRQ stacks) against its own declared budget.
   - Surface per-task stack trees and budgets in `mantle size` and `mantle lsp` inlay hints.
