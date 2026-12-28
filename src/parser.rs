@@ -159,8 +159,8 @@ impl<'a> Parser<'a> {
                     attrs.push(attr);
                 }
             }
-            let export_tok = self.eat(TokenKind::KwExport);
-            let exported = export_tok.is_some();
+            let pub_tok = self.eat(TokenKind::KwPub);
+            let exported = pub_tok.is_some();
 
             if self.at(TokenKind::KwMmio) {
                 if !attrs.is_empty() {
@@ -253,11 +253,11 @@ impl<'a> Parser<'a> {
                         "attributes are not supported on 'impl' blocks",
                     );
                 }
-                if let Some(et) = export_tok {
+                if let Some(et) = pub_tok {
                     self.diags.error(
                         "E0014",
                         et.span,
-                        "'export' is not supported on 'impl' blocks; place 'export' on individual methods instead",
+                        "'pub' is not supported on 'impl' blocks; place 'pub' on individual methods instead",
                     );
                 }
                 if let Some(decl) = self.parse_impl() {
@@ -286,11 +286,11 @@ impl<'a> Parser<'a> {
                         "attributes are not supported on 'static_assert'",
                     );
                 }
-                if let Some(et) = export_tok {
+                if let Some(et) = pub_tok {
                     self.diags.error(
                         "E0014",
                         et.span,
-                        "'export' is not supported on 'static_assert'",
+                        "'pub' is not supported on 'static_assert'",
                     );
                 }
                 if let Some(decl) = self.parse_static_assert_item() {
@@ -306,11 +306,11 @@ impl<'a> Parser<'a> {
                         "attributes are not supported on 'import' declarations",
                     );
                 }
-                if let Some(et) = export_tok {
+                if let Some(et) = pub_tok {
                     self.diags.error(
                         "E0014",
                         et.span,
-                        "'export' is not supported on 'import' declarations",
+                        "'pub' is not supported on 'import' declarations",
                     );
                 }
                 if let Some(decl) = self.parse_import() {
@@ -349,7 +349,7 @@ impl<'a> Parser<'a> {
                     | TokenKind::KwType
                     | TokenKind::KwStaticAssert
                     | TokenKind::KwImport
-                    | TokenKind::KwExport
+                    | TokenKind::KwPub
                     | TokenKind::At
             )
         {
@@ -817,7 +817,7 @@ impl<'a> Parser<'a> {
         let exported = if default_exported {
             true
         } else {
-            self.eat(TokenKind::KwExport).is_some()
+            self.eat(TokenKind::KwPub).is_some()
         };
         let (name, name_span) = self.expect_ident("bitfield name")?;
         self.expect(TokenKind::Colon, "':'")?;
@@ -1133,7 +1133,7 @@ impl<'a> Parser<'a> {
                     }
                 }
             } else {
-                let f_exported = self.eat(TokenKind::KwExport).is_some();
+                let f_exported = self.eat(TokenKind::KwPub).is_some();
                 let (f_name, f_span) = self.expect_ident("field name")?;
                 self.expect(TokenKind::Colon, "':'")?;
                 let f_ty = self.parse_type()?;
@@ -1235,12 +1235,12 @@ impl<'a> Parser<'a> {
                     m_attrs.push(a);
                 }
             }
-            let m_exported = self.eat(TokenKind::KwExport).is_some();
+            let m_exported = self.eat(TokenKind::KwPub).is_some();
             if let Some(m) = self.parse_fn(m_attrs, m_exported) {
                 methods.push(m);
             } else {
                 while !self.at(TokenKind::KwFn)
-                    && !self.at(TokenKind::KwExport)
+                    && !self.at(TokenKind::KwPub)
                     && !self.at(TokenKind::At)
                     && !self.at(TokenKind::RBrace)
                     && !self.at_eof()

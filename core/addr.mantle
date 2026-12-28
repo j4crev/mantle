@@ -3,70 +3,70 @@
 
 import "result.mantle";
 
-export enum AddrErr: u8 {
+pub enum AddrErr: u8 {
     Null = 1,
     Misaligned = 2,
     OutOfBounds = 3,
 }
 
 @transparent
-export struct PhysAddr {
+pub struct PhysAddr {
     raw: usize,
 }
 
 impl PhysAddr {
-    export const fn new(addr: usize) -> Self {
+    pub const fn new(addr: usize) -> Self {
         return PhysAddr { raw: addr };
     }
 
-    export fn as_usize(self) -> usize {
+    pub fn as_usize(self) -> usize {
         return self.raw;
     }
 
-    export fn offset(self, delta: usize) -> Self {
+    pub fn offset(self, delta: usize) -> Self {
         return PhysAddr { raw: self.raw +% delta };
     }
 
-    export fn is_aligned(self, align: usize) -> bool {
+    pub fn is_aligned(self, align: usize) -> bool {
         return align > 0 && (self.raw & (align - 1)) == 0;
     }
 }
 
 @transparent
-export struct VirtAddr {
+pub struct VirtAddr {
     raw: usize,
 }
 
 impl VirtAddr {
-    export fn new(addr: usize) -> Self {
+    pub fn new(addr: usize) -> Self {
         return VirtAddr { raw: addr };
     }
 
-    export fn as_usize(self) -> usize {
+    pub fn as_usize(self) -> usize {
         return self.raw;
     }
 
-    export fn offset(self, delta: usize) -> Self {
+    pub fn offset(self, delta: usize) -> Self {
         return VirtAddr { raw: self.raw +% delta };
     }
 }
 
-// Encapsulated untrusted user-space pointer: raw address is private (`export` omitted),
+// Encapsulated untrusted user-space pointer: raw address is private (`pub` omitted),
 // forcing callers through explicit alignment and user-limit validation before access.
-export struct UserPtr<T> {
+pub struct UserPtr<T> {
     addr: usize,
 }
 
 impl<T> UserPtr<T> {
-    export fn from_raw(addr: usize) -> Self {
+    pub fn from_raw(addr: usize) -> Self {
         return UserPtr { addr: addr };
     }
 
-    export fn raw_addr(self) -> usize {
+    pub fn raw_addr(self) -> usize {
         return self.addr;
     }
 
-    export fn validate(self, user_limit: usize) -> Result<usize, AddrErr> {
+    pub fn validate(self, user_limit: usize) -> Result<usize, AddrErr> {
         if self.addr == 0 {
             return Result::Err(AddrErr::Null);
         }
@@ -82,13 +82,13 @@ impl<T> UserPtr<T> {
         return Result::Ok(self.addr);
     }
 
-    export fn read_checked(self, user_limit: usize) -> Result<T, AddrErr> {
+    pub fn read_checked(self, user_limit: usize) -> Result<T, AddrErr> {
         let valid_addr: usize = self.validate(user_limit)?;
         let p: *const T = valid_addr as *const T;
         return Result::Ok(*p);
     }
 
-    export fn write_checked(self, user_limit: usize, val: T) -> Result<bool, AddrErr> {
+    pub fn write_checked(self, user_limit: usize, val: T) -> Result<bool, AddrErr> {
         let valid_addr: usize = self.validate(user_limit)?;
         let p: *T = valid_addr as *T;
         *p = val;

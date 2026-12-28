@@ -2983,10 +2983,10 @@ fn tier3_lsp_completion_symbols_references_inlay_hints_and_unsaved_imports() {
     let b_path = dir.join("b.mantle");
     let a_path = dir.join("a.mantle");
     let main_path = dir.join("main.mantle");
-    std::fs::write(&b_path, "export const MAGIC: u32 = 1;\n").unwrap();
+    std::fs::write(&b_path, "pub const MAGIC: u32 = 1;\n").unwrap();
     std::fs::write(
         &a_path,
-        "import \"b.mantle\";\nexport fn get_magic() -> u32 { return MAGIC; }\n",
+        "import \"b.mantle\";\npub fn get_magic() -> u32 { return MAGIC; }\n",
     )
     .unwrap();
 
@@ -3102,7 +3102,7 @@ fn demo() -> u32 {
                     (
                         "text".into(),
                         JsonVal::Str(
-                            "import \"b.mantle\";\nexport fn get_magic() -> u32 { return MAGIC; }\n"
+                            "import \"b.mantle\";\npub fn get_magic() -> u32 { return MAGIC; }\n"
                                 .into(),
                         ),
                     ),
@@ -3146,7 +3146,7 @@ fn demo() -> u32 {
                     "contentChanges".into(),
                     JsonVal::Arr(vec![JsonVal::Obj(vec![(
                         "text".into(),
-                        JsonVal::Str("export const MAGIC: u32 = 1;\n".into()),
+                        JsonVal::Str("pub const MAGIC: u32 = 1;\n".into()),
                     )])]),
                 ),
             ]),
@@ -3450,6 +3450,226 @@ fn kmain() -> ! {
     ] {
         assert!(repo.get(key).is_some(), "missing TextMate repo '{key}'");
     }
+
+    // 4. Validate VS Code extension manifest, language-configuration, and synced grammar
+    let vscode_pkg_raw = std::fs::read_to_string("editors/vscode/package.json")
+        .expect("missing editors/vscode/package.json");
+    let vscode_pkg =
+        parse_json(&vscode_pkg_raw).expect("editors/vscode/package.json must be valid JSON");
+    assert_eq!(
+        vscode_pkg.get("main"),
+        Some(&JsonVal::Str("./extension.js".into()))
+    );
+    let vscode_lang_cfg_raw = std::fs::read_to_string("editors/vscode/language-configuration.json")
+        .expect("missing editors/vscode/language-configuration.json");
+    parse_json(&vscode_lang_cfg_raw)
+        .expect("editors/vscode/language-configuration.json must be valid JSON");
+    let vscode_tm_raw = std::fs::read_to_string("editors/vscode/syntaxes/mantle.tmLanguage.json")
+        .expect("missing editors/vscode/syntaxes/mantle.tmLanguage.json");
+    assert_eq!(
+        vscode_tm_raw, tm_raw,
+        "editors/vscode/syntaxes/mantle.tmLanguage.json drifted from editors/syntaxes/mantle.tmLanguage.json"
+    );
+
+    // 5. Verify didClose clears diagnostics, watched-file changes republish, and percent-encoded URIs + newer semantic tokens work
+    let dir = std::env::temp_dir().join("mantle_lsp_space dir");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let fpath = dir.join("probe.mantle");
+    let probe_src =
+        "fn p(x: MaybeUninit<u32>) -> u32 {\n    cpu_relax();\n    return x.assume_init();\n}\n";
+    std::fs::write(&fpath, probe_src).unwrap();
+    let encoded_uri = format!("file://{}", fpath.display().to_string().replace(' ', "%20"));
+    let open_probe = JsonVal::Obj(vec![
+        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+        ("method".into(), JsonVal::Str("textDocument/didOpen".into())),
+        (
+            "params".into(),
+            JsonVal::Obj(vec![(
+                "textDocument".into(),
+                JsonVal::Obj(vec![
+                    ("uri".into(), JsonVal::Str(encoded_uri.clone())),
+                    ("languageId".into(), JsonVal::Str("mantle".into())),
+                    ("version".into(), JsonVal::Num(1)),
+                    ("text".into(), JsonVal::Str(probe_src.into())),
+                ]),
+            )]),
+        ),
+    ]);
+    let _ = server.handle_message(&open_probe);
+    let probe_tok_req = JsonVal::Obj(vec![
+        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+        ("id".into(), JsonVal::Num(3)),
+        (
+            "method".into(),
+            JsonVal::Str("textDocument/semanticTokens/full".into()),
+        ),
+        (
+            "params".into(),
+            JsonVal::Obj(vec![(
+                "textDocument".into(),
+                JsonVal::Obj(vec![("uri".into(), JsonVal::Str(encoded_uri.clone()))]),
+            )]),
+        ),
+    ]);
+    let (ptres, _) = server.handle_message(&probe_tok_req);
+    let pnums: Vec<u32> = match ptres[0].get("result").and_then(|r| r.get("data")) {
+        Some(JsonVal::Arr(arr)) => arr.iter().map(|v| v.as_i64().unwrap() as u32).collect(),
+        other => panic!("unexpected probe semanticTokens: {other:?}"),
+    };
+    let plines: Vec<&str> = probe_src.lines().collect();
+    let mut pdecoded = Vec::new();
+    let (mut pl, mut pc) = (0u32, 0u32);
+    for &[dl, dc, len, tt, mods] in pnums.as_chunks::<5>().0 {
+        pl += dl;
+        pc = if dl == 0 { pc + dc } else { dc };
+        let txt = &plines[pl as usize][pc as usize..(pc + len) as usize];
+        pdecoded.push((SEMANTIC_TOKEN_TYPES[tt as usize], mods, txt));
+    }
+    assert!(
+        pdecoded
+            .iter()
+            .any(|d| d.2 == "MaybeUninit" && d.0 == "type" && (d.1 & 16) != 0)
+    );
+    assert!(
+        pdecoded
+            .iter()
+            .any(|d| d.2 == "cpu_relax" && d.0 == "function" && (d.1 & 16) != 0)
+    );
+
+    let watch_msg = JsonVal::Obj(vec![
+        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+        (
+            "method".into(),
+            JsonVal::Str("workspace/didChangeWatchedFiles".into()),
+        ),
+        ("params".into(), JsonVal::Obj(vec![])),
+    ]);
+    let (wres, _) = server.handle_message(&watch_msg);
+    assert!(wres.iter().any(|m| {
+        m.get("params")
+            .and_then(|p| p.get("uri"))
+            .and_then(|u| u.as_str())
+            == Some(encoded_uri.as_str())
+    }));
+
+    let close_msg = JsonVal::Obj(vec![
+        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+        (
+            "method".into(),
+            JsonVal::Str("textDocument/didClose".into()),
+        ),
+        (
+            "params".into(),
+            JsonVal::Obj(vec![(
+                "textDocument".into(),
+                JsonVal::Obj(vec![("uri".into(), JsonVal::Str(encoded_uri.clone()))]),
+            )]),
+        ),
+    ]);
+    let (cres, _) = server.handle_message(&close_msg);
+    assert!(!cres.is_empty());
+    assert_eq!(
+        cres[0].get("method"),
+        Some(&JsonVal::Str("textDocument/publishDiagnostics".into()))
+    );
+    assert_eq!(
+        cres[0].get("params").and_then(|p| p.get("uri")),
+        Some(&JsonVal::Str(encoded_uri.clone()))
+    );
+    assert_eq!(
+        cres[0].get("params").and_then(|p| p.get("diagnostics")),
+        Some(&JsonVal::Arr(Vec::new()))
+    );
+
+    // 6. Cross-file diagnostic propagation: editing an imported file to add `pub` immediately clears E0085 in open importer
+    let uart_path = dir.join("uart.mantle");
+    let main_path = dir.join("main.mantle");
+    let uart_priv = "fn puts() {}\n";
+    let uart_pub = "pub fn puts() {}\n";
+    let main_src = "import uart from \"uart.mantle\";\nfn kmain() { uart.puts(); }\n";
+    std::fs::write(&uart_path, uart_priv).unwrap();
+    std::fs::write(&main_path, main_src).unwrap();
+    let uart_uri = format!(
+        "file://{}",
+        uart_path.display().to_string().replace(' ', "%20")
+    );
+    let main_uri = format!(
+        "file://{}",
+        main_path.display().to_string().replace(' ', "%20")
+    );
+    let open_doc = |u: &str, txt: &str| {
+        JsonVal::Obj(vec![
+            ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+            ("method".into(), JsonVal::Str("textDocument/didOpen".into())),
+            (
+                "params".into(),
+                JsonVal::Obj(vec![(
+                    "textDocument".into(),
+                    JsonVal::Obj(vec![
+                        ("uri".into(), JsonVal::Str(u.into())),
+                        ("languageId".into(), JsonVal::Str("mantle".into())),
+                        ("version".into(), JsonVal::Num(1)),
+                        ("text".into(), JsonVal::Str(txt.into())),
+                    ]),
+                )]),
+            ),
+        ])
+    };
+    let (m_open, _) = server.handle_message(&open_doc(&main_uri, main_src));
+    let m_open_diags = match m_open[0].get("params").and_then(|p| p.get("diagnostics")) {
+        Some(JsonVal::Arr(a)) => a,
+        other => panic!("expected main diags: {other:?}"),
+    };
+    assert!(
+        m_open_diags
+            .iter()
+            .any(|d| d.get("code") == Some(&JsonVal::Str("E0085".into()))),
+        "expected E0085 before pub: {m_open_diags:?}"
+    );
+    let _ = server.handle_message(&open_doc(&uart_uri, uart_priv));
+    let edit_uart = JsonVal::Obj(vec![
+        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+        (
+            "method".into(),
+            JsonVal::Str("textDocument/didChange".into()),
+        ),
+        (
+            "params".into(),
+            JsonVal::Obj(vec![
+                (
+                    "textDocument".into(),
+                    JsonVal::Obj(vec![
+                        ("uri".into(), JsonVal::Str(uart_uri.clone())),
+                        ("version".into(), JsonVal::Num(2)),
+                    ]),
+                ),
+                (
+                    "contentChanges".into(),
+                    JsonVal::Arr(vec![JsonVal::Obj(vec![(
+                        "text".into(),
+                        JsonVal::Str(uart_pub.into()),
+                    )])]),
+                ),
+            ]),
+        ),
+    ]);
+    let (u_change, _) = server.handle_message(&edit_uart);
+    let main_repub = u_change
+        .iter()
+        .find(|m| {
+            m.get("params")
+                .and_then(|p| p.get("uri"))
+                .and_then(|u| u.as_str())
+                == Some(main_uri.as_str())
+        })
+        .expect("editing uart.mantle must republish diagnostics for open main.mantle");
+    assert_eq!(
+        main_repub.get("params").and_then(|p| p.get("diagnostics")),
+        Some(&JsonVal::Arr(Vec::new())),
+        "E0085 in main.mantle should clear immediately after marking pub in uart.mantle"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -4588,24 +4808,24 @@ fn bad(f: *Flags) -> *const u16 { return &f.raw; }
 }
 
 #[test]
-fn phase1_export_visibility_rules_and_fmt() {
-    let dir = std::env::temp_dir().join(format!("mantle_export_vis_{}", std::process::id()));
+fn phase1_pub_visibility_rules_and_fmt() {
+    let dir = std::env::temp_dir().join(format!("mantle_pub_vis_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
-    let lib_src = r#"export const MAX: u32 = 64;
+    let lib_src = r#"pub const MAX: u32 = 64;
 const SECRET_CONST: u32 = 7;
 
-export struct Boxed {
-    export tag: u32,
+pub struct Boxed {
+    pub tag: u32,
     secret: u32,
 }
 
 impl Boxed {
-    export fn new(t: u32, s: u32) -> Self {
+    pub fn new(t: u32, s: u32) -> Self {
         return Boxed { tag: t, secret: s };
     }
-    export fn read_secret(&self) -> u32 {
+    pub fn read_secret(&self) -> u32 {
         return self.internal();
     }
     fn internal(&self) -> u32 {
@@ -4617,13 +4837,13 @@ fn helper() -> u32 {
     return 100;
 }
 
-export fn run_ok() -> u32 {
+pub fn run_ok() -> u32 {
     return helper();
 }
 "#;
     std::fs::write(dir.join("lib.mantle"), lib_src).unwrap();
 
-    // 1. Positive: exported items, exported field, exported methods, and local helper shadowing private helper
+    // 1. Positive: pub items, pub field, pub methods, and local helper shadowing private helper
     let ok_path = dir.join("ok.mantle");
     std::fs::write(
         &ok_path,
@@ -4642,7 +4862,7 @@ fn main_ok() -> u32 {
     )
     .unwrap();
     let board = mantle::layout::BoardProfile::riscv64_qemu_virt();
-    mantle::driver::check_file(&ok_path, &board).expect("valid exported usage should pass");
+    mantle::driver::check_file(&ok_path, &board).expect("valid pub usage should pass");
 
     // 2. Negative cases: private fn, private const, private field, struct lit with private field, private method, offset_of private field
     let bad_cases = [
@@ -4682,11 +4902,11 @@ fn main_ok() -> u32 {
         );
     }
 
-    // 3. Formatter round-trip on `export` syntax
+    // 3. Formatter round-trip on `pub` syntax
     let formatted = mantle::fmt::format_source(lib_src).expect("format failed");
     assert_eq!(
         formatted, lib_src,
-        "export syntax should format cleanly and idempotently"
+        "pub syntax should format cleanly and idempotently"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

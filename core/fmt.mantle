@@ -1,12 +1,12 @@
 // Stack-bounded, zero-allocation, zero-hidden-runtime-call formatting helpers.
 
-export struct BufWriter<const N: usize> {
+pub struct BufWriter<const N: usize> {
     buf: [u8; N],
     len: usize,
 }
 
 impl<const N: usize> BufWriter<N> {
-    export fn new() -> Self {
+    pub fn new() -> Self {
         static_assert(N > 0, "BufWriter capacity must be > 0");
         return BufWriter {
             buf: [0; N],
@@ -14,19 +14,19 @@ impl<const N: usize> BufWriter<N> {
         };
     }
 
-    export fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         return self.len;
     }
 
-    export fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.len = 0;
     }
 
-    export fn as_slice(&self) -> []const u8 {
+    pub fn as_slice(&self) -> []const u8 {
         return self.buf[0..self.len];
     }
 
-    export fn write_byte(&mut self, b: u8) -> bool {
+    pub fn write_byte(&mut self, b: u8) -> bool {
         if self.len >= N {
             return false;
         }
@@ -35,7 +35,7 @@ impl<const N: usize> BufWriter<N> {
         return true;
     }
 
-    export fn write_str(&mut self, s: []const u8) -> usize {
+    pub fn write_str(&mut self, s: []const u8) -> usize {
         let mut written: usize = 0;
         for b in s {
             if !self.write_byte(b) {
@@ -46,7 +46,7 @@ impl<const N: usize> BufWriter<N> {
         return written;
     }
 
-    export fn write_u64(&mut self, val: u64) -> usize {
+    pub fn write_u64(&mut self, val: u64) -> usize {
         let mut digits: [u8; 20] = [0; 20];
         let mut count: usize = 0;
         let mut n: u64 = val;
@@ -74,7 +74,7 @@ impl<const N: usize> BufWriter<N> {
         return written;
     }
 
-    export fn write_hex(&mut self, val: u64) -> usize {
+    pub fn write_hex(&mut self, val: u64) -> usize {
         let mut written: usize = self.write_str("0x");
         let mut started: bool = false;
         let mut shift: u64 = 60;
@@ -101,7 +101,7 @@ impl<const N: usize> BufWriter<N> {
     }
 }
 
-export fn write_u64_with(putc: @no_alloc fn(u8), val: u64) {
+pub fn write_u64_with(putc: @no_alloc fn(u8), val: u64) {
     let mut digits: [u8; 20] = [0; 20];
     let mut count: usize = 0;
     let mut n: u64 = val;

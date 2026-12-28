@@ -1,0 +1,93 @@
+{
+  "name": "mantle",
+  "displayName": "Mantle Language Support",
+  "description": "Syntax highlighting and Language Server (LSP) support for the Mantle bare-metal systems programming language.",
+  "version": "0.1.0",
+  "publisher": "mantle-lang",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "keywords": [
+    "mantle",
+    "bare-metal",
+    "embedded",
+    "systems",
+    "mmio",
+    "lsp",
+    "riscv",
+    "arm"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "mantle",
+        "aliases": [
+          "Mantle",
+          "mantle"
+        ],
+        "extensions": [
+          ".mantle"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "mantle",
+        "scopeName": "source.mantle",
+        "path": "./syntaxes/mantle.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "mantle.restartServer",
+        "title": "Mantle: Restart Language Server"
+      }
+    ],
+    "configuration": {
+      "title": "Mantle",
+      "properties": {
+        "mantle.server.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the built-in Mantle Language Server (`mantle lsp`)."
+        },
+        "mantle.server.path": {
+          "type": "string",
+          "default": "mantle",
+          "description": "Path to the `mantle` CLI executable (defaults to `mantle` on PATH)."
+        },
+        "mantle.server.board": {
+          "type": "string",
+          "default": "",
+          "enum": [
+            "",
+            "riscv64-qemu-virt",
+            "riscv64-qemu-virt-fp",
+            "riscv32-esp32c3",
+            "aarch64-qemu-virt",
+            "arm-cortex-m0+",
+            "arm-cortex-m4",
+            "arm-cortex-m4f",
+            "arm-cortex-m4-qemu",
+            "arm-cortex-m33",
+            "x86_64-freestanding",
+            "x86_64-pvh"
+          ],
+          "description": "Fallback board profile passed via `--board` to `mantle lsp` when no `mantle.toml` is found."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "sync-grammar": "node -e \"require('fs').copyFileSync('../syntaxes/mantle.tmLanguage.json', 'syntaxes/mantle.tmLanguage.json')\"",
+    "vscode:prepublish": "npm run sync-grammar"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  }
+}

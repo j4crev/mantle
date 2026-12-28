@@ -7,6 +7,19 @@ Mantle provides **editor-agnostic highlighting and IDE intelligence** through tw
 
 ---
 
+## VS Code / Cursor ([vscode/](vscode/))
+
+A ready-to-use VS Code extension lives in [editors/vscode/](vscode/). It bundles the TextMate grammar, language configuration, and a `vscode-languageclient` wrapper for `mantle lsp` (semantic tokens, live diagnostics, hardware-aware hover, inlay hints, completions, go-to-definition, references, document symbols, and formatting).
+
+```sh
+cd editors/vscode
+npm install
+# Symlink into your VS Code extensions dir (or ~/.vscode-server/extensions for Remote-SSH):
+ln -sfn "$(pwd)" ~/.vscode/extensions/mantle-lang.mantle-0.1.0
+```
+
+Then run **Developer: Reload Window** in VS Code. See [editors/vscode/README.md](vscode/README.md) for settings, `.vsix` packaging, and Marketplace publishing steps.
+
 ## Neovim (`nvim-lspconfig` / built-in `vim.lsp`)
 
 ```lua

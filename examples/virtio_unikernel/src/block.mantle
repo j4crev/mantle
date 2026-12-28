@@ -2,9 +2,9 @@
 
 import res from "core/result.mantle";
 
-export const SECTOR_SIZE: usize = 512;
+pub const SECTOR_SIZE: usize = 512;
 
-export enum BlkErr: u8 {
+pub enum BlkErr: u8 {
     NoDevice = 1,
     BadVersion = 2,
     FeatureReject = 3,
@@ -15,24 +15,24 @@ export enum BlkErr: u8 {
     Timeout = 8,
 }
 
-export struct BlockDevOps {
-    export read_sector: @no_alloc fn(*u8, u64, []u8) -> res.Result<usize, BlkErr>,
-    export write_sector: @no_alloc fn(*u8, u64, []const u8) -> res.Result<usize, BlkErr>,
-    export capacity_sectors: @no_alloc fn(*u8) -> u64,
+pub struct BlockDevOps {
+    pub read_sector: @no_alloc fn(*u8, u64, []u8) -> res.Result<usize, BlkErr>,
+    pub write_sector: @no_alloc fn(*u8, u64, []const u8) -> res.Result<usize, BlkErr>,
+    pub capacity_sectors: @no_alloc fn(*u8) -> u64,
 }
 
-export struct BlockDevice {
+pub struct BlockDevice {
     ctx: *u8,
     ops: BlockDevOps,
 }
 
 impl BlockDevice {
-    export fn new(ctx: *u8, ops: BlockDevOps) -> Self {
+    pub fn new(ctx: *u8, ops: BlockDevOps) -> Self {
         return BlockDevice { ctx: ctx, ops: ops };
     }
 
     @no_alloc
-    export fn read_sector(&self, lba: u64, dst: []u8) -> res.Result<usize, BlkErr> {
+    pub fn read_sector(&self, lba: u64, dst: []u8) -> res.Result<usize, BlkErr> {
         if dst.len < SECTOR_SIZE {
             return res.Result::Err(BlkErr::BadBufLen);
         }
@@ -40,7 +40,7 @@ impl BlockDevice {
     }
 
     @no_alloc
-    export fn write_sector(&self, lba: u64, src: []const u8) -> res.Result<usize, BlkErr> {
+    pub fn write_sector(&self, lba: u64, src: []const u8) -> res.Result<usize, BlkErr> {
         if src.len < SECTOR_SIZE {
             return res.Result::Err(BlkErr::BadBufLen);
         }
@@ -48,7 +48,7 @@ impl BlockDevice {
     }
 
     @no_alloc
-    export fn capacity_sectors(&self) -> u64 {
+    pub fn capacity_sectors(&self) -> u64 {
         return self.ops.capacity_sectors(self.ctx);
     }
 }
@@ -57,20 +57,20 @@ impl BlockDevice {
 // In-memory RamDisk backend (16 sectors = 8 KiB) implementing `BlockDevOps`
 // -----------------------------------------------------------------------------
 
-export const RAMDISK_SECTORS: usize = 16;
+pub const RAMDISK_SECTORS: usize = 16;
 
-export struct RamDisk {
+pub struct RamDisk {
     sectors: [[u8; 512]; 16],
 }
 
 impl RamDisk {
-    export const fn zeroed() -> Self {
+    pub const fn zeroed() -> Self {
         return RamDisk {
             sectors: [[0; 512]; 16],
         };
     }
 
-    export fn clear(&mut self) {
+    pub fn clear(&mut self) {
         for s in 0..RAMDISK_SECTORS {
             for b in 0..SECTOR_SIZE {
                 self.sectors[s][b] = 0;
@@ -78,7 +78,7 @@ impl RamDisk {
         }
     }
 
-    export fn as_block_device(&mut self) -> BlockDevice {
+    pub fn as_block_device(&mut self) -> BlockDevice {
         let ops: BlockDevOps = BlockDevOps {
             read_sector: ramdisk_read,
             write_sector: ramdisk_write,

@@ -426,7 +426,7 @@ impl LspServer {
                 {
                     self.docs.insert(uri.to_owned(), text.to_owned());
                     self.cache.clear();
-                    return (vec![self.publish_diagnostics(uri)], false);
+                    return (self.publish_all_open_diagnostics(Some(uri)), false);
                 }
                 (Vec::new(), false)
             }
@@ -437,7 +437,7 @@ impl LspServer {
                     .and_then(|v| v.as_str())
                 {
                     self.cache.clear();
-                    return (vec![self.publish_diagnostics(uri)], false);
+                    return (self.publish_all_open_diagnostics(Some(uri)), false);
                 }
                 (Vec::new(), false)
             }
@@ -449,8 +449,28 @@ impl LspServer {
                 {
                     self.docs.remove(uri);
                     self.cache.clear();
+                    let mut msgs = vec![JsonVal::Obj(vec![
+                        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+                        (
+                            "method".into(),
+                            JsonVal::Str("textDocument/publishDiagnostics".into()),
+                        ),
+                        (
+                            "params".into(),
+                            JsonVal::Obj(vec![
+                                ("uri".into(), JsonVal::Str(uri.to_owned())),
+                                ("diagnostics".into(), JsonVal::Arr(Vec::new())),
+                            ]),
+                        ),
+                    ])];
+                    msgs.extend(self.publish_all_open_diagnostics(None));
+                    return (msgs, false);
                 }
                 (Vec::new(), false)
+            }
+            "workspace/didChangeWatchedFiles" => {
+                self.cache.clear();
+                (self.publish_all_open_diagnostics(None), false)
             }
             "textDocument/hover" => {
                 let res = self.handle_hover(params).unwrap_or(JsonVal::Null);
@@ -694,6 +714,24 @@ impl LspServer {
             self.cache.insert(uri.to_owned(), doc);
         }
         self.cache.get(uri)
+    }
+
+    fn publish_all_open_diagnostics(&mut self, primary_uri: Option<&str>) -> Vec<JsonVal> {
+        let mut uris: Vec<String> = Vec::with_capacity(self.docs.len());
+        if let Some(p) = primary_uri
+            && self.docs.contains_key(p)
+        {
+            uris.push(p.to_owned());
+        }
+        let mut others: Vec<String> = self
+            .docs
+            .keys()
+            .filter(|u| primary_uri != Some(u.as_str()))
+            .cloned()
+            .collect();
+        others.sort();
+        uris.extend(others);
+        uris.iter().map(|u| self.publish_diagnostics(u)).collect()
     }
 
     fn publish_diagnostics(&mut self, uri: &str) -> JsonVal {
@@ -1007,7 +1045,7 @@ fn compute_semantic_tokens(doc: &AnalyzedDoc, src: &str) -> Vec<u32> {
             | TokenKind::KwDefer
             | TokenKind::KwImpl
             | TokenKind::KwImport
-            | TokenKind::KwExport => {
+            | TokenKind::KwPub => {
                 raw.push((s, e, ST_KEYWORD, 0));
             }
             TokenKind::IntLit | TokenKind::FloatLit => {
@@ -1054,6 +1092,7 @@ fn compute_semantic_tokens(doc: &AnalyzedDoc, src: &str) -> Vec<u32> {
                         | "AtomicU32"
                         | "AtomicU64"
                         | "AtomicUsize"
+                        | "MaybeUninit"
                 ) {
                     (ST_TYPE, MOD_DEFAULT_LIBRARY)
                 } else if matches!(
@@ -1072,6 +1111,11 @@ fn compute_semantic_tokens(doc: &AnalyzedDoc, src: &str) -> Vec<u32> {
                         | "dmb"
                         | "dsb"
                         | "isb"
+                        | "cpu_relax"
+                        | "dcache_clean"
+                        | "dcache_invalidate"
+                        | "dcache_clean_invalidate"
+                        | "icache_invalidate"
                         | "assert"
                         | "assert_eq"
                 ) {
@@ -1120,6 +1164,7 @@ fn compute_semantic_tokens(doc: &AnalyzedDoc, src: &str) -> Vec<u32> {
             }
             TokenKind::Arrow
             | TokenKind::FatArrow
+            | TokenKind::Question
             | TokenKind::DotDot
             | TokenKind::DotDotEq
             | TokenKind::Eq
@@ -2672,7 +2717,43 @@ fn rpc_response(id: Option<JsonVal>, result: JsonVal) -> JsonVal {
 }
 
 fn uri_to_path(uri: &str) -> Option<PathBuf> {
-    uri.strip_prefix("file://").map(PathBuf::from)
+    let raw = uri.strip_prefix("file://")?;
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            decoded.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let s = String::from_utf8(decoded).ok()?;
+    // Handle Windows file URIs like `file:///c%3A/Users/...` -> `c:/Users/...`
+    let normalized = if s.len() >= 3
+        && s.as_bytes()[0] == b'/'
+        && s.as_bytes()[1].is_ascii_alphabetic()
+        && s.as_bytes()[2] == b':'
+    {
+        &s[1..]
+    } else {
+        &s
+    };
+    Some(PathBuf::from(normalized))
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn path_to_uri(path: &Path) -> String {

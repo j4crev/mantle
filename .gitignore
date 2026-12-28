@@ -3,3 +3,5 @@
 *.ll
 *.o
 *.elf
+editors/vscode/node_modules/
+*.vsix

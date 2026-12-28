@@ -12,10 +12,10 @@ import slab from "core/slab.mantle";
 import addr from "core/addr.mantle";
 import blk from "block.mantle";
 
-export const RECORD_MAGIC: u32 = 0x4D4B_5631; // "MKV1"
-export const MAX_RECORDS: usize = 8;
+pub const RECORD_MAGIC: u32 = 0x4D4B_5631; // "MKV1"
+pub const MAX_RECORDS: usize = 8;
 
-export enum KvErr: u8 {
+pub enum KvErr: u8 {
     Io = 1,
     CorruptCrc = 2,
     BadMagic = 3,
@@ -37,28 +37,28 @@ struct RecordHeader {
 
 static_assert(size_of(RecordHeader) == 16, "RecordHeader must be 16 bytes on disk");
 
-export struct IndexEntry {
-    export lba: u64,
-    export seq: u32,
-    export key_hash: u32,
-    export key_len: u16,
-    export val_len: u16,
+pub struct IndexEntry {
+    pub lba: u64,
+    pub seq: u32,
+    pub key_hash: u32,
+    pub key_len: u16,
+    pub val_len: u16,
 }
 
-export struct AuditEvent {
-    export seq: u32,
-    export lba: u64,
-    export is_write: bool,
+pub struct AuditEvent {
+    pub seq: u32,
+    pub lba: u64,
+    pub is_write: bool,
 }
 
-export struct UserPutReq {
-    export key_id: u32,
-    export value: u64,
+pub struct UserPutReq {
+    pub key_id: u32,
+    pub value: u64,
 }
 
 @no_alloc
 @no_fp
-export fn crc32_bytes(data: []const u8) -> u32 {
+pub fn crc32_bytes(data: []const u8) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for b in data {
         crc = crc ^ (b as u32);
@@ -97,7 +97,7 @@ fn read_be16(buf: []const u8, off: usize) -> u16 {
     return ((buf[off] as u16) << 8) | (buf[off + 1] as u16);
 }
 
-export struct KvLog {
+pub struct KvLog {
     dev: blk.BlockDevice,
     index: slab.Slab<IndexEntry, 16>,
     handles: [usize; 16],
@@ -108,7 +108,7 @@ export struct KvLog {
 }
 
 impl KvLog {
-    export fn new(dev: blk.BlockDevice) -> Self {
+    pub fn new(dev: blk.BlockDevice) -> Self {
         return KvLog {
             dev: dev,
             index: slab.Slab::new(),
@@ -120,21 +120,21 @@ impl KvLog {
         };
     }
 
-    export fn record_count(&self) -> usize {
+    pub fn record_count(&self) -> usize {
         return self.count;
     }
 
-    export fn ops_completed(&self) -> u32 {
+    pub fn ops_completed(&self) -> u32 {
         return self.ops_completed;
     }
 
-    export fn pop_audit(&mut self) -> opt.Option<AuditEvent> {
+    pub fn pop_audit(&mut self) -> opt.Option<AuditEvent> {
         return self.audit.pop();
     }
 
     // Appends a checksummed KV record to the next free disk sector and indexes it in `Slab`.
     @alloc
-    export fn put(&mut self, key: []const u8, val: []const u8) -> res.Result<u32, KvErr> {
+    pub fn put(&mut self, key: []const u8, val: []const u8) -> res.Result<u32, KvErr> {
         defer {
             self.ops_completed +%= 1;
         }
@@ -203,7 +203,7 @@ impl KvLog {
 
     // Scans sectors 0..MAX_RECORDS from the block device, verifying CRC32 on every record.
     @alloc
-    export fn remount_and_scan(&mut self) -> res.Result<usize, KvErr> {
+    pub fn remount_and_scan(&mut self) -> res.Result<usize, KvErr> {
         let mut sector: [u8; 512] = [0; 512];
         let mut found: usize = 0;
         let cap: u64 = self.dev.capacity_sectors();
@@ -262,7 +262,7 @@ impl KvLog {
 
     // Zero-alloc hot-path lookup: reads sector from BlockDevice and verifies CRC32.
     @no_alloc
-    export fn get(&mut self, key: []const u8, out_val: []u8) -> res.Result<usize, KvErr> {
+    pub fn get(&mut self, key: []const u8, out_val: []u8) -> res.Result<usize, KvErr> {
         defer {
             self.ops_completed +%= 1;
         }
@@ -322,7 +322,7 @@ impl KvLog {
     // Simulated syscall entry accepting an untrusted `UserPtr<UserPutReq>`, validating bounds
     // before touching user memory.
     @alloc
-    export fn syscall_put_u64(
+    pub fn syscall_put_u64(
         &mut self,
         user_req: addr.UserPtr<UserPutReq>,
         user_limit: usize,

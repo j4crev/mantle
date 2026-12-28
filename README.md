@@ -3,7 +3,7 @@
 A direct-to-hardware systems programming language built from scratch in Rust—scaling from single-core MCU firmware to multi-core SoCs, microkernels, cloud unikernels (`x86_64-pvh`), drivers, and DPDK-style I/O engines with compile-time hardware safety and a sub-100ms edit → QEMU boot loop, without a borrow checker, linker-script boilerplate, or C++ `libLLVM` build dependencies.
 
 - **Static bare-metal safety without a borrow checker:** Compile-time effect tracking (`@no_fp`, `@irq_safe`, `@no_alloc`, `@alloc`, `@naked`), SMP awareness (`[target] smp = true`, `@per_core`), effect-typed function pointers with sound closed-world indirect call analysis, per-task `@task(stack = ...)` & preemptive `.stack_sizes` stack-budget enforcement, and a post-link ELF audit guaranteeing zero hidden runtime calls (`memcpy`/`memset`/soft-float).
-- **Hardware-first & ruthlessly simple:** First-class `mmio` register & bitfield blocks (`ro`/`wo`/`rw`/`w1c`) with width and alignment checks, `wait <cond>;` volatile polling, explicit atomic `Order::*` memory orderings + `cpu_relax()` + cache intrinsics (`dcache_*`/`icache_invalidate`), minimal monomorphized generics (`struct Ring<T, const N: usize>`) + `MaybeUninit<T>`, `export` module/field visibility, `?` error propagation, flat struct layout attributes (`@packed`, `@align(N)`, `@transparent`, `@big_endian`/`@little_endian`, `@bitfield(T)`), and explicit file-path & `[dependencies]` package imports (`import ring from "core/ring.mantle";`).
+- **Hardware-first & ruthlessly simple:** First-class `mmio` register & bitfield blocks (`ro`/`wo`/`rw`/`w1c`) with width and alignment checks, `wait <cond>;` volatile polling, explicit atomic `Order::*` memory orderings + `cpu_relax()` + cache intrinsics (`dcache_*`/`icache_invalidate`), minimal monomorphized generics (`struct Ring<T, const N: usize>`) + `MaybeUninit<T>`, `pub` module/field visibility, `?` error propagation, flat struct layout attributes (`@packed`, `@align(N)`, `@transparent`, `@big_endian`/`@little_endian`, `@bitfield(T)`), and explicit file-path & `[dependencies]` package imports (`import ring from "core/ring.mantle";`).
 - **Zero-boilerplate DX:** Built-in board profiles (`riscv64-qemu-virt`, `aarch64-qemu-virt`, `arm-cortex-m4`, `x86_64-pvh` Firecracker/QEMU unikernel, and more) generate `link.ld` automatically (including custom `[memory.<name>]` regions) and boot straight into QEMU via `mantle run` / `mantle test`.
 - **Fast pure-Rust compiler:** Zero external crate dependencies, zero-copy lexer, arena-indexed AST/HIR/MIR, and clean textual LLVM IR (`.ll`) compiled with `clang` + `ld.lld`.
 
@@ -118,7 +118,7 @@ mantle lsp   [--board <name>]          # Run the Mantle Language Server over std
 mantle svd   <chip.svd> [-o out.mantle] # Generate mmio blocks, enums, & IRQ constants from SVD
 ```
 
-For editor-agnostic syntax highlighting (Neovim, Helix, Zed, VS Code/Cursor, `bat`, Shiki), see [editors/README.md](editors/README.md) and the standalone TextMate grammar at [editors/syntaxes/mantle.tmLanguage.json](editors/syntaxes/mantle.tmLanguage.json).
+For editor integration and syntax highlighting (VS Code extension in [editors/vscode/](editors/vscode/), plus Neovim, Helix, Zed, `bat`, and Shiki), see [editors/README.md](editors/README.md) and the standalone TextMate grammar at [editors/syntaxes/mantle.tmLanguage.json](editors/syntaxes/mantle.tmLanguage.json).
 
 `[target]` can be a single `.mantle` file, a project directory, a `mantle.toml` path, or omitted (auto-loads `./mantle.toml`).
 

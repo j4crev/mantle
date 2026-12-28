@@ -81,7 +81,7 @@ static mut DMA_IO: DmaIoScratch = DmaIoScratch {
     status: 0xFF,
 };
 
-export struct VirtioBlkDev {
+pub struct VirtioBlkDev {
     base_addr: usize,
     sectors: u64,
     last_used: u16,
@@ -89,7 +89,7 @@ export struct VirtioBlkDev {
 }
 
 impl VirtioBlkDev {
-    export const fn empty() -> Self {
+    pub const fn empty() -> Self {
         return VirtioBlkDev {
             base_addr: 0,
             sectors: 0,
@@ -98,15 +98,15 @@ impl VirtioBlkDev {
         };
     }
 
-    export fn base_addr(&self) -> usize {
+    pub fn base_addr(&self) -> usize {
         return self.base_addr;
     }
 
-    export fn capacity_sectors(&self) -> u64 {
+    pub fn capacity_sectors(&self) -> u64 {
         return self.sectors;
     }
 
-    export fn probe_and_init(&mut self) -> res.Result<usize, blk.BlkErr> {
+    pub fn probe_and_init(&mut self) -> res.Result<usize, blk.BlkErr> {
         let mut found_addr: usize = 0;
         for slot in 0..VIRTIO_MMIO_SLOTS {
             let addr: usize = VIRTIO_MMIO_BASE + slot * VIRTIO_MMIO_STRIDE;
@@ -187,7 +187,7 @@ impl VirtioBlkDev {
     }
 
     @no_alloc
-    export fn submit_rw(&mut self, is_write: bool, lba: u64) -> res.Result<usize, blk.BlkErr> {
+    pub fn submit_rw(&mut self, is_write: bool, lba: u64) -> res.Result<usize, blk.BlkErr> {
         if !self.ready {
             return res.Result::Err(blk.BlkErr::NoDevice);
         }
@@ -261,7 +261,7 @@ impl VirtioBlkDev {
         return res.Result::Ok(blk.SECTOR_SIZE);
     }
 
-    export fn as_block_device(&mut self) -> blk.BlockDevice {
+    pub fn as_block_device(&mut self) -> blk.BlockDevice {
         let ops: blk.BlockDevOps = blk.BlockDevOps {
             read_sector: vblk_read,
             write_sector: vblk_write,

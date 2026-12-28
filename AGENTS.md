@@ -34,4 +34,4 @@
    - Use `wait <cond>;` for hardware status polling (not `while !cond {}`); `<cond>` must read an `mmio` register, atomic, or `*volatile`/`[]volatile` location directly or via a helper.
    - Prefer turnkey `@entry fn kmain() -> !` (or combine `@entry` + `@naked` on `_start() -> !` with `asm("la sp, __stack_top; tail kmain", options(noreturn));` for manual assembly boot).
    - Use `@allow(recursion; max_depth = N)` for intentional bounded recursion instead of trying to hide recursion from the call graph.
-   - Use explicit relative `import "path/to/file.mantle";` or `[dependencies]` package imports (e.g. `core/ring.mantle`), mark public module APIs/fields with `export` (and `export const fn` for `static` constructors), and configure `[target]`, `[memory.<name>]`, and stack budgets in `mantle.toml`.
+   - Use explicit relative `import "path/to/file.mantle";` or `[dependencies]` package imports (e.g. `core/ring.mantle`), mark public module APIs/fields with `pub` (and `pub const fn` for `static` constructors), and configure `[target]`, `[memory.<name>]`, and stack budgets in `mantle.toml`.

@@ -1,23 +1,23 @@
 // Zero-overhead Option<T> compatible with Mantle's postfix `?` operator.
 
-export enum Option<T> {
+pub enum Option<T> {
     None,
     Some(T),
 }
 
 impl<T> Option<T> {
-    export fn is_some(&self) -> bool {
+    pub fn is_some(&self) -> bool {
         return match *self {
             Option::Some(_) => true,
             Option::None => false,
         };
     }
 
-    export fn is_none(&self) -> bool {
+    pub fn is_none(&self) -> bool {
         return !self.is_some();
     }
 
-    export fn unwrap_or(self, fallback: T) -> T {
+    pub fn unwrap_or(self, fallback: T) -> T {
         return match self {
             Option::Some(v) => v,
             Option::None => fallback,

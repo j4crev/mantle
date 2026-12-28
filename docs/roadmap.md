@@ -8,11 +8,11 @@ This document tracks Mantle's post-v1 phases for scaling from single-core MCU fi
 
 Unlock zero-cost reusable data structures, safe encapsulated wrappers (`Ring<T, N>`, `Slab<T, N>`, `SpinLock<T>`, `UserPtr<T>`, `Option<T>`, `Result<T, E>`), and clean error propagation—without a trait solver and while preserving 100% exact `.stack_sizes`, effect, and IRQ-race audits.
 
-- [x] **Module & field visibility (`export`)**
-  - Add `export` modifier on top-level declarations (`export fn`, `export struct`, `export enum`, `export type`, `export const`, `export static`, `export mmio`), inherent `impl` methods (`export fn`), and struct fields (`export field: T`), symmetric with `import`.
-  - Default cross-module visibility: items and fields without `export` are private to their defining module when accessed across imports; all items and fields remain directly accessible inside the defining module.
+- [x] **Module & field visibility (`pub`)**
+  - Add `pub` modifier on top-level declarations (`pub fn`, `pub struct`, `pub enum`, `pub type`, `pub const`, `pub static`, `pub mmio`), inherent `impl` methods (`pub fn`), and struct fields (`pub field: T`).
+  - Default cross-module visibility: items and fields without `pub` are private to their defining module when accessed across imports; all items and fields remain directly accessible inside the defining module.
   - Enables invariant-enforcing zero-cost wrappers (`Ring<T, N>`, `SpinLock<T>`, `UserPtr<T>`, `PhysAddr`) in library code without redundant compiler magic.
-  - Update `mantle fmt` and `mantle lsp` (completions, hover, diagnostics) to preserve and enforce `export`.
+  - Update `mantle fmt` and `mantle lsp` (completions, hover, diagnostics) to preserve and enforce `pub`.
 - [x] **Minimal monomorphized generics (`struct`, `enum`, `impl`, `fn` with type & `const N: usize` params)**
   - Parametric (opaque `T`, no trait solver) generic parameters on `struct`, `enum`, `impl`, and `fn` (e.g. `struct Ring<T, const N: usize>`, `enum Option<T>`, `enum Result<T, E>`, `fn dma_sync<T>(buf: []volatile T)`).
   - Full compile-time `const` expression support for `const N: usize` in array lengths (`[T; N]`), `static_assert(...)` invariants (e.g. power-of-two ring checks), and `size_of(T)` / `align_of(T)`.
@@ -91,7 +91,7 @@ Deliver a millisecond-booting `x86_64` unikernel target (QEMU + Firecracker) and
   - Add reference `examples/hello_unikernel.mantle` demonstrating verified millisecond boot.
 - [x] **Lightweight packages in `mantle.toml`**
   - Add minimal `[dependencies]` support for local `path` and pinned `git` packages with deterministic resolution and a simple lockfile (preserving Mantle's zero-external-crate pure-Rust compiler).
-  - Support package-scoped imports honoring `export` visibility boundaries across `mantle check`, `mantle build`, `mantle test`, `mantle fmt`, and `mantle lsp`.
+  - Support package-scoped imports honoring `pub` visibility boundaries across `mantle check`, `mantle build`, `mantle test`, `mantle fmt`, and `mantle lsp`.
 - [x] **Zero-bloat `core` & reference driver library**
   - Provide a tiny, auditable, zero-hidden-runtime-call `core` library built with Phases 1–3 primitives:
     - `Option<T>`, `Result<T, E>`, `Ring<T, const N>`, `Slab<T, const N>`, `Arena`, `SpinLock<T>`, `IrqSpinLock<T>`, `PhysAddr` / `VirtAddr` / `UserPtr<T>`.

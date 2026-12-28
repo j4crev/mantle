@@ -28,7 +28,7 @@ fn tick_hook() {
     let _ = TOTAL_IRQS.add(1, Order::Relaxed);
 }
 
-export fn register_hook(cb: @irq_safe fn()) -> bool {
+pub fn register_hook(cb: @irq_safe fn()) -> bool {
     let idx: usize = HOOK_COUNT.load(Order::Acquire);
     if idx >= 4 {
         return false;
@@ -41,7 +41,7 @@ export fn register_hook(cb: @irq_safe fn()) -> bool {
 }
 
 @no_alloc
-export fn core_ticks() -> u64 {
+pub fn core_ticks() -> u64 {
     let mut t: u64 = 0;
     critical {
         t = CORE_TICKS;
@@ -50,16 +50,16 @@ export fn core_ticks() -> u64 {
 }
 
 @no_alloc
-export fn total_irqs() -> u64 {
+pub fn total_irqs() -> u64 {
     return TOTAL_IRQS.load(Order::Acquire);
 }
 
 @no_alloc
-export fn now_cycles() -> u64 {
+pub fn now_cycles() -> u64 {
     return Clint.mtime;
 }
 
-export fn init_timer() {
+pub fn init_timer() {
     let _ = register_hook(tick_hook);
     HOOK_ARMED.store(true, Order::Release);
     Clint.mtimecmp0 = Clint.mtime +% TICK_INTERVAL;
@@ -71,7 +71,7 @@ export fn init_timer() {
     );
 }
 
-export fn disable_timer() {
+pub fn disable_timer() {
     asm(
         "csrci mstatus, 0x8; li t1, 0x80; csrc mie, t1",
         clobber("t1"),

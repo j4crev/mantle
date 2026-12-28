@@ -6,9 +6,9 @@ import slab from "core/slab.mantle";
 import sync from "core/sync.mantle";
 import irq from "irq.mantle";
 
-export struct TaskMetrics {
-    export telemetry_polls: u64,
-    export scrub_passes: u64,
+pub struct TaskMetrics {
+    pub telemetry_polls: u64,
+    pub scrub_passes: u64,
 }
 
 static mut METRICS_LOCK: sync.SpinLock<TaskMetrics> = sync.SpinLock::new(TaskMetrics {
@@ -16,19 +16,19 @@ static mut METRICS_LOCK: sync.SpinLock<TaskMetrics> = sync.SpinLock::new(TaskMet
     scrub_passes: 0,
 });
 
-export struct TaskDesc {
-    export id: u32,
-    export entry_addr: usize,
-    export stack_bytes: usize,
+pub struct TaskDesc {
+    pub id: u32,
+    pub entry_addr: usize,
+    pub stack_bytes: usize,
 }
 
-export struct Scheduler {
+pub struct Scheduler {
     tasks: slab.Slab<TaskDesc, 8>,
     next_id: u32,
 }
 
 impl Scheduler {
-    export fn new() -> Self {
+    pub fn new() -> Self {
         return Scheduler {
             tasks: slab.Slab::new(),
             next_id: 1,
@@ -36,7 +36,7 @@ impl Scheduler {
     }
 
     @alloc
-    export fn spawn(&mut self, entry: fn() -> !, stack_bytes: usize) -> opt.Option<u32> {
+    pub fn spawn(&mut self, entry: fn() -> !, stack_bytes: usize) -> opt.Option<u32> {
         let tid: u32 = self.next_id;
         let desc: TaskDesc = TaskDesc {
             id: tid,
@@ -51,13 +51,13 @@ impl Scheduler {
         return opt.Option::Some(tid);
     }
 
-    export fn active_tasks(&self) -> usize {
+    pub fn active_tasks(&self) -> usize {
         return self.tasks.in_use();
     }
 }
 
 @no_alloc
-export fn record_telemetry_tick() {
+pub fn record_telemetry_tick() {
     let m: *TaskMetrics = METRICS_LOCK.lock();
     defer {
         METRICS_LOCK.unlock();
@@ -66,7 +66,7 @@ export fn record_telemetry_tick() {
 }
 
 @no_alloc
-export fn snapshot_metrics() -> TaskMetrics {
+pub fn snapshot_metrics() -> TaskMetrics {
     let m: *TaskMetrics = METRICS_LOCK.lock();
     let copy: TaskMetrics = *m;
     METRICS_LOCK.unlock();
@@ -75,7 +75,7 @@ export fn snapshot_metrics() -> TaskMetrics {
 
 // Independent task roots audited against their own 4 KiB stack budgets (never charged to `kmain`)
 @task(stack = "4K")
-export fn telemetry_task() -> ! {
+pub fn telemetry_task() -> ! {
     let mut scratch: [u8; 256] = [0; 256];
     loop {
         scratch[0] = (irq.total_irqs() & 0xFF) as u8;
@@ -86,7 +86,7 @@ export fn telemetry_task() -> ! {
 }
 
 @task(stack = "4K")
-export fn scrub_task() -> ! {
+pub fn scrub_task() -> ! {
     let mut page_buf: [u8; 512] = [0; 512];
     loop {
         page_buf[0] = 0x5A;

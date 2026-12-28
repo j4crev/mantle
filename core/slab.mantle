@@ -6,7 +6,7 @@ import "option.mantle";
 
 const SLAB_END: usize = 0xFFFF_FFFF;
 
-export struct Slab<T, const N: usize> {
+pub struct Slab<T, const N: usize> {
     slots: [MaybeUninit<T>; N],
     next_free: [usize; N],
     occupied: [bool; N],
@@ -15,7 +15,7 @@ export struct Slab<T, const N: usize> {
 }
 
 impl<T, const N: usize> Slab<T, N> {
-    export fn new() -> Self {
+    pub fn new() -> Self {
         static_assert(N > 0, "Slab capacity N must be greater than 0");
         let mut next: [usize; N] = [SLAB_END; N];
         for i in 0..N {
@@ -33,7 +33,7 @@ impl<T, const N: usize> Slab<T, N> {
     }
 
     @alloc
-    export fn alloc(&mut self, val: T) -> Option<usize> {
+    pub fn alloc(&mut self, val: T) -> Option<usize> {
         if self.free_head == SLAB_END {
             return Option::None;
         }
@@ -45,7 +45,7 @@ impl<T, const N: usize> Slab<T, N> {
         return Option::Some(idx);
     }
 
-    export fn free(&mut self, idx: usize) -> bool {
+    pub fn free(&mut self, idx: usize) -> bool {
         if idx >= N || !self.occupied[idx] {
             return false;
         }
@@ -56,21 +56,21 @@ impl<T, const N: usize> Slab<T, N> {
         return true;
     }
 
-    export fn get_ptr(&self, idx: usize) -> Option<*const T> {
+    pub fn get_ptr(&self, idx: usize) -> Option<*const T> {
         if idx >= N || !self.occupied[idx] {
             return Option::None;
         }
         return Option::Some(self.slots[idx].as_ptr());
     }
 
-    export fn get_mut_ptr(&mut self, idx: usize) -> Option<*T> {
+    pub fn get_mut_ptr(&mut self, idx: usize) -> Option<*T> {
         if idx >= N || !self.occupied[idx] {
             return Option::None;
         }
         return Option::Some(self.slots[idx].as_mut_ptr());
     }
 
-    export fn in_use(&self) -> usize {
+    pub fn in_use(&self) -> usize {
         return self.used_count;
     }
 }

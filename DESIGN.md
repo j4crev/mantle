@@ -26,7 +26,7 @@ Mantle is designed around four pillars:
 
 4. **Purpose-driven minimalism**
    - Every feature added to Mantle must have a distinct, concrete purpose that moves the language toward its target domains (firmware, microkernels, unikernels, I/O engines, and hardware control planes) while preserving static auditability, zero hidden runtime calls, and a fast zero-dependency compiler.
-   - Prefer small, composable, zero-cost building blocks (e.g. monomorphized containers, `@transparent` wrappers, `export` encapsulation) over redundant compiler magic or overlapping syntax.
+   - Prefer small, composable, zero-cost building blocks (e.g. monomorphized containers, `@transparent` wrappers, `pub` encapsulation) over redundant compiler magic or overlapping syntax.
 
 ### Deliberate Non-Goals
 - No borrow checker, lifetime annotations, or async/await runtime.

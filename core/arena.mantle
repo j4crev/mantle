@@ -3,14 +3,14 @@
 
 import "option.mantle";
 
-export struct Arena {
+pub struct Arena {
     base: *u8,
     cap: usize,
     offset: usize,
 }
 
 impl Arena {
-    export fn from_slice(buf: []u8) -> Self {
+    pub fn from_slice(buf: []u8) -> Self {
         return Arena {
             base: &mut buf[0],
             cap: buf.len,
@@ -18,20 +18,20 @@ impl Arena {
         };
     }
 
-    export fn used(&self) -> usize {
+    pub fn used(&self) -> usize {
         return self.offset;
     }
 
-    export fn remaining(&self) -> usize {
+    pub fn remaining(&self) -> usize {
         return self.cap - self.offset;
     }
 
-    export fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.offset = 0;
     }
 
     @alloc
-    export fn alloc(&mut self, size: usize, align: usize) -> Option<*u8> {
+    pub fn alloc(&mut self, size: usize, align: usize) -> Option<*u8> {
         if align == 0 || (align & (align - 1)) != 0 {
             return Option::None;
         }

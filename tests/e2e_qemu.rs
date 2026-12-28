@@ -164,7 +164,7 @@ fn uart_putc(c: u8) {
     Uart0.thr = c;
 }
 
-export fn uart_puts(s: []const u8) {
+pub fn uart_puts(s: []const u8) {
     for b in s {
         uart_putc(b);
     }
@@ -349,7 +349,7 @@ fn uart_putc(c: u8) {
     Uart0.thr = c;
 }
 
-export fn uart_puts(s: []const u8) {
+pub fn uart_puts(s: []const u8) {
     for b in s {
         uart_putc(b);
     }
@@ -466,19 +466,19 @@ mmio Uart0 @ 0x1000_0000 {
     lsr: ro u8 @ 0x05 { tx_empty: bit 5 },
 }
 
-export const TAG: u8 = 'A';
+pub const TAG: u8 = 'A';
 
-export enum Mode: u8 {
+pub enum Mode: u8 {
     Slow = 0,
     Fast = 1,
 }
 
-export fn putc(c: u8) {
+pub fn putc(c: u8) {
     wait Uart0.lsr.tx_empty;
     Uart0.thr = c;
 }
 
-export fn puts(s: []const u8) {
+pub fn puts(s: []const u8) {
     for b in s {
         putc(b);
     }
@@ -493,9 +493,9 @@ export fn puts(s: []const u8) {
         r#"
 import uart from "uart.mantle";
 
-export const TAG: u8 = 'B';
+pub const TAG: u8 = 'B';
 
-export fn puts(s: []const u8) {
+pub fn puts(s: []const u8) {
     uart.puts(s);
 }
 "#,
@@ -3911,13 +3911,13 @@ fn e2e_phase1_generics_ring_option_result_in_qemu() {
     let lib_path = dir.join("ring.mantle");
     fs::write(
         &lib_path,
-        r#"export enum Option<T> {
+        r#"pub enum Option<T> {
     None,
     Some(T),
 }
 
 impl<T> Option<T> {
-    export fn is_some(&self) -> bool {
+    pub fn is_some(&self) -> bool {
         return match *self {
             Option::Some(_) => true,
             Option::None => false,
@@ -3925,7 +3925,7 @@ impl<T> Option<T> {
     }
 }
 
-export struct Ring<T, const N: usize> {
+pub struct Ring<T, const N: usize> {
     buf: [T; N],
     head: usize,
     tail: usize,
@@ -3933,7 +3933,7 @@ export struct Ring<T, const N: usize> {
 }
 
 impl<T, const N: usize> Ring<T, N> {
-    export fn new(zero: T) -> Self {
+    pub fn new(zero: T) -> Self {
         static_assert(N > 0 && (N & (N - 1)) == 0);
         return Ring {
             buf: [zero; N],
@@ -3943,7 +3943,7 @@ impl<T, const N: usize> Ring<T, N> {
         };
     }
 
-    export fn push(&mut self, item: T) -> bool {
+    pub fn push(&mut self, item: T) -> bool {
         if self.count >= N {
             return false;
         }
@@ -3953,7 +3953,7 @@ impl<T, const N: usize> Ring<T, N> {
         return true;
     }
 
-    export fn pop(&mut self) -> Option<T> {
+    pub fn pop(&mut self) -> Option<T> {
         if self.count == 0 {
             return Option::None;
         }
@@ -3963,12 +3963,12 @@ impl<T, const N: usize> Ring<T, N> {
         return Option::Some(item);
     }
 
-    export fn capacity(&self) -> usize {
+    pub fn capacity(&self) -> usize {
         return N;
     }
 }
 
-export fn swap<T>(a: *T, b: *T) {
+pub fn swap<T>(a: *T, b: *T) {
     let tmp: T = *a;
     *a = *b;
     *b = tmp;
@@ -4655,7 +4655,7 @@ fn test_overflow_traps() {
 }
 
 #[test]
-fn e2e_phase4_packages_path_git_lockfile_and_export_visibility() {
+fn e2e_phase4_packages_path_git_lockfile_and_pub_visibility() {
     use std::process::Command;
 
     let dir = temp_build_dir("phase4_packages");
@@ -4664,7 +4664,7 @@ fn e2e_phase4_packages_path_git_lockfile_and_export_visibility() {
     fs::write(
         pkg_math.join("src/ops.mantle"),
         r#"fn secret() -> u32 { return 7; }
-export fn add_secret(x: u32) -> u32 { return x +% secret(); }
+pub fn add_secret(x: u32) -> u32 { return x +% secret(); }
 "#,
     )
     .unwrap();
@@ -4674,7 +4674,7 @@ export fn add_secret(x: u32) -> u32 { return x +% secret(); }
     fs::create_dir_all(&git_repo).unwrap();
     fs::write(
         git_repo.join("util.mantle"),
-        "export fn triple(x: u32) -> u32 { return x *% 3; }\n",
+        "pub fn triple(x: u32) -> u32 { return x *% 3; }\n",
     )
     .unwrap();
     assert!(

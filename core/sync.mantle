@@ -3,27 +3,27 @@
 
 import "option.mantle";
 
-export struct SpinLock<T> {
+pub struct SpinLock<T> {
     locked: AtomicBool,
     data: T,
 }
 
 impl<T> SpinLock<T> {
-    export const fn new(val: T) -> Self {
+    pub const fn new(val: T) -> Self {
         return SpinLock {
             locked: false,
             data: val,
         };
     }
 
-    export fn try_lock(&mut self) -> Option<*T> {
+    pub fn try_lock(&mut self) -> Option<*T> {
         if self.locked.cas(false, true, Order::Acquire, Order::Relaxed) {
             return Option::Some(&mut self.data);
         }
         return Option::None;
     }
 
-    export fn lock(&mut self) -> *T {
+    pub fn lock(&mut self) -> *T {
         loop {
             if self.locked.cas(false, true, Order::Acquire, Order::Relaxed) {
                 return &mut self.data;
@@ -34,18 +34,18 @@ impl<T> SpinLock<T> {
         }
     }
 
-    export fn unlock(&mut self) {
+    pub fn unlock(&mut self) {
         self.locked.store(false, Order::Release);
     }
 }
 
-export struct IrqSpinLock<T> {
+pub struct IrqSpinLock<T> {
     locked: AtomicBool,
     data: T,
 }
 
 impl<T> IrqSpinLock<T> {
-    export fn new(val: T) -> Self {
+    pub fn new(val: T) -> Self {
         return IrqSpinLock {
             locked: false,
             data: val,
@@ -54,7 +54,7 @@ impl<T> IrqSpinLock<T> {
 
     // Masks local interrupts and acquires the SMP spinlock before running `f`,
     // then releases the lock and restores interrupt state via `defer`.
-    export fn with_lock(&mut self, f: @irq_safe fn(*T)) {
+    pub fn with_lock(&mut self, f: @irq_safe fn(*T)) {
         critical {
             while !self.locked.cas(false, true, Order::Acquire, Order::Relaxed) {
                 while self.locked.load(Order::Relaxed) {

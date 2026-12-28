@@ -1486,7 +1486,7 @@ impl<'a> Checker<'a> {
                 span,
                 format!("{kind} '{item_name}' is private to module '{mod_name}'"),
             )
-            .with_note("add 'export' to the declaration to make it accessible across modules"),
+            .with_note("add 'pub' to the declaration to make it accessible across modules"),
         );
     }
 
@@ -1506,7 +1506,7 @@ impl<'a> Checker<'a> {
                         "field '{fname}' of struct '{sname}' is private to module '{mod_name}'"
                     ),
                 )
-                .with_note("mark the field 'export' or access it through an exported method"),
+                .with_note("mark the field 'pub' or access it through a 'pub' method"),
             );
         }
     }
@@ -1527,7 +1527,7 @@ impl<'a> Checker<'a> {
                         "bitfield '{fname}' of struct '{sname}' is private to module '{mod_name}'"
                     ),
                 )
-                .with_note("mark the bitfield 'export' or access it through an exported method"),
+                .with_note("mark the bitfield 'pub' or access it through a 'pub' method"),
             );
         }
     }
@@ -1545,7 +1545,7 @@ impl<'a> Checker<'a> {
                         "cannot access '.raw' on bitfield struct '{sname}' outside module '{mod_name}' while it has private bitfields"
                     ),
                 )
-                .with_note("export all bitfields or expose a helper method on the struct"),
+                .with_note("mark all bitfields 'pub' or expose a helper method on the struct"),
             );
         }
     }
@@ -1568,7 +1568,7 @@ impl<'a> Checker<'a> {
                             "cannot construct bitfield struct '{sname}' outside module '{mod_name}' because bitfield '{fname}' is private"
                         ),
                     )
-                    .with_note("construct it through an 'export fn' constructor method in its defining module"),
+                    .with_note("construct it through a 'pub fn' constructor method in its defining module"),
                 );
             }
         } else if let Some((fi, _)) = st.field_exported.iter().enumerate().find(|&(_, &exp)| !exp) {
@@ -1581,7 +1581,7 @@ impl<'a> Checker<'a> {
                         "cannot construct struct '{sname}' outside module '{mod_name}' because field '{fname}' is private"
                     ),
                 )
-                .with_note("construct it through an 'export fn' constructor method in its defining module"),
+                .with_note("construct it through a 'pub fn' constructor method in its defining module"),
             );
         }
     }
@@ -7422,7 +7422,7 @@ impl<'a> Checker<'a> {
                     span,
                     format!("method '{mname}' of '{tname}' is private to module '{mod_name}'"),
                 )
-                .with_note("add 'export' to the method to call it across modules"),
+                .with_note("add 'pub' to the method to call it across modules"),
             );
         }
     }

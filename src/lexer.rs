@@ -41,7 +41,7 @@ pub enum TokenKind {
     KwType,
     KwStaticAssert,
     KwImport,
-    KwExport,
+    KwPub,
 
     // Delimiters
     LParen,
@@ -230,7 +230,7 @@ fn lex_inner(src: &str, base_offset: u32, diags: &mut Diagnostics) -> Vec<Token>
                 "type" => TokenKind::KwType,
                 "static_assert" => TokenKind::KwStaticAssert,
                 "import" => TokenKind::KwImport,
-                "export" => TokenKind::KwExport,
+                "pub" => TokenKind::KwPub,
                 _ => TokenKind::Ident,
             };
             tokens.push(Token {

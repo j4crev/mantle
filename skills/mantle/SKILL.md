@@ -80,9 +80,9 @@ stack = "64K"
 
 ```rust
 // src/main.mantle — paths are explicit and relative to the importing file
-import uart from "drivers/uart.mantle"; // namespaced: access `export`ed items via uart.puts(...), uart.Mode::Fast
-import "arch/riscv64/trap.mantle";      // flat import: brings `export`ed items into scope
-// Mark cross-module APIs and public struct fields with `export` (module-private by default; `E0085`).
+import uart from "drivers/uart.mantle"; // namespaced: access `pub` items via uart.puts(...), uart.Mode::Fast
+import "arch/riscv64/trap.mantle";      // flat import: brings `pub` items into scope
+// Mark cross-module APIs and public struct fields with `pub` (module-private by default; `E0085`).
 ```
 
 ### Reusable `mmio` Types & Register Arrays
@@ -153,18 +153,18 @@ fn demo(h: *Header, n: usize) -> u8 {
 const N: usize = 4 * 2;
 type Byte = u8;
 
-export struct Ring<T, const CAP: usize> {
+pub struct Ring<T, const CAP: usize> {
     buf: [MaybeUninit<T>; CAP],
     head: usize,
 }
 impl<T, const CAP: usize> Ring<T, CAP> {
-    export const fn new() -> Self {
+    pub const fn new() -> Self {
         static_assert(CAP > 0 && (CAP & (CAP - 1)) == 0);
         return Ring { buf: [MaybeUninit::uninit(); CAP], head: 0 };
     }
 }
-export enum Option<T> { None, Some(T) }
-export enum Result<T, E> { Ok(T), Err(E) } // postfix `?` unwraps Ok/Some or early-returns Err/None (runs `defer` & restores `critical`)
+pub enum Option<T> { None, Some(T) }
+pub enum Result<T, E> { Ok(T), Err(E) } // postfix `?` unwraps Ok/Some or early-returns Err/None (runs `defer` & restores `critical`)
 
 @align(64)
 struct Line { tag: u32, buf: [Byte; N] }
@@ -210,6 +210,6 @@ Avoid these frequent first-try errors:
 - **Stack budget failures (preemptive):** Large stack arrays (e.g. `[u8; 4096]`) count directly against `[memory].stack` via LLVM's `.stack_sizes` section, and `@irq` handlers are added **preemptively** on top of `main` (`main_worst + sum over distinct @irq(priority = N) levels of max(hw_frame + irq_worst)`, including `36 B` hardware exception stacking on `arm-cortex-m4`). Either reduce frame sizes or raise `stack = "..."` in `mantle.toml`.
 - **Hardware FP (`E0304`) & 32-bit 64-bit div (`E0608`):** `f32`/`f64` require a hardware-FPU board (`riscv64-qemu-virt-fp`, `aarch64-qemu-virt`, or `arm-cortex-m4f` for `f32` only) and are forbidden inside `@no_fp`/`@irq`/`@irq_safe` (`E0304`). On 32-bit targets, `u64`/`i64` `/` and `%` are rejected (`E0608`) to avoid hidden `__aeabi_uldivmod` libcalls.
 - **Warnings (`W0001`/`W0002`/`W0003`):** Prefix intentionally unused local variables with `_` to silence `W0001`; avoid `|=`/`&=` on `w1c` MMIO registers (`W0002`)—assign a bitmask with `=` or write the specific bitfield; `W0003` flags `extern symbol` names that aren't in Mantle's auto-generated `link.ld` (pass `--linker-script` or `--link-obj` if defined externally).
-- **Encapsulated `static` constructors (`const fn`):** Cross-module `export` privacy (`E0085`) prevents constructing a struct with private fields via struct literal outside its defining module. Expose `export const fn new(...) -> Self` (like `SpinLock::new`, `Ring::new`, `RamDisk::zeroed`) so callers can initialize `static` / `static mut` directly at compile time with zero runtime startup code.
+- **Encapsulated `static` constructors (`const fn`):** Cross-module `pub` privacy (`E0085`) prevents constructing a struct with private fields via struct literal outside its defining module. Expose `pub const fn new(...) -> Self` (like `SpinLock::new`, `Ring::new`, `RamDisk::zeroed`) so callers can initialize `static` / `static mut` directly at compile time with zero runtime startup code.
 - **Zero-bloat `core/` package:** Add `core = { path = "../core" }` under `[dependencies]` to reuse auditable `Option<T>`, `Result<T, E>`, `Ring<T, N>`, `Slab<T, N>` (`@alloc`), `Arena` (`@alloc`), `SpinLock<T>` / `IrqSpinLock<T>`, `PhysAddr` / `VirtAddr` / `UserPtr<T>`, `BufWriter<N>`, and `VirtioMmio` / `VirtQueue<N>` building blocks (`mantle test core`). See `examples/virtio_unikernel/` for a full multi-file reference unikernel built on `core/`.
 - **Debugging, testing & formatting:** Run `mantle size <target> [--json]` for Flash/RAM section totals and a call-graph `.stack_sizes` tree (or CI JSON), `mantle disasm <target>` for annotated disassembly, `mantle test <target> [--filter <substr>]` to run `@test` and `@test(should_trap)` functions headlessly in QEMU, `mantle fmt [--check] <paths...>` to format `.mantle` source files, `mantle lsp` for editor diagnostics/completion/hover/go-to-def/symbols/references/inlay-hints (auto-detects `mantle.toml`), `mantle build -g <target>` for DWARF debug info, `mantle run --gdb <target>` to pause QEMU for GDB on `tcp::1234`, and `mantle build <target> --emit-ll --emit-ld` to inspect LLVM IR and `link.ld`.

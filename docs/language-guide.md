@@ -181,7 +181,7 @@ static mut TICKS: u64 = 0;                          // .bss (zeroinitializer)
 static mut RING: [u8; 256] = [0; 256];              // custom section, 0 bytes in image
 ```
 
-- `static` initializers must be compile-time constant expressions (zero runtime `.init_array` constructors). Encapsulated structs with private fields can expose `[export] const fn` constructors (e.g. `SpinLock::new(...)`, `Ring::new()`, `RamDisk::zeroed()`) that evaluate directly at compile time into `.bss` (`zeroinitializer`) or `.data`.
+- `static` initializers must be compile-time constant expressions (zero runtime `.init_array` constructors). Encapsulated structs with private fields can expose `[pub] const fn` constructors (e.g. `SpinLock::new(...)`, `Ring::new()`, `RamDisk::zeroed()`) that evaluate directly at compile time into `.bss` (`zeroinitializer`) or `.data`.
 - All-zero `static mut` initializers emit LLVM `zeroinitializer` so `ld.lld` places them in `.bss`.
 - Optional `@section(".name")`, `@per_core` (places a static in `.percpu` for core-local SMP storage), `@no_mangle`, and `@allow(irq_race)` attributes are supported on `static` declarations.
 
@@ -389,24 +389,24 @@ fn atomic_add(x: u64) -> u64 {
 
 ---
 
-## 6. Explicit File-Path Imports, `export` Visibility, & `mantle.toml`
+## 6. Explicit File-Path Imports, `pub` Visibility, & `mantle.toml`
 
 Multi-file projects include other `.mantle` files using explicit relative paths—either **namespaced** or **flat**:
 
 ```rust
-// drivers/uart.mantle — declarations are module-private by default; mark public APIs with `export`
-export struct UartCfg {
-    export baud: u32,
+// drivers/uart.mantle — declarations are module-private by default; mark public APIs with `pub`
+pub struct UartCfg {
+    pub baud: u32,
     divisor: u16, // private to this module
 }
 
 impl UartCfg {
-    export fn new(baud: u32) -> Self {
+    pub fn new(baud: u32) -> Self {
         return UartCfg { baud: baud, divisor: 1 };
     }
 }
 
-export fn puts(s: []const u8) { ... }
+pub fn puts(s: []const u8) { ... }
 fn helper() { ... } // private to drivers/uart.mantle
 ```
 
@@ -414,12 +414,12 @@ fn helper() { ... } // private to drivers/uart.mantle
 // Namespaced import: call via `uart.puts(...)`, access `uart.UartCfg`, `uart.Mode::Fast`, etc.
 import uart from "drivers/uart.mantle";
 
-// Flat import: brings `export`ed items directly into the importing file's scope
+// Flat import: brings `pub` items directly into the importing file's scope
 import "arch/riscv64/trap.mantle";
 ```
 
 - Paths resolve strictly relative to the importing file's directory and are deduplicated by canonical path.
-- **Module & field visibility (`export`):** Top-level declarations (`export fn`, `export struct`, `export enum`, `export type`, `export const`, `export static`, `export extern ...`, `export mmio`), `impl` methods (`export fn`), and struct/bitfield fields (`export field: T`) are private to their defining module by default. Accessing a non-`export`ed item, field, method, or constructing a struct containing private fields from another module is rejected at compile time (`E0085`).
+- **Module & field visibility (`pub`):** Top-level declarations (`pub fn`, `pub struct`, `pub enum`, `pub type`, `pub const`, `pub static`, `pub extern ...`, `pub mmio`), `impl` methods (`pub fn`), and struct/bitfield fields (`pub field: T`) are private to their defining module by default. Accessing a non-`pub` item, field, method, or constructing a struct containing private fields from another module is rejected at compile time (`E0085`).
 - Namespaced imports isolate each module's functions, `mmio` blocks, constants, structs, and enums so different drivers can define `puts(...)`, `init()`, or `Mode` without colliding.
 - Directories are ordinary folders—there is no `mod.mantle` convention and no implicit submodule auto-discovery.
 
@@ -458,7 +458,7 @@ format = "elf"              # "elf" | "bin" | "hex"
 # Local path or pinned-rev git packages (writes deterministic `mantle.lock`):
 # core = { path = "../core" }
 # drv = { git = "https://example.com/drv.git", rev = "0123456789abcdef" }
-# Import with package prefix (honoring `export` visibility): `import ring from "core/ring.mantle";`
+# Import with package prefix (honoring `pub` visibility): `import ring from "core/ring.mantle";`
 
 [memory]
 # flash = { origin = 0x0800_0000, length = "512K" }

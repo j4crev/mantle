@@ -602,6 +602,7 @@ fn run_lsp_cmd(args: &[String]) {
                     }
                 }
             }
+            "--stdio" => {}
             "-h" | "--help" => {
                 print_usage();
                 return;

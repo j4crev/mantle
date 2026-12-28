@@ -93,7 +93,7 @@
         },
         {
           "name": "keyword.declaration.mantle",
-          "match": "\\b(fn|let|mut|const|static|extern|symbol|volatile|struct|enum|impl|type|mmio|import|export|from|asm|static_assert)\\b"
+          "match": "\\b(fn|let|mut|const|static|extern|symbol|volatile|struct|enum|impl|type|mmio|import|pub|from|asm|static_assert)\\b"
         },
         {
           "name": "keyword.operator.cast.mantle",

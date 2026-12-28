@@ -3,11 +3,11 @@
 
 import "option.mantle";
 
-export const VIRTIO_MAGIC: u32 = 0x7472_6976; // "virt"
-export const VIRTQ_DESC_F_NEXT: u16 = 1;
-export const VIRTQ_DESC_F_WRITE: u16 = 2;
+pub const VIRTIO_MAGIC: u32 = 0x7472_6976; // "virt"
+pub const VIRTQ_DESC_F_NEXT: u16 = 1;
+pub const VIRTQ_DESC_F_WRITE: u16 = 2;
 
-export mmio VirtioMmio {
+pub mmio VirtioMmio {
     magic_value: ro u32 @ 0x000,
     version: ro u32 @ 0x004,
     device_id: ro u32 @ 0x008,
@@ -33,42 +33,42 @@ export mmio VirtioMmio {
 }
 
 @align(16)
-export struct VirtqDesc {
-    export addr: u64,
-    export len: u32,
-    export flags: u16,
-    export next: u16,
+pub struct VirtqDesc {
+    pub addr: u64,
+    pub len: u32,
+    pub flags: u16,
+    pub next: u16,
 }
 
 static_assert(size_of(VirtqDesc) == 16, "VirtqDesc must be 16 bytes");
 
-export struct VirtqAvail<const N: usize> {
-    export flags: u16,
-    export idx: u16,
-    export ring: [u16; N],
+pub struct VirtqAvail<const N: usize> {
+    pub flags: u16,
+    pub idx: u16,
+    pub ring: [u16; N],
 }
 
-export struct VirtqUsedElem {
-    export id: u32,
-    export len: u32,
+pub struct VirtqUsedElem {
+    pub id: u32,
+    pub len: u32,
 }
 
-export struct VirtqUsed<const N: usize> {
-    export flags: u16,
-    export idx: u16,
-    export ring: [VirtqUsedElem; N],
+pub struct VirtqUsed<const N: usize> {
+    pub flags: u16,
+    pub idx: u16,
+    pub ring: [VirtqUsedElem; N],
 }
 
-export struct VirtQueue<const N: usize> {
-    export desc: [VirtqDesc; N],
-    export avail: VirtqAvail<N>,
-    export used: VirtqUsed<N>,
+pub struct VirtQueue<const N: usize> {
+    pub desc: [VirtqDesc; N],
+    pub avail: VirtqAvail<N>,
+    pub used: VirtqUsed<N>,
     next_desc: u16,
     last_used: u16,
 }
 
 impl<const N: usize> VirtQueue<N> {
-    export fn new() -> Self {
+    pub fn new() -> Self {
         static_assert(N > 0 && (N & (N - 1)) == 0, "VirtQueue size N must be a power of two");
         let empty_desc: VirtqDesc = VirtqDesc {
             addr: 0,
@@ -94,7 +94,7 @@ impl<const N: usize> VirtQueue<N> {
         };
     }
 
-    export fn push_buf(&mut self, phys_addr: u64, len: u32, device_writable: bool) -> u16 {
+    pub fn push_buf(&mut self, phys_addr: u64, len: u32, device_writable: bool) -> u16 {
         let mask: u16 = (N - 1) as u16;
         let id: u16 = self.next_desc & mask;
         self.next_desc +%= 1;
@@ -115,7 +115,7 @@ impl<const N: usize> VirtQueue<N> {
         return id;
     }
 
-    export fn pop_used(&mut self) -> Option<VirtqUsedElem> {
+    pub fn pop_used(&mut self) -> Option<VirtqUsedElem> {
         dcache_invalidate((&self.used as *const VirtqUsed<N>) as usize, size_of(VirtqUsed<N>));
         fence();
         if self.last_used == self.used.idx {
@@ -128,7 +128,7 @@ impl<const N: usize> VirtQueue<N> {
         return Option::Some(elem);
     }
 
-    export fn notify(dev: VirtioMmio, queue_idx: u32) {
+    pub fn notify(dev: VirtioMmio, queue_idx: u32) {
         fence();
         dev.queue_notify = queue_idx;
     }

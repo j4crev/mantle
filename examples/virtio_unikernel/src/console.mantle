@@ -2,7 +2,7 @@
 
 import fmt from "core/fmt.mantle";
 
-export mmio Uart {
+pub mmio Uart {
     rbr: ro u8 @ 0x00,
     thr: wo u8 @ 0x00,
     lsr: ro u8 @ 0x05 {
@@ -19,14 +19,14 @@ const UART0: Uart = Uart @ 0x1000_0000;
 
 @no_alloc
 @no_fp
-export fn putc(c: u8) {
+pub fn putc(c: u8) {
     wait UART0.lsr.tx_empty;
     UART0.thr = c;
 }
 
 @no_alloc
 @no_fp
-export fn puts(s: []const u8) {
+pub fn puts(s: []const u8) {
     for b in s {
         putc(b);
     }
@@ -34,7 +34,7 @@ export fn puts(s: []const u8) {
 
 @no_alloc
 @no_fp
-export fn log(tag: []const u8, msg: []const u8) {
+pub fn log(tag: []const u8, msg: []const u8) {
     let mut w: fmt.BufWriter<128> = fmt.BufWriter::new();
     let _ = w.write_str("[");
     let _ = w.write_str(tag);
@@ -46,7 +46,7 @@ export fn log(tag: []const u8, msg: []const u8) {
 
 @no_alloc
 @no_fp
-export fn log_kv_u64(tag: []const u8, key: []const u8, val: u64) {
+pub fn log_kv_u64(tag: []const u8, key: []const u8, val: u64) {
     let mut w: fmt.BufWriter<128> = fmt.BufWriter::new();
     let _ = w.write_str("[");
     let _ = w.write_str(tag);
@@ -60,7 +60,7 @@ export fn log_kv_u64(tag: []const u8, key: []const u8, val: u64) {
 
 @no_alloc
 @no_fp
-export fn log_kv_hex(tag: []const u8, key: []const u8, val: u64) {
+pub fn log_kv_hex(tag: []const u8, key: []const u8, val: u64) {
     let mut w: fmt.BufWriter<128> = fmt.BufWriter::new();
     let _ = w.write_str("[");
     let _ = w.write_str(tag);
@@ -74,7 +74,7 @@ export fn log_kv_hex(tag: []const u8, key: []const u8, val: u64) {
 
 @no_alloc
 @no_fp
-export fn log_range(tag: []const u8, name: []const u8, start: usize, end: usize) {
+pub fn log_range(tag: []const u8, name: []const u8, start: usize, end: usize) {
     let mut w: fmt.BufWriter<128> = fmt.BufWriter::new();
     let _ = w.write_str("[");
     let _ = w.write_str(tag);
@@ -90,7 +90,7 @@ export fn log_range(tag: []const u8, name: []const u8, start: usize, end: usize)
     puts(w.as_slice());
 }
 
-export fn shutdown(ok: bool) -> ! {
+pub fn shutdown(ok: bool) -> ! {
     if ok {
         Power.finisher = 0x5555;
     } else {
