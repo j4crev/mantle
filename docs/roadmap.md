@@ -20,7 +20,7 @@ Unlock zero-cost reusable data structures, safe encapsulated wrappers (`Ring<T, 
   - Support argument-inferred generic calls plus unambiguous explicit instantiation syntax in expressions (e.g. `foo::<T>(...)`).
   - Conditional/inferred effect compatibility on monomorphized generic methods so generic containers (e.g. `Ring<u8, 64>` vs `Ring<f32, 16>`) work seamlessly inside `@irq_safe` / `@no_fp` code without duplicating methods or violating `E0304`.
   - Preserve zero hidden runtime calls, zero-`memset` repeat loops, and exact `.stack_sizes` / `E0401` / `E0601` precision for every instantiation.
-- [ ] **Uninitialized & zeroed generic storage (`MaybeUninit<T>`)**
+- [x] **Uninitialized & zeroed generic storage (`MaybeUninit<T>`)**
   - Built-in zero-overhead `MaybeUninit<T>` wrapper matching `T`'s size and alignment with `uninit()`, `zeroed()`, `write(val: T)`, `assume_init()`, and `as_ptr()` / `as_mut_ptr()`.
   - Enables constructing `Ring<T, const N>`, `Slab<T, const N>`, and DMA descriptor queues for opaque `T` without needing a `Default` trait or wasting cycles zeroing large uninitialized backing buffers.
   - Support constant `MaybeUninit::uninit()` / `zeroed()` in `static mut` initializers (lowering to LLVM `zeroinitializer` in `.bss` with 0 image bytes).

@@ -109,7 +109,7 @@
         },
         {
           "name": "support.type.atomic.mantle",
-          "match": "\\b(AtomicBool|AtomicU8|AtomicU16|AtomicU32|AtomicU64|AtomicUsize)\\b"
+          "match": "\\b(AtomicBool|AtomicU8|AtomicU16|AtomicU32|AtomicU64|AtomicUsize|MaybeUninit)\\b"
         },
         {
           "name": "entity.name.type.mantle",

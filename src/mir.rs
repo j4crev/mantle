@@ -5,8 +5,9 @@ use crate::diag::Span;
 use crate::intern::{Interner, SymbolId};
 use crate::sema::{
     AssignTarget, AtomicKind, AtomicMethod, BarrierIntrinsicOp, BitIntrinsicOp, CheckedProgram,
-    ConstValue, ExprResolution, FnEffects, MmioBase, MmioLocation, PlaceBase, PlaceProj,
-    ResolvedAsmOperand, ResolvedMatch, ResolvedPattern, ResolvedPlace, RotIntrinsicOp, Ty,
+    ConstValue, ExprResolution, FnEffects, MaybeUninitMethod, MmioBase, MmioLocation, PlaceBase,
+    PlaceProj, ResolvedAsmOperand, ResolvedMatch, ResolvedPattern, ResolvedPlace, RotIntrinsicOp,
+    Ty,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -417,6 +418,7 @@ fn lower_const_value(cv: &ConstValue, rodata: &mut Vec<Vec<u8>>) -> MirConst {
         return MirConst::Zero;
     }
     match cv {
+        ConstValue::Zero => MirConst::Zero,
         ConstValue::Int(v, ty) => MirConst::Int(*v, ty.clone()),
         ConstValue::Float(v, ty) => MirConst::Float(*v, ty.clone()),
         ConstValue::Bool(b) => MirConst::Bool(*b),
@@ -1428,6 +1430,9 @@ impl<'a> FnBuilder<'a> {
                         | ExprResolution::Barrier(_)
                         | ExprResolution::ImplMethodCall { .. }
                         | ExprResolution::TaggedEnumInit { .. }
+                        | ExprResolution::MaybeUninitMethod { .. }
+                        | ExprResolution::MaybeUninitUninit(_)
+                        | ExprResolution::MaybeUninitZeroed(_)
                 ) && let ExprKind::Call { args, .. }
                 | ExprKind::NsCall { args, .. }
                 | ExprKind::PathCall { args, .. } = &self.ast.expr(*e).kind
@@ -2276,6 +2281,9 @@ impl<'a> FnBuilder<'a> {
             | ExprResolution::RotIntrinsic(_)
             | ExprResolution::Barrier(_)
             | ExprResolution::ImplMethodCall { .. }
+            | ExprResolution::MaybeUninitUninit(_)
+            | ExprResolution::MaybeUninitZeroed(_)
+            | ExprResolution::MaybeUninitMethod { .. }
             | ExprResolution::AddrOf(_)
             | ExprResolution::Slice { .. }
             | ExprResolution::AtomicOp { .. }
@@ -2528,6 +2536,13 @@ impl<'a> FnBuilder<'a> {
                 }
                 self.emit_scalar_array_copy(&dst, &src, elem, *len);
             }
+            Ty::MaybeUninit(inner) => {
+                let mut d_in = dst;
+                d_in.ty = inner.as_ref().clone();
+                let mut s_in = src;
+                s_in.ty = inner.as_ref().clone();
+                self.lower_copy_place_to_place(d_in, s_in, inner);
+            }
             Ty::Struct(struct_idx) => {
                 let fields: Vec<Ty> = self.checked.structs[*struct_idx]
                     .fields
@@ -2690,9 +2705,209 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    fn lower_zero_place(&mut self, dst: MirPlace, ty: &Ty) {
+        match ty {
+            Ty::Unit | Ty::Never | Ty::Error => {}
+            Ty::Bool | Ty::Atomic(AtomicKind::Bool) => {
+                self.push_stmt(MirStmt::PlaceAssign {
+                    place: dst,
+                    value: Operand::BoolConst(false),
+                });
+            }
+            Ty::U8
+            | Ty::U16
+            | Ty::U32
+            | Ty::U64
+            | Ty::Usize
+            | Ty::I8
+            | Ty::I16
+            | Ty::I32
+            | Ty::I64
+            | Ty::Isize
+            | Ty::MmioHandle(_)
+            | Ty::Atomic(_) => {
+                self.push_stmt(MirStmt::PlaceAssign {
+                    place: dst,
+                    value: Operand::IntConst(0, ty.clone()),
+                });
+            }
+            Ty::F32 | Ty::F64 => {
+                self.push_stmt(MirStmt::PlaceAssign {
+                    place: dst,
+                    value: Operand::FloatConst(0.0, ty.clone()),
+                });
+            }
+            Ty::Ptr { .. } => {
+                let z = self.alloc_local(ty.clone());
+                self.push_stmt(MirStmt::Assign(
+                    z,
+                    Rvalue::Cast {
+                        operand: Operand::IntConst(0, Ty::Usize),
+                        from: Ty::Usize,
+                        to: ty.clone(),
+                    },
+                ));
+                self.push_stmt(MirStmt::PlaceAssign {
+                    place: dst,
+                    value: Operand::Local(z, ty.clone()),
+                });
+            }
+            Ty::Slice {
+                mutable,
+                volatile,
+                elem,
+            } => {
+                let pty = Ty::Ptr {
+                    mutable: *mutable,
+                    volatile: *volatile,
+                    elem: elem.clone(),
+                };
+                let p = self.alloc_local(pty.clone());
+                self.push_stmt(MirStmt::Assign(
+                    p,
+                    Rvalue::Cast {
+                        operand: Operand::IntConst(0, Ty::Usize),
+                        from: Ty::Usize,
+                        to: pty.clone(),
+                    },
+                ));
+                let sl = self.alloc_local(ty.clone());
+                self.push_stmt(MirStmt::Assign(
+                    sl,
+                    Rvalue::MakeSlice {
+                        ptr: Operand::Local(p, pty),
+                        len: Operand::IntConst(0, Ty::Usize),
+                    },
+                ));
+                self.push_stmt(MirStmt::PlaceAssign {
+                    place: dst,
+                    value: Operand::Local(sl, ty.clone()),
+                });
+            }
+            Ty::MaybeUninit(inner) => {
+                let mut d_in = dst;
+                d_in.ty = inner.as_ref().clone();
+                self.lower_zero_place(d_in, inner);
+            }
+            Ty::Struct(struct_idx) => {
+                let fields: Vec<Ty> = self.checked.structs[*struct_idx]
+                    .fields
+                    .iter()
+                    .map(|(_, t)| t.clone())
+                    .collect();
+                for (fi, fty) in fields.into_iter().enumerate() {
+                    let mut df = dst.clone();
+                    df.projs.push(MirProj::Field {
+                        struct_idx: *struct_idx,
+                        field_idx: fi,
+                        field_ty: fty.clone(),
+                    });
+                    df.ty = fty.clone();
+                    self.lower_zero_place(df, &fty);
+                }
+            }
+            Ty::Enum(enum_idx) => {
+                let en = &self.checked.enums[*enum_idx];
+                if en.is_tagged {
+                    let tag_ty = en.backing_ty.clone();
+                    let (chunk_ty, count) = tagged_payload_chunk(en.payload_size, en.payload_align);
+                    let mut d_tag = dst.clone();
+                    d_tag.projs.push(MirProj::TaggedTag {
+                        enum_idx: *enum_idx,
+                    });
+                    d_tag.ty = tag_ty.clone();
+                    self.push_stmt(MirStmt::PlaceAssign {
+                        place: d_tag,
+                        value: Operand::IntConst(0, tag_ty),
+                    });
+                    let mut d_pay = dst;
+                    d_pay.projs.push(MirProj::TaggedPayload {
+                        enum_idx: *enum_idx,
+                    });
+                    let pay_ty = Ty::Array {
+                        elem: Box::new(chunk_ty.clone()),
+                        len: count,
+                    };
+                    d_pay.ty = pay_ty.clone();
+                    self.lower_zero_place(d_pay, &pay_ty);
+                } else {
+                    self.push_stmt(MirStmt::PlaceAssign {
+                        place: dst,
+                        value: Operand::IntConst(0, ty.clone()),
+                    });
+                }
+            }
+            Ty::Array { elem, len } => {
+                let idx_local = self.alloc_local(Ty::Usize);
+                self.push_stmt(MirStmt::Assign(
+                    idx_local,
+                    Rvalue::Use(Operand::IntConst(0, Ty::Usize)),
+                ));
+                let cond_bb = self.new_block();
+                let body_bb = self.new_block();
+                let exit_bb = self.new_block();
+                self.terminate(Terminator::Goto(cond_bb));
+
+                self.switch_to(cond_bb);
+                let cmp = self.alloc_local(Ty::Bool);
+                self.push_stmt(MirStmt::Assign(
+                    cmp,
+                    Rvalue::Binary {
+                        op: BinaryOp::Lt,
+                        lhs: Operand::Local(idx_local, Ty::Usize),
+                        rhs: Operand::IntConst(*len as u128, Ty::Usize),
+                        ty: Ty::Usize,
+                    },
+                ));
+                self.terminate(Terminator::Branch {
+                    cond: Operand::Local(cmp, Ty::Bool),
+                    then_bb: body_bb,
+                    else_bb: exit_bb,
+                });
+
+                self.switch_to(body_bb);
+                let mut elem_place = dst;
+                elem_place.projs.push(MirProj::ArrayIndex {
+                    elem_ty: elem.as_ref().clone(),
+                    len: *len,
+                    index: Operand::Local(idx_local, Ty::Usize),
+                });
+                elem_place.ty = elem.as_ref().clone();
+                self.lower_zero_place(elem_place, elem);
+                let next = self.alloc_local(Ty::Usize);
+                self.push_stmt(MirStmt::Assign(
+                    next,
+                    Rvalue::Binary {
+                        op: BinaryOp::WrapAdd,
+                        lhs: Operand::Local(idx_local, Ty::Usize),
+                        rhs: Operand::IntConst(1, Ty::Usize),
+                        ty: Ty::Usize,
+                    },
+                ));
+                self.push_stmt(MirStmt::Assign(
+                    idx_local,
+                    Rvalue::Use(Operand::Local(next, Ty::Usize)),
+                ));
+                self.terminate(Terminator::Goto(cond_bb));
+
+                self.switch_to(exit_bb);
+            }
+            _ => {}
+        }
+    }
+
     fn lower_expr_into_place(&mut self, dst: MirPlace, id: ExprId) {
         let ty = self.resolved_expr_ty(id);
         match self.checked.expr_res[id.0 as usize].clone() {
+            ExprResolution::MaybeUninitUninit(_) => {
+                return;
+            }
+            ExprResolution::MaybeUninitZeroed(inner) => {
+                let mut d_in = dst;
+                d_in.ty = inner.clone();
+                self.lower_zero_place(d_in, &inner);
+                return;
+            }
             ExprResolution::TaggedEnumInit {
                 enum_idx,
                 tag,
@@ -2739,7 +2954,7 @@ impl<'a> FnBuilder<'a> {
                 self.lower_aggregate_into_place(dst, id);
             }
             _ => {
-                let is_agg = matches!(ty, Ty::Array { .. } | Ty::Struct(_))
+                let is_agg = matches!(ty, Ty::Array { .. } | Ty::Struct(_) | Ty::MaybeUninit(_))
                     || matches!(ty, Ty::Enum(i) if self.checked.enums[i].is_tagged);
                 if is_agg && let Some(src_place) = self.try_lower_expr_as_place(id) {
                     self.lower_copy_place_to_place(dst, src_place, &ty);
@@ -3123,6 +3338,95 @@ impl<'a> FnBuilder<'a> {
                     self.lower_expr_into_place(p_place, arg_id);
                 }
                 return Operand::Local(lid, Ty::Enum(enum_idx));
+            }
+            ExprResolution::MaybeUninitUninit(inner) => {
+                let ty = Ty::MaybeUninit(Box::new(inner));
+                let lid = self.alloc_local(ty.clone());
+                return Operand::Local(lid, ty);
+            }
+            ExprResolution::MaybeUninitZeroed(inner) => {
+                let ty = Ty::MaybeUninit(Box::new(inner.clone()));
+                let lid = self.alloc_local(ty.clone());
+                let dst = MirPlace {
+                    base: MirPlaceBase::Local(lid),
+                    projs: Vec::new(),
+                    ty: inner.clone(),
+                    volatile: false,
+                };
+                self.lower_zero_place(dst, &inner);
+                return Operand::Local(lid, ty);
+            }
+            ExprResolution::MaybeUninitMethod {
+                method,
+                inner_ty,
+                receiver_place,
+                is_ptr,
+            } => {
+                let target_place = if is_ptr {
+                    let ptr_op = if let Some(rp) = receiver_place {
+                        let mp = self.lower_resolved_place(&rp);
+                        let pty = mp.ty.clone();
+                        let plid = self.alloc_local(pty.clone());
+                        self.push_stmt(MirStmt::Assign(plid, Rvalue::PlaceRead(mp)));
+                        Operand::Local(plid, pty)
+                    } else {
+                        match &self.ast.expr(id).kind {
+                            ExprKind::MethodCall { receiver, .. } => self.lower_expr(*receiver),
+                            _ => unreachable!(),
+                        }
+                    };
+                    let vol = matches!(ptr_op.ty(), Ty::Ptr { volatile: true, .. });
+                    MirPlace {
+                        base: MirPlaceBase::Ptr(ptr_op),
+                        projs: Vec::new(),
+                        ty: inner_ty.clone(),
+                        volatile: vol,
+                    }
+                } else if let Some(rp) = receiver_place {
+                    let mut mp = self.lower_resolved_place(&rp);
+                    mp.ty = inner_ty.clone();
+                    mp
+                } else {
+                    let rec_op = match &self.ast.expr(id).kind {
+                        ExprKind::MethodCall { receiver, .. } => self.lower_expr(*receiver),
+                        _ => unreachable!(),
+                    };
+                    let lid = self.alloc_local(Ty::MaybeUninit(Box::new(inner_ty.clone())));
+                    self.push_stmt(MirStmt::Assign(lid, Rvalue::Use(rec_op)));
+                    MirPlace {
+                        base: MirPlaceBase::Local(lid),
+                        projs: Vec::new(),
+                        ty: inner_ty.clone(),
+                        volatile: false,
+                    }
+                };
+                let explicit_args = match &self.ast.expr(id).kind {
+                    ExprKind::NsCall { args, .. } | ExprKind::MethodCall { args, .. } => args,
+                    _ => unreachable!(),
+                };
+                return match method {
+                    MaybeUninitMethod::Write => {
+                        self.lower_expr_into_place(target_place, explicit_args[0]);
+                        Operand::IntConst(0, Ty::Unit)
+                    }
+                    MaybeUninitMethod::AssumeInit => {
+                        let lid = self.alloc_local(inner_ty.clone());
+                        let dst = MirPlace {
+                            base: MirPlaceBase::Local(lid),
+                            projs: Vec::new(),
+                            ty: inner_ty.clone(),
+                            volatile: false,
+                        };
+                        self.lower_copy_place_to_place(dst, target_place, &inner_ty);
+                        Operand::Local(lid, inner_ty)
+                    }
+                    MaybeUninitMethod::AsPtr | MaybeUninitMethod::AsMutPtr => {
+                        let res_ty = self.resolved_expr_ty(id);
+                        let lid = self.alloc_local(res_ty.clone());
+                        self.push_stmt(MirStmt::Assign(lid, Rvalue::AddrOf(target_place)));
+                        Operand::Local(lid, res_ty)
+                    }
+                };
             }
             ExprResolution::ImplMethodCall {
                 fn_id,
@@ -4471,6 +4775,19 @@ impl<'a> FnBuilder<'a> {
                 let Ty::Array { elem, len } = ty else {
                     unreachable!();
                 };
+                if matches!(
+                    self.checked.expr_res[value.0 as usize],
+                    ExprResolution::MaybeUninitUninit(_)
+                ) {
+                    return;
+                }
+                if matches!(
+                    self.checked.expr_res[value.0 as usize],
+                    ExprResolution::MaybeUninitZeroed(_)
+                ) {
+                    self.lower_zero_place(dst, &Ty::Array { elem, len });
+                    return;
+                }
                 let val_op = self.lower_expr(*value);
                 let word_bytes = (self.ptr_bits / 8) as u64;
                 let word_ty = if self.ptr_bits == 32 {
@@ -4790,7 +5107,7 @@ fn checked_ty_align(ty: &Ty, checked: &CheckedProgram) -> u64 {
                 checked_ty_align(&en.backing_ty, checked)
             }
         }
-        Ty::Array { elem, .. } => checked_ty_align(elem, checked),
+        Ty::Array { elem, .. } | Ty::MaybeUninit(elem) => checked_ty_align(elem, checked),
         Ty::Struct(idx) => {
             let st = &checked.structs[*idx];
             if st.packed {
@@ -4824,6 +5141,7 @@ fn checked_ty_size(ty: &Ty, checked: &CheckedProgram) -> u64 {
             AtomicKind::Usize => ptr_bytes,
         },
         Ty::Array { elem, len } => checked_ty_size(elem, checked).saturating_mul(*len),
+        Ty::MaybeUninit(elem) => checked_ty_size(elem, checked),
         Ty::Enum(idx) => {
             let en = &checked.enums[*idx];
             if en.is_tagged {

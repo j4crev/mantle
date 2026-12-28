@@ -2665,7 +2665,7 @@ fn atomic_align(kind: AtomicKind, ptr_bits: u8) -> u32 {
 fn ty_contains_atomic(ty: &Ty, program: &MirProgram) -> bool {
     match ty {
         Ty::Atomic(_) => true,
-        Ty::Array { elem, .. } => ty_contains_atomic(elem, program),
+        Ty::Array { elem, .. } | Ty::MaybeUninit(elem) => ty_contains_atomic(elem, program),
         Ty::Struct(idx) => program.structs[*idx]
             .fields
             .iter()
@@ -2691,7 +2691,7 @@ fn ty_align(ty: &Ty, program: &MirProgram, ptr_bits: u8) -> u64 {
                 ty_align(&en.backing_ty, program, ptr_bits)
             }
         }
-        Ty::Array { elem, .. } => ty_align(elem, program, ptr_bits),
+        Ty::Array { elem, .. } | Ty::MaybeUninit(elem) => ty_align(elem, program, ptr_bits),
         Ty::Struct(idx) => {
             let st = &program.structs[*idx];
             if st.packed {
@@ -2708,7 +2708,11 @@ fn ty_align(ty: &Ty, program: &MirProgram, ptr_bits: u8) -> u64 {
 }
 
 fn is_zst(ty: &Ty) -> bool {
-    matches!(ty, Ty::Unit | Ty::Never)
+    match ty {
+        Ty::Unit | Ty::Never => true,
+        Ty::MaybeUninit(inner) => is_zst(inner),
+        _ => false,
+    }
 }
 
 fn llvm_ty(ty: &Ty, program: &MirProgram, ptr_bits: u8) -> Cow<'static, str> {
@@ -2733,6 +2737,7 @@ fn llvm_ty(ty: &Ty, program: &MirProgram, ptr_bits: u8) -> Cow<'static, str> {
         Ty::Array { elem, len } => {
             Cow::Owned(format!("[{len} x {}]", llvm_ty(elem, program, ptr_bits)))
         }
+        Ty::MaybeUninit(inner) => llvm_ty(inner, program, ptr_bits),
         Ty::Ptr { .. } => Cow::Borrowed("ptr"),
         Ty::Struct(idx) => {
             let st = &program.structs[*idx];
@@ -3378,6 +3383,7 @@ fn ty_size(ty: &Ty, program: &MirProgram, ptr_bits: u8) -> u64 {
         Ty::Slice { .. } => ptr_bytes * 2,
         Ty::Atomic(ak) => atomic_align(*ak, ptr_bits) as u64,
         Ty::Array { elem, len } => ty_size(elem, program, ptr_bits).saturating_mul(*len),
+        Ty::MaybeUninit(inner) => ty_size(inner, program, ptr_bits),
         Ty::Enum(idx) => {
             let en = &program.enums[*idx];
             if en.is_tagged {
@@ -3951,7 +3957,10 @@ fn compute_ssa_locals(func: &MirFunction, program: &MirProgram) -> Vec<bool> {
 
     for local in &func.locals {
         if is_zst(&local.ty)
-            || matches!(local.ty, Ty::Array { .. } | Ty::Struct(_))
+            || matches!(
+                local.ty,
+                Ty::Array { .. } | Ty::Struct(_) | Ty::MaybeUninit(_)
+            )
             || matches!(local.ty, Ty::Enum(i) if program.enums[i].is_tagged)
         {
             eligible[local.id.0 as usize] = false;

@@ -150,13 +150,13 @@ const N: usize = 4 * 2;
 type Byte = u8;
 
 export struct Ring<T, const CAP: usize> {
-    buf: [T; CAP],
+    buf: [MaybeUninit<T>; CAP],
     head: usize,
 }
 impl<T, const CAP: usize> Ring<T, CAP> {
-    export fn new(zero: T) -> Self {
+    export fn new() -> Self {
         static_assert(CAP > 0 && (CAP & (CAP - 1)) == 0);
-        return Ring { buf: [zero; CAP], head: 0 };
+        return Ring { buf: [MaybeUninit::uninit(); CAP], head: 0 };
     }
 }
 export enum Option<T> { None, Some(T) }

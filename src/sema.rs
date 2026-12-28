@@ -86,6 +86,7 @@ pub enum Ty {
         volatile: bool,
         elem: Box<Ty>,
     },
+    MaybeUninit(Box<Ty>),
     Struct(usize),
     Enum(usize),
     /// Untyped integer literal prior to contextual coercion.
@@ -211,6 +212,7 @@ impl Ty {
                 (true, true) => format!("*volatile {}", elem.display()),
                 (false, true) => format!("*const volatile {}", elem.display()),
             },
+            Ty::MaybeUninit(inner) => format!("MaybeUninit<{}>", inner.display()),
             Ty::Struct(id) => format!("struct#{id}"),
             Ty::Enum(id) => format!("enum#{id}"),
             Ty::IntLit => "{integer}".into(),
@@ -395,8 +397,17 @@ pub enum MethodReceiver {
     RefMut,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaybeUninitMethod {
+    Write,
+    AssumeInit,
+    AsPtr,
+    AsMutPtr,
+}
+
 #[derive(Debug, Clone)]
 pub enum ConstValue {
+    Zero,
     Int(u128, Ty),
     Float(f64, Ty),
     Bool(bool),
@@ -419,6 +430,7 @@ pub enum ConstValue {
 impl ConstValue {
     pub fn is_zero(&self) -> bool {
         match self {
+            ConstValue::Zero => true,
             ConstValue::Int(v, _) => *v == 0,
             ConstValue::Float(v, _) => *v == 0.0 && v.is_sign_positive(),
             ConstValue::Bool(b) => !*b,
@@ -578,6 +590,14 @@ pub enum ExprResolution {
         fn_id: usize,
         receiver_place: Option<ResolvedPlace>,
         take_addr: bool,
+    },
+    MaybeUninitUninit(Ty),
+    MaybeUninitZeroed(Ty),
+    MaybeUninitMethod {
+        method: MaybeUninitMethod,
+        inner_ty: Ty,
+        receiver_place: Option<ResolvedPlace>,
+        is_ptr: bool,
     },
     StructField {
         struct_idx: usize,
@@ -1564,6 +1584,7 @@ impl<'a> Checker<'a> {
                 let (es, ea) = self.layout_of(elem, span);
                 (es.saturating_mul(*len), ea)
             }
+            Ty::MaybeUninit(inner) => self.layout_of(inner, span),
             Ty::Struct(idx) => {
                 if !self.struct_layout_visiting.insert(*idx) {
                     self.diags.error(
@@ -3750,6 +3771,53 @@ impl<'a> Checker<'a> {
                     None
                 }
             }
+            Ty::MaybeUninit(inner) => {
+                if let ExprKind::PathCall {
+                    ns: None,
+                    base,
+                    base_generic_args,
+                    member,
+                    args,
+                    ..
+                } = &node.kind
+                    && self.interner.resolve(*base) == "MaybeUninit"
+                    && matches!(self.interner.resolve(*member), "uninit" | "zeroed")
+                    && args.is_empty()
+                {
+                    if !base_generic_args.is_empty() {
+                        if base_generic_args.len() != 1 {
+                            self.diags.error(
+                                "E0039",
+                                span,
+                                "MaybeUninit expects exactly 1 type argument",
+                            );
+                            return None;
+                        }
+                        if let GenericArg::Type(tid) = base_generic_args[0] {
+                            let explicit_inner = self.resolve_type(tid);
+                            if explicit_inner != **inner && explicit_inner != Ty::Error {
+                                self.diags.error(
+                                    "E0073",
+                                    span,
+                                    format!(
+                                        "type mismatch: expected 'MaybeUninit<{}>', found 'MaybeUninit<{}>'",
+                                        inner.display(),
+                                        explicit_inner.display()
+                                    ),
+                                );
+                                return None;
+                            }
+                        }
+                    }
+                    return Some(ConstValue::Zero);
+                }
+                self.diags.error(
+                    "E0042",
+                    span,
+                    "static 'MaybeUninit<T>' initializer must be 'MaybeUninit::uninit()' or 'MaybeUninit::zeroed()'",
+                );
+                None
+            }
             Ty::Struct(struct_idx) => {
                 let ExprKind::StructLit {
                     ns,
@@ -4819,6 +4887,7 @@ impl<'a> Checker<'a> {
                 format!("s{m}{v}_{}", self.mangle_ty(elem))
             }
             Ty::Array { elem, len } => format!("a{len}_{}", self.mangle_ty(elem)),
+            Ty::MaybeUninit(inner) => format!("mu_{}", self.mangle_ty(inner)),
             Ty::Struct(si) => self.structs[*si]
                 .mono_name
                 .clone()
@@ -4961,6 +5030,30 @@ impl<'a> Checker<'a> {
         args: &[GenericArg],
         span: Span,
     ) -> Ty {
+        if target_mod.is_none() && self.interner.resolve(name) == "MaybeUninit" {
+            if args.len() != 1 {
+                self.diags.error(
+                    "E0039",
+                    span,
+                    format!(
+                        "'MaybeUninit' expects 1 type argument, found {}",
+                        args.len()
+                    ),
+                );
+                return Ty::Error;
+            }
+            return match args[0] {
+                GenericArg::Type(tid) => Ty::MaybeUninit(Box::new(self.resolve_type(tid))),
+                GenericArg::Const(eid) => {
+                    self.diags.error(
+                        "E0039",
+                        self.ast.expr(eid).span,
+                        "expected type argument for 'MaybeUninit<T>'",
+                    );
+                    Ty::Error
+                }
+            };
+        }
         if let Some(ta_idx) = self.lookup_generic_type_alias(target_mod, name) {
             return self.instantiate_type_alias(ta_idx, args, span);
         }
@@ -5718,7 +5811,15 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            TypeKind::Generic { args, .. } => {
+            TypeKind::Generic { name, args, .. } => {
+                if self.interner.resolve(*name) == "MaybeUninit"
+                    && args.len() == 1
+                    && let GenericArg::Type(tid) = args[0]
+                    && let Ty::MaybeUninit(ci) = concrete
+                {
+                    self.unify_ast_ty(tid, ci, param_map, inferred);
+                    return;
+                }
                 let origin_args = match concrete {
                     Ty::Struct(si) => self.mono_struct_origin.get(si).map(|(_, a)| a.as_slice()),
                     Ty::Enum(ei) => self.mono_enum_origin.get(ei).map(|(_, a)| a.as_slice()),
@@ -5928,6 +6029,81 @@ impl<'a> Checker<'a> {
             this.expr_types[id.0 as usize] = Ty::Enum(enum_idx);
             Some(Ty::Enum(enum_idx))
         };
+
+        // -1. Built-in `MaybeUninit::uninit()` / `MaybeUninit::zeroed()`
+        if ns.is_none() && self.interner.resolve(base) == "MaybeUninit" {
+            let mname = self.interner.resolve(member);
+            if !matches!(mname, "uninit" | "zeroed") {
+                self.diags.error(
+                    "E0065",
+                    member_span,
+                    format!("'MaybeUninit' has no associated function '{mname}' (expected 'uninit' or 'zeroed')"),
+                );
+                for a in args {
+                    self.check_expr(*a, None);
+                }
+                return Ty::Error;
+            }
+            if !args.is_empty() {
+                self.diags.error(
+                    "E0066",
+                    span,
+                    format!(
+                        "'MaybeUninit::{mname}' takes 0 arguments, found {}",
+                        args.len()
+                    ),
+                );
+                for a in args {
+                    self.check_expr(*a, None);
+                }
+                return Ty::Error;
+            }
+            let inner_ty = if !base_generic_args.is_empty() {
+                if base_generic_args.len() != 1 {
+                    self.diags.error(
+                        "E0039",
+                        span,
+                        format!(
+                            "'MaybeUninit' expects 1 type argument, found {}",
+                            base_generic_args.len()
+                        ),
+                    );
+                    return Ty::Error;
+                }
+                match base_generic_args[0] {
+                    GenericArg::Type(tid) => self.resolve_type(tid),
+                    GenericArg::Const(eid) => {
+                        self.diags.error(
+                            "E0039",
+                            self.ast.expr(eid).span,
+                            "expected type argument for 'MaybeUninit<T>'",
+                        );
+                        return Ty::Error;
+                    }
+                }
+            } else if let Some(Ty::MaybeUninit(inner)) = expected {
+                inner.as_ref().clone()
+            } else {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0039",
+                        span,
+                        format!("cannot infer type parameter 'T' for 'MaybeUninit::{mname}()'"),
+                    )
+                    .with_note("specify 'MaybeUninit::<T>::uninit()' or add a type annotation"),
+                );
+                return Ty::Error;
+            };
+            self.check_fp_allowed(&inner_ty, span);
+            self.expr_res[id.0 as usize] = if mname == "uninit" {
+                ExprResolution::MaybeUninitUninit(inner_ty.clone())
+            } else {
+                ExprResolution::MaybeUninitZeroed(inner_ty.clone())
+            };
+            let full = Ty::MaybeUninit(Box::new(inner_ty));
+            self.expr_types[id.0 as usize] = full.clone();
+            return full;
+        }
 
         // 0. `Self::member(...)` inside an `impl` block
         if ns.is_none()
@@ -6508,9 +6684,10 @@ impl<'a> Checker<'a> {
     fn ty_contains_float(&self, ty: &Ty) -> bool {
         match ty {
             Ty::F32 | Ty::F64 | Ty::FloatLit => true,
-            Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Ptr { elem, .. } => {
-                self.ty_contains_float(elem)
-            }
+            Ty::Array { elem, .. }
+            | Ty::Slice { elem, .. }
+            | Ty::Ptr { elem, .. }
+            | Ty::MaybeUninit(elem) => self.ty_contains_float(elem),
             Ty::Struct(idx) => self.structs[*idx]
                 .fields
                 .iter()
@@ -6526,9 +6703,10 @@ impl<'a> Checker<'a> {
     fn ty_contains_f64(&self, ty: &Ty) -> bool {
         match ty {
             Ty::F64 => true,
-            Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Ptr { elem, .. } => {
-                self.ty_contains_f64(elem)
-            }
+            Ty::Array { elem, .. }
+            | Ty::Slice { elem, .. }
+            | Ty::Ptr { elem, .. }
+            | Ty::MaybeUninit(elem) => self.ty_contains_f64(elem),
             Ty::Struct(idx) => self.structs[*idx]
                 .fields
                 .iter()
@@ -10430,6 +10608,145 @@ impl<'a> Checker<'a> {
         } else {
             Ty::Error
         };
+        // Built-in `MaybeUninit<T>` methods: `.write(val)`, `.assume_init()`, `.as_ptr()`, `.as_mut_ptr()`
+        let mu_info = match &rty {
+            Ty::MaybeUninit(inner) => Some((inner.as_ref().clone(), false, false, false)),
+            Ty::Ptr {
+                mutable,
+                volatile,
+                elem,
+            } => match elem.as_ref() {
+                Ty::MaybeUninit(inner) => Some((inner.as_ref().clone(), true, *mutable, *volatile)),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((inner_ty, is_ptr, ptr_mut, ptr_vol)) = mu_info {
+            let mname = self.interner.resolve(method);
+            let mu_method = match mname {
+                "write" => MaybeUninitMethod::Write,
+                "assume_init" => MaybeUninitMethod::AssumeInit,
+                "as_ptr" => MaybeUninitMethod::AsPtr,
+                "as_mut_ptr" => MaybeUninitMethod::AsMutPtr,
+                _ => {
+                    for a in args {
+                        self.check_expr(*a, None);
+                    }
+                    self.diags.error(
+                        "E0065",
+                        method_span,
+                        format!(
+                            "'MaybeUninit<{}>' has no method '{mname}'",
+                            inner_ty.display()
+                        ),
+                    );
+                    return Ty::Error;
+                }
+            };
+            if !generic_args.is_empty() {
+                self.diags.error(
+                    "E0039",
+                    method_span,
+                    format!("method 'MaybeUninit::{mname}' takes no generic arguments"),
+                );
+            }
+            let needs_mut = matches!(
+                mu_method,
+                MaybeUninitMethod::Write | MaybeUninitMethod::AsMutPtr
+            );
+            if needs_mut {
+                if is_ptr {
+                    if !ptr_mut {
+                        self.diags.error(
+                            "E0061",
+                            span,
+                            format!("cannot call '{mname}' through immutable pointer '*const MaybeUninit<...>'"),
+                        );
+                    }
+                } else {
+                    match &place_opt {
+                        Some(p) if p.mutable => {
+                            if let PlaceBase::Static(sid) = p.base {
+                                self.record_static_read(sid, span);
+                                self.record_static_write(sid, span);
+                            }
+                        }
+                        _ => {
+                            self.diags.error(
+                                "E0061",
+                                span,
+                                format!("cannot call '{mname}' on immutable 'MaybeUninit' value"),
+                            );
+                        }
+                    }
+                }
+            } else if !is_ptr
+                && let Some(ref p) = place_opt
+                && let PlaceBase::Static(sid) = p.base
+            {
+                self.record_static_read(sid, span);
+            }
+            let expected_arity = if mu_method == MaybeUninitMethod::Write {
+                1
+            } else {
+                0
+            };
+            if args.len() != expected_arity {
+                self.diags.error(
+                    "E0066",
+                    span,
+                    format!(
+                        "'MaybeUninit::{mname}' expects {expected_arity} argument(s), found {}",
+                        args.len()
+                    ),
+                );
+                for a in args {
+                    self.check_expr(*a, None);
+                }
+                return Ty::Error;
+            }
+            let mut any_vol = ptr_vol || place_opt.as_ref().is_some_and(|p| p.volatile);
+            if mu_method == MaybeUninitMethod::Write {
+                let aty = self.check_expr(args[0], Some(&inner_ty));
+                self.expect_assignable(&inner_ty, &aty, self.ast.expr(args[0]).span);
+                any_vol |= self.expr_volatile[args[0].0 as usize];
+            }
+            if matches!(
+                mu_method,
+                MaybeUninitMethod::AsPtr | MaybeUninitMethod::AsMutPtr
+            ) && !is_ptr
+                && place_opt.is_none()
+            {
+                self.diags.error(
+                    "E0061",
+                    span,
+                    format!("cannot call '{mname}' on a temporary rvalue; bind to a 'let' variable first"),
+                );
+            }
+            let ret_ty = match mu_method {
+                MaybeUninitMethod::Write => Ty::Unit,
+                MaybeUninitMethod::AssumeInit => inner_ty.clone(),
+                MaybeUninitMethod::AsPtr => Ty::Ptr {
+                    mutable: false,
+                    volatile: ptr_vol || place_opt.as_ref().is_some_and(|p| p.volatile),
+                    elem: Box::new(inner_ty.clone()),
+                },
+                MaybeUninitMethod::AsMutPtr => Ty::Ptr {
+                    mutable: true,
+                    volatile: ptr_vol || place_opt.as_ref().is_some_and(|p| p.volatile),
+                    elem: Box::new(inner_ty.clone()),
+                },
+            };
+            self.expr_volatile[id.0 as usize] = any_vol;
+            self.expr_res[id.0 as usize] = ExprResolution::MaybeUninitMethod {
+                method: mu_method,
+                inner_ty,
+                receiver_place: place_opt,
+                is_ptr,
+            };
+            self.expr_types[id.0 as usize] = ret_ty.clone();
+            return ret_ty;
+        }
         let (target, is_ptr, ptr_mut, ptr_vol) = match &rty {
             Ty::Struct(si) => (ImplTarget::Struct(*si), false, false, false),
             Ty::Enum(ei) => (ImplTarget::Enum(*ei), false, false, false),

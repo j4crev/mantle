@@ -4047,3 +4047,88 @@ fn test_generic_swap_and_inferred_calls() {
     assert_eq!(report.failed, 0, "stdout:\n{}", report.raw_stdout);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_phase1_maybe_uninit_ring_and_zeroed_in_qemu() {
+    let dir = temp_build_dir("phase1_maybe_uninit");
+    let src = dir.join("mu_test.mantle");
+    fs::write(
+        &src,
+        r#"struct Packet {
+    addr: u64,
+    len: u16,
+}
+
+struct Slab<T, const N: usize> {
+    slots: [MaybeUninit<T>; N],
+    used: usize,
+}
+
+impl<T, const N: usize> Slab<T, N> {
+    fn new() -> Self {
+        return Slab {
+            slots: [MaybeUninit::uninit(); N],
+            used: 0,
+        };
+    }
+
+    fn alloc(&mut self, val: T) -> usize {
+        let idx: usize = self.used;
+        self.slots[idx].write(val);
+        self.used += 1;
+        return idx;
+    }
+
+    fn get(&self, idx: usize) -> T {
+        return self.slots[idx].assume_init();
+    }
+
+    fn get_mut_ptr(&mut self, idx: usize) -> *T {
+        return self.slots[idx].as_mut_ptr();
+    }
+}
+
+static mut GLOBAL_SLAB: Slab<Packet, 4> = Slab {
+    slots: [MaybeUninit::uninit(); 4],
+    used: 0,
+};
+
+@test
+fn test_maybe_uninit_slab_and_ptrs() {
+    static_assert(size_of(MaybeUninit<Packet>) == size_of(Packet));
+    static_assert(align_of(MaybeUninit<Packet>) == align_of(Packet));
+
+    let mut slab: Slab<Packet, 4> = Slab::new();
+    let i0: usize = slab.alloc(Packet { addr: 0x8000_0000, len: 128 });
+    let i1: usize = slab.alloc(Packet { addr: 0x8000_1000, len: 256 });
+    let p1: *Packet = slab.get_mut_ptr(i1);
+    p1.len = 512;
+
+    assert_eq(slab.get(i0).len, 128);
+    assert_eq(slab.get(i1).len, 512);
+
+    let z: MaybeUninit<Packet> = MaybeUninit::zeroed();
+    let zp: *const Packet = z.as_ptr();
+    assert_eq(zp.addr, 0);
+    assert_eq(zp.len, 0);
+
+    let gi: usize = GLOBAL_SLAB.alloc(Packet { addr: 0xDEAD_BEEF, len: 42 });
+    assert_eq(GLOBAL_SLAB.get(gi).addr, 0xDEAD_BEEF);
+    assert_eq(GLOBAL_SLAB.get(gi).len, 42);
+}
+"#,
+    )
+    .unwrap();
+
+    let opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("build"),
+        ..CompileOptions::default()
+    };
+    let report =
+        mantle::driver::test_file(&src, &opts).expect("Phase 1 MaybeUninit QEMU tests failed");
+    assert_eq!(report.passed, 1, "stdout:\n{}", report.raw_stdout);
+    assert_eq!(report.failed, 0, "stdout:\n{}", report.raw_stdout);
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -4838,3 +4838,81 @@ fn bad() { let _x = Option::None; }
         "E0039",
     );
 }
+
+#[test]
+fn phase1_maybe_uninit_storage_ir_and_errors() {
+    let ir = check_ok(
+        r#"
+struct Desc { addr: u64, len: u16 }
+
+struct Ring<T, const N: usize> {
+    buf: [MaybeUninit<T>; N],
+    len: usize,
+}
+
+impl<T, const N: usize> Ring<T, N> {
+    fn new() -> Self {
+        return Ring {
+            buf: [MaybeUninit::uninit(); N],
+            len: 0,
+        };
+    }
+    fn push(&mut self, v: T) {
+        self.buf[self.len].write(v);
+        self.len += 1;
+    }
+    fn get(&self, i: usize) -> T {
+        return self.buf[i].assume_init();
+    }
+}
+
+static mut STATIC_RING: Ring<Desc, 8> = Ring {
+    buf: [MaybeUninit::uninit(); 8],
+    len: 0,
+};
+
+fn demo() -> u16 {
+    let mut r: Ring<Desc, 4> = Ring::new();
+    r.push(Desc { addr: 0x1000, len: 64 });
+    let z: MaybeUninit<Desc> = MaybeUninit::zeroed();
+    let p: *const Desc = z.as_ptr();
+    let d: Desc = r.get(0);
+    return d.len + p.len + STATIC_RING.len as u16;
+}
+"#,
+    );
+    // Static MaybeUninit array emits zeroinitializer in .bss (0 image bytes)
+    assert!(
+        ir.contains("@STATIC_RING = ") && ir.contains("%struct.Ring__Desc__8 zeroinitializer"),
+        "expected zeroinitializer for STATIC_RING:\n{ir}"
+    );
+    assert!(ir.contains("size_of") || ir.contains("Ring__Desc__4__new"));
+
+    // Immutable MaybeUninit rejects .write() and .as_mut_ptr()
+    check_err_code(
+        r#"
+fn bad() {
+    let slot: MaybeUninit<u32> = MaybeUninit::uninit();
+    slot.write(1);
+}
+"#,
+        "E0061",
+    );
+    check_err_code(
+        r#"
+fn bad() {
+    let slot: MaybeUninit<u32> = MaybeUninit::uninit();
+    let _p: *u32 = slot.as_mut_ptr();
+}
+"#,
+        "E0061",
+    );
+    check_err_code(
+        r#"
+fn bad() {
+    let _x = MaybeUninit::uninit();
+}
+"#,
+        "E0039",
+    );
+}
