@@ -10,7 +10,7 @@ use crate::layout::BoardProfile;
 use crate::lexer::{TokenKind, lex_with_offset};
 use crate::parser::parse_into;
 use crate::project::load_manifest;
-use crate::sema::{CheckedProgram, Ty, check_with_options};
+use crate::sema::{CheckedProgram, Ty, check_with_full_options};
 use crate::stack_audit::read_elf_frame_sizes;
 
 /// Minimal zero-dependency JSON value for JSON-RPC 2.0 / LSP messages.
@@ -650,12 +650,13 @@ impl LspServer {
         }
 
         let builtin_syms = (!uses_custom_ld).then(|| active_board.builtin_linker_symbols());
-        let checked = check_with_options(
+        let checked = check_with_full_options(
             &mut ast,
             &interner,
             active_board.ptr_bits,
             active_board.has_fpu,
-            builtin_syms,
+            active_board.smp,
+            builtin_syms.as_deref(),
             &mut diags,
         );
         Some(AnalyzedDoc {

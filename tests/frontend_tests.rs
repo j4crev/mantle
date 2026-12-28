@@ -5038,3 +5038,153 @@ fn spin_and_sync(addr: usize, len: usize) -> u32 {
         "E0607",
     );
 }
+
+#[test]
+fn phase2_smp_per_core_no_alloc_and_memory_regions() {
+    // 1. `@no_alloc` + `@alloc` transitive call-graph enforcement (`E0303`)
+    check_ok(
+        r#"
+@alloc
+fn pool_alloc() -> u32 { return 1; }
+
+fn wrapper() -> u32 { return pool_alloc(); }
+
+@no_alloc
+fn pure_helper(x: u32) -> u32 { return x +% 1; }
+
+@no_alloc
+fn fast_path() -> u32 { return pure_helper(4); }
+
+fn init() -> u32 { return wrapper() +% fast_path(); }
+"#,
+    );
+    // Direct and transitive `@alloc` calls from `@no_alloc` or `@irq` fail with E0303
+    check_err_code(
+        r#"
+@alloc
+fn pool_alloc() -> u32 { return 1; }
+
+fn middle() -> u32 { return pool_alloc(); }
+
+@no_alloc
+fn bad() -> u32 { return middle(); }
+"#,
+        "E0303",
+    );
+    check_err_code(
+        r#"
+@alloc
+@no_alloc
+fn contradictory() -> u32 { return 1; }
+"#,
+        "E0303",
+    );
+
+    // 2. Under `[target] smp = true`, `critical { ... }` guards `@per_core` statics,
+    //    but does NOT guard global `static mut`s shared with `@irq` (`E0601`).
+    let mut smp_board = BoardProfile::riscv64_qemu_virt();
+    smp_board.smp = true;
+
+    let smp_bad = r#"
+static mut GLOBAL: u32 = 0;
+
+@irq
+fn isr() { GLOBAL = 1; }
+
+@entry
+fn main() -> ! {
+    critical { GLOBAL = 2; }
+    loop {}
+}
+"#;
+    let err = check_source("smp_bad.mantle", smp_bad, &smp_board).unwrap_err();
+    assert!(
+        err.items().iter().any(|d| d.code == "E0601"),
+        "expected E0601 under smp=true for global static in critical: {:?}",
+        err.items()
+    );
+
+    let smp_ok = r#"
+@per_core
+static mut LOCAL_TICK: u32 = 0;
+
+@irq
+fn isr() { LOCAL_TICK +%= 1; }
+
+@entry
+fn main() -> ! {
+    let mut x: u32 = 0;
+    critical { x = LOCAL_TICK; }
+    let _ = x;
+    loop {}
+}
+"#;
+    let smp_ir = check_source("smp_ok.mantle", smp_ok, &smp_board)
+        .expect("@per_core static should be guarded by local critical under smp=true")
+        .llvm_ir;
+    assert!(
+        smp_ir.contains("section \".percpu\""),
+        "expected .percpu section on @per_core static:\n{smp_ir}"
+    );
+
+    // 3. Multi-region `[memory.<name>]` in `mantle.toml` generates MEMORY/SECTIONS + linker symbols
+    let dir = std::env::temp_dir().join(format!("mantle_phase2_regions_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("mantle.toml"),
+        r#"[package]
+name = "regions"
+entry = "src/main.mantle"
+
+[target]
+board = "riscv64-qemu-virt"
+smp = true
+
+[memory]
+ram = { origin = 0x8000_0000, length = "64M" }
+stack = "32K"
+
+[memory.dma]
+origin = 0x8400_0000
+length = "4M"
+perms = "rw"
+noload = true
+sections = [".dma"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.mantle"),
+        r#"extern symbol __dma_start;
+extern symbol __dma_end;
+extern symbol __percpu_start;
+
+@section(".dma")
+static mut DMA_POOL: [u8; 256] = [0; 256];
+
+@entry
+fn main() -> ! {
+    let _a: usize = __dma_start + __dma_end + __percpu_start;
+    DMA_POOL[0] = 1;
+    loop {}
+}
+"#,
+    )
+    .unwrap();
+    let manifest = mantle::project::load_manifest(&dir.join("mantle.toml")).unwrap();
+    assert!(manifest.board.smp);
+    assert_eq!(manifest.board.extra_regions.len(), 1);
+    let ld = manifest.board.generate_linker_script("__mantle_reset");
+    assert!(ld.contains("DMA (rw) : ORIGIN = 0x84000000, LENGTH = 0x400000"));
+    assert!(ld.contains(".dma (NOLOAD) : ALIGN(8)"));
+    assert!(ld.contains("__dma_start = .;"));
+    assert!(ld.contains(".percpu (NOLOAD)"));
+    let out = mantle::driver::check_file(&manifest.entry, &manifest.board).unwrap();
+    assert!(
+        !out.diags.has_warnings(),
+        "expected zero W0003 warnings for __dma_start/__percpu_start: {:?}",
+        out.diags.items()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

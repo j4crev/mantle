@@ -177,7 +177,7 @@ static mut RING: [u8; 256] = [0; 256];              // custom section, 0 bytes i
 
 - `static` initializers must be compile-time constant expressions (zero runtime `.init_array` constructors).
 - All-zero `static mut` initializers emit LLVM `zeroinitializer` so `ld.lld` places them in `.bss`.
-- Optional `@section(".name")`, `@no_mangle`, and `@allow(irq_race)` attributes are supported on `static` declarations.
+- Optional `@section(".name")`, `@per_core` (places a static in `.percpu` for core-local SMP storage), `@no_mangle`, and `@allow(irq_race)` attributes are supported on `static` declarations.
 
 ---
 
@@ -374,7 +374,8 @@ fn atomic_add(x: u64) -> u64 {
 | `@test` / `@test(should_trap)` | Bare-metal unit test (`() -> ()`, cannot combine with `@entry`/`@irq`/`@naked`). Dead-stripped from normal builds; executed headlessly in QEMU via `mantle test [--filter <substr>]` alongside built-in `assert(cond)` and `assert_eq(a, b)`. `@test(should_trap)` expects a hardware trap and fails if the test completes normally. |
 | `@no_fp` | Statically forbids floating-point types/operations (`E0304`) and calls to non-`@no_fp` functions (`E0303`). |
 | `@irq_safe` | Implies `@no_fp` + `@no_alloc`; statically forbids calls to non-`@irq_safe` functions. |
-| `@no_alloc` | Marks no dynamic allocation (default across v1). |
+| `@no_alloc` | Statically forbids calling any `@alloc` function directly or transitively (`E0303`). Automatically implied by `@irq` and `@irq_safe`. |
+| `@alloc` | Marks opt-in pool/arena allocation boundaries; cannot combine with `@no_alloc`, `@irq`, or `@irq_safe` (`E0303`). |
 | `@no_mangle` | Preserves unmangled symbol linkage. |
 | `@section(".name")` | Places function in a custom ELF section. |
 | `@allow(<rule>[; k = v, ...])` | Stackable explicit safety opt-out, e.g. `@allow(recursion)` or `@allow(recursion; max_depth = 16)`. |
@@ -429,6 +430,7 @@ board = "riscv64-qemu-virt" # Built-in: riscv64-qemu-virt, riscv64-qemu-virt-fp,
 opt = "2"                   # "0" | "2" | "z"
 format = "elf"              # "elf" | "bin" | "hex"
 # Optional custom target overrides (works with or without `board`):
+# smp = true                # Multi-core SMP mode: `critical` only guards `@per_core` statics
 # triple = "riscv32-unknown-none-elf"
 # ptr_bits = 32
 # has_fpu = false
@@ -450,6 +452,14 @@ format = "elf"              # "elf" | "bin" | "hex"
 ram = { origin = 0x8000_0000, length = "128M" }
 stack = "64K"
 # linker_script = "custom.ld"
+
+# Optional extra declarative memory regions (emits MEMORY/SECTIONS, __<name>_start/__<name>_end, & `mantle size` accounting):
+# [memory.dma]
+# origin = 0x8800_0000
+# length = "4M"
+# perms = "rw"
+# noload = true
+# sections = [".dma"]
 ```
 
 Memory sizes accept hex (`0x8000_0000`), plain bytes, or suffixes (`K`/`KiB`, `M`/`MiB`, `G`/`GiB`). Any CLI flag (`--board`, `--opt`, `--format`, `--linker-script`, `--link-obj`, `--filter`, `-o`) overrides or extends the manifest value.

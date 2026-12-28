@@ -1,9 +1,20 @@
 #[derive(Debug, Clone)]
+pub struct MemoryRegion {
+    pub name: String,
+    pub origin: u64,
+    pub length: u64,
+    pub perms: String,
+    pub noload: bool,
+    pub sections: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct BoardProfile {
     pub name: String,
     pub target_triple: String,
     pub ptr_bits: u8,
     pub has_fpu: bool,
+    pub smp: bool,
     pub march: Option<String>,
     pub mcpu: Option<String>,
     pub mabi: Option<String>,
@@ -14,6 +25,7 @@ pub struct BoardProfile {
     pub flash_length: Option<u64>,
     pub ram_origin: u64,
     pub ram_length: u64,
+    pub extra_regions: Vec<MemoryRegion>,
     pub stack_size: u64,
     /// Worst-case bytes pushed onto `sp` automatically by CPU hardware on IRQ entry
     /// (not included in LLVM `.stack_sizes`). E.g. 36 B on ARM Cortex-M4 (32 B basic frame + 4 B align).
@@ -57,6 +69,7 @@ impl BoardProfile {
             target_triple: "riscv64-unknown-none-elf".into(),
             ptr_bits: 64,
             has_fpu: false,
+            smp: false,
             march: Some("rv64imac".into()),
             mcpu: None,
             mabi: Some("lp64".into()),
@@ -73,6 +86,7 @@ impl BoardProfile {
             qemu_machine: "virt".into(),
             qemu_cpu: None,
             qemu_bios_none: true,
+            extra_regions: Vec::new(),
             runner: None,
         }
     }
@@ -83,6 +97,7 @@ impl BoardProfile {
             target_triple: "riscv64-unknown-none-elf".into(),
             ptr_bits: 64,
             has_fpu: true,
+            smp: false,
             march: Some("rv64imafdc".into()),
             mcpu: None,
             mabi: Some("lp64d".into()),
@@ -99,6 +114,7 @@ impl BoardProfile {
             qemu_machine: "virt".into(),
             qemu_cpu: None,
             qemu_bios_none: true,
+            extra_regions: Vec::new(),
             runner: None,
         }
     }
@@ -109,6 +125,7 @@ impl BoardProfile {
             target_triple: "riscv32-unknown-none-elf".into(),
             ptr_bits: 32,
             has_fpu: false,
+            smp: false,
             march: Some("rv32imac".into()),
             mcpu: None,
             mabi: Some("ilp32".into()),
@@ -125,6 +142,7 @@ impl BoardProfile {
             qemu_machine: "virt".into(),
             qemu_cpu: None,
             qemu_bios_none: true,
+            extra_regions: Vec::new(),
             runner: None,
         }
     }
@@ -135,6 +153,7 @@ impl BoardProfile {
             target_triple: "aarch64-unknown-none-elf".into(),
             ptr_bits: 64,
             has_fpu: true,
+            smp: false,
             march: None,
             mcpu: Some("cortex-a53".into()),
             mabi: None,
@@ -151,6 +170,7 @@ impl BoardProfile {
             qemu_machine: "virt".into(),
             qemu_cpu: Some("cortex-a53".into()),
             qemu_bios_none: false,
+            extra_regions: Vec::new(),
             runner: None,
         }
     }
@@ -161,6 +181,7 @@ impl BoardProfile {
             target_triple: "thumbv6m-none-eabi".into(),
             ptr_bits: 32,
             has_fpu: false,
+            smp: false,
             march: None,
             mcpu: Some("cortex-m0plus".into()),
             mabi: None,
@@ -177,6 +198,7 @@ impl BoardProfile {
             qemu_machine: "microbit".into(),
             qemu_cpu: Some("cortex-m0".into()),
             qemu_bios_none: false,
+            extra_regions: Vec::new(),
             runner: None,
         }
     }
@@ -187,6 +209,7 @@ impl BoardProfile {
             target_triple: "thumbv7em-none-eabi".into(),
             ptr_bits: 32,
             has_fpu: false,
+            smp: false,
             march: None,
             mcpu: Some("cortex-m4".into()),
             mabi: None,
@@ -203,6 +226,7 @@ impl BoardProfile {
             qemu_machine: "mps2-an386".into(),
             qemu_cpu: Some("cortex-m4".into()),
             qemu_bios_none: false,
+            extra_regions: Vec::new(),
             runner: None,
         }
     }
@@ -213,6 +237,7 @@ impl BoardProfile {
             target_triple: "thumbv7em-none-eabihf".into(),
             ptr_bits: 32,
             has_fpu: true,
+            smp: false,
             march: None,
             mcpu: Some("cortex-m4".into()),
             mabi: None,
@@ -229,6 +254,7 @@ impl BoardProfile {
             qemu_machine: "mps2-an386".into(),
             qemu_cpu: Some("cortex-m4".into()),
             qemu_bios_none: false,
+            extra_regions: Vec::new(),
             runner: None,
         }
     }
@@ -239,6 +265,7 @@ impl BoardProfile {
             target_triple: "thumbv7em-none-eabi".into(),
             ptr_bits: 32,
             has_fpu: false,
+            smp: false,
             march: None,
             mcpu: Some("cortex-m4".into()),
             mabi: None,
@@ -255,6 +282,7 @@ impl BoardProfile {
             qemu_machine: "mps2-an386".into(),
             qemu_cpu: Some("cortex-m4".into()),
             qemu_bios_none: false,
+            extra_regions: Vec::new(),
             runner: None,
         }
     }
@@ -265,6 +293,7 @@ impl BoardProfile {
             target_triple: "thumbv8m.main-none-eabi".into(),
             ptr_bits: 32,
             has_fpu: false,
+            smp: false,
             march: None,
             mcpu: Some("cortex-m33".into()),
             mabi: None,
@@ -281,6 +310,7 @@ impl BoardProfile {
             qemu_machine: "mps2-an505".into(),
             qemu_cpu: Some("cortex-m33".into()),
             qemu_bios_none: false,
+            extra_regions: Vec::new(),
             runner: None,
         }
     }
@@ -291,6 +321,7 @@ impl BoardProfile {
             target_triple: "x86_64-unknown-none-elf".into(),
             ptr_bits: 64,
             has_fpu: false,
+            smp: false,
             march: None,
             mcpu: None,
             mabi: None,
@@ -312,42 +343,64 @@ impl BoardProfile {
             qemu_machine: "q35".into(),
             qemu_cpu: None,
             qemu_bios_none: false,
+            extra_regions: Vec::new(),
             runner: None,
         }
     }
 
-    pub fn builtin_linker_symbols(&self) -> &'static [&'static str] {
+    pub fn builtin_linker_symbols(&self) -> Vec<String> {
+        let mut syms: Vec<String> = vec![
+            "__text_start".into(),
+            "__text_end".into(),
+            "__rodata_start".into(),
+            "__rodata_end".into(),
+            "__data_start".into(),
+            "__data_end".into(),
+            "__bss_start".into(),
+            "__bss_end".into(),
+            "__percpu_start".into(),
+            "__percpu_end".into(),
+            "__stack_bottom".into(),
+            "__stack_top".into(),
+        ];
         if self.flash_origin.is_some() {
-            &[
-                "__text_start",
-                "__text_end",
-                "__rodata_start",
-                "__rodata_end",
-                "__data_start",
-                "__data_end",
-                "__data_load",
-                "__bss_start",
-                "__bss_end",
-                "__stack_bottom",
-                "__stack_top",
-            ]
-        } else {
-            &[
-                "__text_start",
-                "__text_end",
-                "__rodata_start",
-                "__rodata_end",
-                "__data_start",
-                "__data_end",
-                "__bss_start",
-                "__bss_end",
-                "__stack_bottom",
-                "__stack_top",
-            ]
+            syms.push("__data_load".into());
         }
+        for reg in &self.extra_regions {
+            syms.push(format!("__{}_start", reg.name));
+            syms.push(format!("__{}_end", reg.name));
+        }
+        syms
     }
 
     pub fn generate_linker_script(&self, entry_symbol: &str) -> String {
+        let mut extra_mem = String::new();
+        let mut extra_secs = String::new();
+        for reg in &self.extra_regions {
+            let region_id = reg.name.to_ascii_uppercase();
+            let perms = if reg.perms.is_empty() {
+                "rw"
+            } else {
+                reg.perms.as_str()
+            };
+            extra_mem.push_str(&format!(
+                "    {region_id} ({perms}) : ORIGIN = 0x{:08x}, LENGTH = 0x{:x}\n",
+                reg.origin, reg.length
+            ));
+            let noload_str = if reg.noload { " (NOLOAD)" } else { "" };
+            let mut inputs = String::new();
+            for sec in &reg.sections {
+                inputs.push_str(&format!("        *({sec} {sec}.*)\n"));
+            }
+            if inputs.is_empty() {
+                inputs.push_str(&format!("        *(.{} .{}.*)\n", reg.name, reg.name));
+            }
+            extra_secs.push_str(&format!(
+                "\n    .{name}{noload_str} : ALIGN(8) {{\n        __{name}_start = .;\n{inputs}        . = ALIGN(8);\n        __{name}_end = .;\n    }} > {region_id}\n",
+                name = reg.name,
+            ));
+        }
+
         if let (Some(flash_orig), Some(flash_len)) = (self.flash_origin, self.flash_length) {
             return format!(
                 r#"/* Auto-generated by Mantle for board '{board}' */
@@ -357,7 +410,7 @@ ENTRY({entry})
 MEMORY {{
     FLASH (rx)  : ORIGIN = 0x{flash_orig:08x}, LENGTH = 0x{flash_len:x}
     RAM   (rwx) : ORIGIN = 0x{ram_origin:08x}, LENGTH = 0x{ram_length:x}
-}}
+{extra_mem}}}
 
 SECTIONS {{
     .text : {{
@@ -392,6 +445,13 @@ SECTIONS {{
         __bss_end = .;
     }} > RAM
 
+    .percpu (NOLOAD) : ALIGN(8) {{
+        __percpu_start = .;
+        *(.percpu .percpu.*)
+        . = ALIGN(8);
+        __percpu_end = .;
+    }} > RAM{extra_secs}
+
     .stack (NOLOAD) : ALIGN(16) {{
         __stack_bottom = .;
         . += 0x{stack_size:x};
@@ -425,7 +485,7 @@ ENTRY({entry})
 
 MEMORY {{
     RAM (rwx) : ORIGIN = 0x{ram_origin:08x}, LENGTH = 0x{ram_length:x}
-}}
+{extra_mem}}}
 
 SECTIONS {{
     . = ORIGIN(RAM);
@@ -463,6 +523,13 @@ SECTIONS {{
         . = ALIGN(8);
         __bss_end = .;
     }} > RAM
+
+    .percpu (NOLOAD) : ALIGN(8) {{
+        __percpu_start = .;
+        *(.percpu .percpu.*)
+        . = ALIGN(8);
+        __percpu_end = .;
+    }} > RAM{extra_secs}
 
     .stack (NOLOAD) : ALIGN(16) {{
         __stack_bottom = .;

@@ -39,14 +39,14 @@ Bridge from single-core MCUs to multi-core SoCs, DPUs, and non-coherent DMA hard
   - Support explicit memory orderings (`Relaxed`, `Acquire`, `Release`, `AcqRel`, `SeqCst`) on `Atomic*` operations while preserving safe defaults (`Acquire` load, `Release` store, `AcqRel` RMW/CAS).
   - Reject invalid orderings at compile time (e.g. `Release`/`AcqRel` on loads, `Acquire`/`AcqRel` on stores) and lower directly to exact LLVM atomic orderings with zero runtime libcalls.
   - Add portable `cpu_relax()` intrinsic lowering to target spin-wait hints (`pause` on x86_64 and RISC-V `zihintpause`, `yield` on ARM/AArch64) for spinlocks and polling loops.
-- [ ] **SMP awareness (`[target] smp = true`) & `@per_core` statics**
+- [x] **SMP awareness (`[target] smp = true`) & `@per_core` statics**
   - Add optional `smp = true` setting in `[target]` (`mantle.toml`) so the compiler knows code may execute concurrently across multiple cores/harts.
   - Under `smp = true`, stop treating bare `critical { ... }` (local-core IRQ masking) as sufficient synchronization for global shared `static mut`s—guiding callers to atomics, `SpinLock<T>` / `IrqSpinLock<T>`, or `@per_core`.
   - Add `@per_core` attribute for core-local `static mut` storage (dedicated `.percpu` section indexed via target core pointer / hart ID), preserving local-core `critical { ... }` and Policy 2 `E0601` race checking per core.
-- [ ] **Enforce `@no_alloc` across the call graph**
+- [x] **Enforce `@no_alloc` across the call graph**
   - Activate compile-time `E0303` propagation for Mantle's existing `@no_alloc` effect (alongside `@irq` / `@irq_safe`, which imply `@no_alloc`).
   - Support an explicit `@alloc` boundary on opt-in pool/arena allocation methods so higher-level subsystems can use bounded `Arena` / `Slab<T, N>` handles while real-time and IRQ paths stay statically allocation-free.
-- [ ] **Multi-region declarative `[memory]` layouts & `mantle size` accounting**
+- [x] **Multi-region declarative `[memory]` layouts & `mantle size` accounting**
   - Extend `[memory]` in `mantle.toml` (`src/project.rs`, `src/layout.rs`) beyond fixed `flash`/`ram` to support arbitrary named regions (e.g. `tcm`, `dma`, `sram`, `bar`) with `origin`, `length`, permissions, and optional `noload` / section routing.
   - Auto-generate `MEMORY {}` / `SECTIONS {}` rules and `__<region>_start` / `__<region>_end` linker symbols (validated against `extern symbol` `W0003`).
   - Report per-region usage and linker overflow checks in `mantle size` (human-readable and `--json`).

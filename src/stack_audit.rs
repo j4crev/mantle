@@ -727,9 +727,15 @@ pub fn format_size_report(board: &BoardProfile, audit: &ElfAuditReport) -> Strin
     if let (Some(flash_orig), Some(flash_len)) = (board.flash_origin, board.flash_length) {
         let flash_end = flash_orig.saturating_add(flash_len);
         let mut other_flash = 0u64;
+        let is_extra_region_sec = |sec: &ElfSectionInfo| -> bool {
+            board.extra_regions.iter().any(|r| {
+                let end = r.origin.saturating_add(r.length);
+                (sec.vaddr >= r.origin && sec.vaddr < end) || sec.name == format!(".{}", r.name)
+            })
+        };
         let mut other_ram = 0u64;
         for sec in &audit.sections {
-            if is_std_section(&sec.name) {
+            if is_std_section(&sec.name) || is_extra_region_sec(sec) {
                 continue;
             }
             if sec.vaddr >= flash_orig && sec.vaddr < flash_end {
@@ -773,10 +779,16 @@ pub fn format_size_report(board: &BoardProfile, audit: &ElfAuditReport) -> Strin
         )
         .unwrap();
     } else {
+        let is_extra_region_sec = |sec: &ElfSectionInfo| -> bool {
+            board.extra_regions.iter().any(|r| {
+                let end = r.origin.saturating_add(r.length);
+                (sec.vaddr >= r.origin && sec.vaddr < end) || sec.name == format!(".{}", r.name)
+            })
+        };
         let other_ram: u64 = audit
             .sections
             .iter()
-            .filter(|sec| !is_std_section(&sec.name))
+            .filter(|sec| !is_std_section(&sec.name) && !is_extra_region_sec(sec))
             .map(|sec| sec.size)
             .sum();
         let ram_used = audit.text_bytes
@@ -806,6 +818,33 @@ pub fn format_size_report(board: &BoardProfile, audit: &ElfAuditReport) -> Strin
             audit.data_bytes,
             audit.bss_bytes,
             board.stack_size
+        )
+        .unwrap();
+    }
+
+    for reg in &board.extra_regions {
+        let end = reg.origin.saturating_add(reg.length);
+        let used: u64 = audit
+            .sections
+            .iter()
+            .filter(|sec| {
+                (sec.vaddr >= reg.origin && sec.vaddr < end) || sec.name == format!(".{}", reg.name)
+            })
+            .map(|sec| sec.size)
+            .sum();
+        let pct = if reg.length > 0 {
+            (used as f64 / reg.length as f64) * 100.0
+        } else {
+            0.0
+        };
+        writeln!(
+            out,
+            "  {:<5} (0x{:08x}): {:>8} / {:>8} B ({pct:.2}%)  [sections: {}]",
+            reg.name.to_ascii_uppercase(),
+            reg.origin,
+            used,
+            reg.length,
+            reg.sections.join(", ")
         )
         .unwrap();
     }
@@ -896,6 +935,12 @@ pub fn format_size_json(board: &BoardProfile, audit: &ElfAuditReport) -> String 
         o
     }
 
+    let is_extra_region_sec = |sec: &ElfSectionInfo| -> bool {
+        board.extra_regions.iter().any(|r| {
+            let end = r.origin.saturating_add(r.length);
+            (sec.vaddr >= r.origin && sec.vaddr < end) || sec.name == format!(".{}", r.name)
+        })
+    };
     let is_std_section =
         |name: &str| matches!(name, ".text" | ".rodata" | ".data" | ".bss" | ".stack");
     let (flash_json, ram_used) = if let (Some(flash_orig), Some(flash_len)) =
@@ -905,7 +950,7 @@ pub fn format_size_json(board: &BoardProfile, audit: &ElfAuditReport) -> String 
         let mut other_flash = 0u64;
         let mut other_ram = 0u64;
         for sec in &audit.sections {
-            if is_std_section(&sec.name) {
+            if is_std_section(&sec.name) || is_extra_region_sec(sec) {
                 continue;
             }
             if sec.vaddr >= flash_orig && sec.vaddr < flash_end {
@@ -926,7 +971,7 @@ pub fn format_size_json(board: &BoardProfile, audit: &ElfAuditReport) -> String 
         let other_ram: u64 = audit
             .sections
             .iter()
-            .filter(|sec| !is_std_section(&sec.name))
+            .filter(|sec| !is_std_section(&sec.name) && !is_extra_region_sec(sec))
             .map(|sec| sec.size)
             .sum();
         let ram_u = audit.text_bytes
@@ -959,6 +1004,35 @@ pub fn format_size_json(board: &BoardProfile, audit: &ElfAuditReport) -> String 
         board.ram_origin, board.ram_length, board.stack_size
     )
     .unwrap();
+    if !board.extra_regions.is_empty() {
+        writeln!(out, "  \"regions\": [").unwrap();
+        for (idx, reg) in board.extra_regions.iter().enumerate() {
+            let end = reg.origin.saturating_add(reg.length);
+            let used: u64 = audit
+                .sections
+                .iter()
+                .filter(|sec| {
+                    (sec.vaddr >= reg.origin && sec.vaddr < end)
+                        || sec.name == format!(".{}", reg.name)
+                })
+                .map(|sec| sec.size)
+                .sum();
+            let comma = if idx + 1 < board.extra_regions.len() {
+                ","
+            } else {
+                ""
+            };
+            writeln!(
+                out,
+                "    {{\"name\": \"{}\", \"origin\": {}, \"used_bytes\": {used}, \"total_bytes\": {}}}{comma}",
+                esc(&reg.name),
+                reg.origin,
+                reg.length
+            )
+            .unwrap();
+        }
+        writeln!(out, "  ],").unwrap();
+    }
 
     // Sections
     writeln!(out, "  \"sections\": [").unwrap();

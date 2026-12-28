@@ -271,6 +271,8 @@ pub struct FnEffects {
     pub recursion_max_depth: Option<u64>,
     pub section: Option<String>,
     pub effects: Effects,
+    pub is_alloc: bool,
+    pub explicit_no_alloc: bool,
     pub is_mono_generic: bool,
     pub explicit_no_fp: bool,
     pub explicit_irq_safe: bool,
@@ -481,6 +483,7 @@ pub struct ResolvedStatic {
     pub link_name: String,
     pub is_extern: bool,
     pub mutable: bool,
+    pub per_core: bool,
     pub allow_irq_race: bool,
     pub ty: Ty,
     pub init: Option<ConstValue>,
@@ -773,8 +776,30 @@ pub fn check_with_options(
     builtin_linker_symbols: Option<&[&str]>,
     diags: &mut Diagnostics,
 ) -> CheckedProgram {
+    let owned_syms: Option<Vec<String>> =
+        builtin_linker_symbols.map(|s| s.iter().map(|x| (*x).to_owned()).collect());
+    check_with_full_options(
+        ast,
+        interner,
+        ptr_bits,
+        has_fpu,
+        false,
+        owned_syms.as_deref(),
+        diags,
+    )
+}
+
+pub fn check_with_full_options(
+    ast: &mut Ast,
+    interner: &Interner,
+    ptr_bits: u8,
+    has_fpu: bool,
+    smp: bool,
+    builtin_linker_symbols: Option<&[String]>,
+    diags: &mut Diagnostics,
+) -> CheckedProgram {
     let orig_item_count = ast.items.len();
-    let mut owned = OwnedChecker::new(ptr_bits, has_fpu, orig_item_count, ast.exprs.len());
+    let mut owned = OwnedChecker::new(ptr_bits, has_fpu, smp, orig_item_count, ast.exprs.len());
 
     // Wave 0: collect items and check all non-generic functions and methods.
     {
@@ -884,6 +909,7 @@ struct StaticAccess {
 struct OwnedChecker {
     ptr_bits: u8,
     has_fpu: bool,
+    smp: bool,
     orig_item_count: usize,
     mmio_blocks: Vec<ResolvedMmio>,
     mmio_by_mod: HashMap<(ModuleId, SymbolId), usize>,
@@ -957,10 +983,17 @@ struct OwnedChecker {
 }
 
 impl OwnedChecker {
-    fn new(ptr_bits: u8, has_fpu: bool, orig_item_count: usize, expr_count: usize) -> Self {
+    fn new(
+        ptr_bits: u8,
+        has_fpu: bool,
+        smp: bool,
+        orig_item_count: usize,
+        expr_count: usize,
+    ) -> Self {
         Self {
             ptr_bits,
             has_fpu,
+            smp,
             orig_item_count,
             mmio_blocks: Vec::new(),
             mmio_by_mod: HashMap::new(),
@@ -1037,7 +1070,7 @@ impl OwnedChecker {
         self,
         ast: &'a Ast,
         interner: &'a Interner,
-        builtin_linker_symbols: Option<&'a [&'a str]>,
+        builtin_linker_symbols: Option<&'a [String]>,
         diags: &'a mut Diagnostics,
     ) -> Checker<'a> {
         Checker {
@@ -1045,6 +1078,7 @@ impl OwnedChecker {
             interner,
             ptr_bits: self.ptr_bits,
             has_fpu: self.has_fpu,
+            smp: self.smp,
             orig_item_count: self.orig_item_count,
             builtin_linker_symbols,
             diags,
@@ -1125,8 +1159,9 @@ struct Checker<'a> {
     interner: &'a Interner,
     ptr_bits: u8,
     has_fpu: bool,
+    smp: bool,
     orig_item_count: usize,
-    builtin_linker_symbols: Option<&'a [&'a str]>,
+    builtin_linker_symbols: Option<&'a [String]>,
     diags: &'a mut Diagnostics,
     mmio_blocks: Vec<ResolvedMmio>,
     mmio_by_mod: HashMap<(ModuleId, SymbolId), usize>,
@@ -1203,6 +1238,7 @@ impl<'a> Checker<'a> {
         OwnedChecker {
             ptr_bits: self.ptr_bits,
             has_fpu: self.has_fpu,
+            smp: self.smp,
             orig_item_count: self.orig_item_count,
             mmio_blocks: self.mmio_blocks,
             mmio_by_mod: self.mmio_by_mod,
@@ -2108,7 +2144,7 @@ impl<'a> Checker<'a> {
             return;
         }
         if let Some(known) = self.builtin_linker_symbols
-            && !known.contains(&name_str.as_str())
+            && !known.iter().any(|k| k == &name_str)
         {
             self.diags.warning(
                 "W0003",
@@ -2660,7 +2696,11 @@ impl<'a> Checker<'a> {
                         meta.explicit_irq_safe = true;
                         meta.explicit_no_fp = true;
                     }
-                    AttrKind::NoAlloc => meta.effects.no_alloc = true,
+                    AttrKind::NoAlloc => {
+                        meta.effects.no_alloc = true;
+                        meta.explicit_no_alloc = true;
+                    }
+                    AttrKind::Alloc => meta.is_alloc = true,
                     AttrKind::NoMangle => meta.is_no_mangle = true,
                     AttrKind::Allow(AllowRule::Recursion { max_depth }) => {
                         meta.allow_recursion = true;
@@ -2682,6 +2722,16 @@ impl<'a> Checker<'a> {
                         );
                     }
                 }
+            }
+            if meta.is_alloc && (meta.effects.no_alloc || meta.effects.irq_safe) {
+                self.diags.error(
+                    "E0303",
+                    f.span,
+                    format!(
+                        "'@alloc' method '{}' cannot also be '@no_alloc' or '@irq_safe'",
+                        self.interner.resolve(f.name)
+                    ),
+                );
             }
             let receiver = if let Some(first) = f.params.first() {
                 match self.ast.ty(first.ty).kind {
@@ -3225,6 +3275,7 @@ impl<'a> Checker<'a> {
         let mut align = None;
         let mut is_no_mangle = false;
         let mut allow_irq_race = false;
+        let mut per_core = false;
         for attr in &s.attrs {
             match &attr.kind {
                 AttrKind::Section(sec) => {
@@ -3239,15 +3290,19 @@ impl<'a> Checker<'a> {
                     align = Some(align.map_or(*al, |prev: u64| prev.max(*al)));
                 }
                 AttrKind::NoMangle => is_no_mangle = true,
+                AttrKind::PerCore => per_core = true,
                 AttrKind::Allow(AllowRule::IrqRace) => allow_irq_race = true,
                 _ => {
                     self.diags.error(
                         "E0014",
                         attr.span,
-                        "only '@section(...)', '@align(N)', '@no_mangle', and '@allow(irq_race)' attributes are supported on 'static' declarations",
+                        "only '@section(...)', '@align(N)', '@per_core', '@no_mangle', and '@allow(irq_race)' attributes are supported on 'static' declarations",
                     );
                 }
             }
+        }
+        if per_core && section.is_none() {
+            section = Some(".percpu".to_owned());
         }
 
         let ty = self.resolve_type(s.ty);
@@ -3302,6 +3357,7 @@ impl<'a> Checker<'a> {
             link_name,
             is_extern: s.is_extern,
             mutable: s.mutable,
+            per_core,
             allow_irq_race,
             ty,
             init,
@@ -4168,8 +4224,10 @@ impl<'a> Checker<'a> {
             effects: Effects {
                 no_fp: false,
                 irq_safe: false,
-                no_alloc: true, // v1 default
+                no_alloc: false,
             },
+            is_alloc: false,
+            explicit_no_alloc: false,
             is_mono_generic: false,
             explicit_no_fp: false,
             explicit_irq_safe: false,
@@ -4199,7 +4257,11 @@ impl<'a> Checker<'a> {
                     meta.effects.no_fp = true;
                     meta.effects.no_alloc = true;
                 }
-                AttrKind::NoAlloc => meta.effects.no_alloc = true,
+                AttrKind::NoAlloc => {
+                    meta.effects.no_alloc = true;
+                    meta.explicit_no_alloc = true;
+                }
+                AttrKind::Alloc => meta.is_alloc = true,
                 AttrKind::NoMangle => meta.is_no_mangle = true,
                 AttrKind::Allow(AllowRule::Recursion { max_depth }) => {
                     meta.allow_recursion = true;
@@ -4218,7 +4280,8 @@ impl<'a> Checker<'a> {
                         meta.section = Some(s.clone());
                     }
                 }
-                AttrKind::Packed
+                AttrKind::PerCore
+                | AttrKind::Packed
                 | AttrKind::Transparent
                 | AttrKind::BigEndian
                 | AttrKind::LittleEndian
@@ -4227,10 +4290,20 @@ impl<'a> Checker<'a> {
                     self.diags.error(
                         "E0014",
                         attr.span,
-                        "'@packed', '@transparent', '@big_endian', '@little_endian', '@align(N)', and '@bitfield(T)' are not valid on 'fn' declarations",
+                        "'@per_core', '@packed', '@transparent', '@big_endian', '@little_endian', '@align(N)', and '@bitfield(T)' are not valid on 'fn' declarations",
                     );
                 }
             }
+        }
+        if meta.is_alloc && (meta.effects.no_alloc || meta.is_irq || meta.effects.irq_safe) {
+            self.diags.error(
+                "E0303",
+                f.span,
+                format!(
+                    "'@alloc' function '{}' cannot also be '@no_alloc', '@irq', or '@irq_safe'",
+                    self.interner.resolve(f.name)
+                ),
+            );
         }
 
         let mut params = Vec::with_capacity(f.params.len());
@@ -4711,18 +4784,45 @@ impl<'a> Checker<'a> {
         self.current_mod = prev_mod;
     }
 
+    fn compute_allocating_fns(&self) -> HashSet<usize> {
+        let mut allocs: HashSet<usize> = self
+            .fn_sigs
+            .iter()
+            .filter(|s| s.meta.is_alloc)
+            .map(|s| s.id)
+            .collect();
+        loop {
+            let mut changed = false;
+            for (&caller, callees) in &self.call_graph {
+                if allocs.contains(&caller) {
+                    continue;
+                }
+                if callees.iter().any(|&(callee, _)| allocs.contains(&callee)) {
+                    allocs.insert(caller);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        allocs
+    }
+
     fn infer_mono_effects(&mut self) {
+        let allocs = self.compute_allocating_fns();
         for fid in 0..self.fn_sigs.len() {
             let sig = &mut self.fn_sigs[fid];
             if !sig.meta.is_mono_generic {
                 continue;
             }
             let own_fp = self.fn_uses_fp.contains(&fid);
+            let does_alloc = allocs.contains(&fid);
             if !sig.meta.explicit_no_fp {
                 sig.meta.effects.no_fp = !own_fp;
             }
             if !sig.meta.explicit_irq_safe {
-                sig.meta.effects.irq_safe = !own_fp;
+                sig.meta.effects.irq_safe = !own_fp && !does_alloc;
             }
         }
         loop {
@@ -5403,7 +5503,11 @@ impl<'a> Checker<'a> {
                     meta.explicit_irq_safe = true;
                     meta.explicit_no_fp = true;
                 }
-                AttrKind::NoAlloc => meta.effects.no_alloc = true,
+                AttrKind::NoAlloc => {
+                    meta.effects.no_alloc = true;
+                    meta.explicit_no_alloc = true;
+                }
+                AttrKind::Alloc => meta.is_alloc = true,
                 AttrKind::Allow(AllowRule::Recursion { max_depth }) => {
                     meta.allow_recursion = true;
                     if max_depth.is_some() {
@@ -5420,6 +5524,16 @@ impl<'a> Checker<'a> {
                     );
                 }
             }
+        }
+        if meta.is_alloc && (meta.effects.no_alloc || meta.effects.irq_safe) {
+            self.diags.error(
+                "E0303",
+                f_clone.span,
+                format!(
+                    "'@alloc' function '{}' cannot also be '@no_alloc' or '@irq_safe'",
+                    self.interner.resolve(f_clone.name)
+                ),
+            );
         }
 
         let prev_mod = self.current_mod;
@@ -5686,7 +5800,11 @@ impl<'a> Checker<'a> {
                     meta.explicit_irq_safe = true;
                     meta.explicit_no_fp = true;
                 }
-                AttrKind::NoAlloc => meta.effects.no_alloc = true,
+                AttrKind::NoAlloc => {
+                    meta.effects.no_alloc = true;
+                    meta.explicit_no_alloc = true;
+                }
+                AttrKind::Alloc => meta.is_alloc = true,
                 AttrKind::Allow(AllowRule::Recursion { max_depth }) => {
                     meta.allow_recursion = true;
                     if max_depth.is_some() {
@@ -5700,6 +5818,16 @@ impl<'a> Checker<'a> {
                         .error("E0014", attr.span, "unsupported attribute on 'impl' method");
                 }
             }
+        }
+        if meta.is_alloc && (meta.effects.no_alloc || meta.effects.irq_safe) {
+            self.diags.error(
+                "E0303",
+                f_clone.span,
+                format!(
+                    "'@alloc' method '{}' cannot also be '@no_alloc' or '@irq_safe'",
+                    self.interner.resolve(f_clone.name)
+                ),
+            );
         }
 
         let receiver = if let Some(first) = f_clone.params.first() {
@@ -12433,6 +12561,7 @@ impl<'a> Checker<'a> {
         // returns `(touched, wrote, unguarded_spans: Vec<(usize, Span)>)`
         let summarize = |reach: &HashSet<(usize, bool)>,
                          sid: usize,
+                         critical_guards: bool,
                          accesses: &HashMap<usize, Vec<StaticAccess>>|
          -> (bool, bool, Vec<(usize, Span)>) {
             let mut touched = false;
@@ -12457,7 +12586,7 @@ impl<'a> Checker<'a> {
                         if acc.is_write {
                             wrote = true;
                         }
-                        if reached_unguarded && !acc.in_critical {
+                        if !critical_guards || (reached_unguarded && !acc.in_critical) {
                             unguarded.push((fid, acc.span));
                         }
                     }
@@ -12474,9 +12603,12 @@ impl<'a> Checker<'a> {
             }
             let sid = st.id;
             let sname = self.interner.resolve(st.name);
+            // Under `[target] smp = true`, local-core `critical { ... }` only guards `@per_core`
+            // statics; global `static mut`s shared with `@irq` need atomics or a SpinLock.
+            let critical_guards = !self.smp || st.per_core;
 
             let (main_touches, main_writes, main_unguarded) =
-                summarize(&main_reach, sid, &self.fn_static_accesses);
+                summarize(&main_reach, sid, critical_guards, &self.fn_static_accesses);
 
             struct IrqTouch {
                 irq_id: usize,
@@ -12485,7 +12617,7 @@ impl<'a> Checker<'a> {
             }
             let mut irq_touchers: Vec<IrqTouch> = Vec::new();
             for (irq_id, ireach) in &irq_contexts {
-                let (t, w, u) = summarize(ireach, sid, &self.fn_static_accesses);
+                let (t, w, u) = summarize(ireach, sid, critical_guards, &self.fn_static_accesses);
                 if t {
                     irq_touchers.push(IrqTouch {
                         irq_id: *irq_id,
@@ -12503,6 +12635,8 @@ impl<'a> Checker<'a> {
 
             shared_statics.insert(sid);
 
+            let smp_note = "under '[target] smp = true', 'critical { ... }' only masks local-core interrupts and cannot prevent cross-core races; use an atomic type, 'SpinLock<T>', '@per_core', or '@allow(irq_race)'";
+
             // 1. Main-vs-IRQ race: every unguarded access in Main is an error
             if main_touches && !irq_touchers.is_empty() {
                 let irq_names: Vec<&str> = irq_touchers
@@ -12513,6 +12647,11 @@ impl<'a> Checker<'a> {
                     if self.fn_sigs[fid].meta.allow_irq_race {
                         continue;
                     }
+                    let note = if !critical_guards {
+                        smp_note
+                    } else {
+                        "wrap the access in 'critical { ... }', use an atomic type (e.g. 'AtomicU64'/'AtomicBool'), or annotate '@allow(irq_race)'"
+                    };
                     self.diags.push(
                         Diagnostic::error(
                             "E0601",
@@ -12522,9 +12661,7 @@ impl<'a> Checker<'a> {
                                 irq_names.join("', '")
                             ),
                         )
-                        .with_note(
-                            "wrap the access in 'critical { ... }', use an atomic type (e.g. 'AtomicU64'/'AtomicBool'), or annotate '@allow(irq_race)'",
-                        ),
+                        .with_note(note),
                     );
                 }
             }
@@ -12541,6 +12678,11 @@ impl<'a> Checker<'a> {
                         if self.fn_sigs[fid].meta.allow_irq_race {
                             continue;
                         }
+                        let note = if !critical_guards {
+                            smp_note
+                        } else {
+                            "nested interrupts can preempt another '@irq'; wrap in 'critical { ... }', use an atomic type, or annotate '@allow(irq_race)'"
+                        };
                         self.diags.push(
                             Diagnostic::error(
                                 "E0601",
@@ -12550,9 +12692,7 @@ impl<'a> Checker<'a> {
                                     other_names.join("', '")
                                 ),
                             )
-                            .with_note(
-                                "nested interrupts can preempt another '@irq'; wrap in 'critical { ... }', use an atomic type, or annotate '@allow(irq_race)'",
-                            ),
+                            .with_note(note),
                         );
                     }
                 }
@@ -12581,6 +12721,7 @@ impl<'a> Checker<'a> {
 
     fn check_effects_and_call_graph(&mut self) {
         // 1. Effect compatibility across call edges
+        let allocs = self.compute_allocating_fns();
         let edges: Vec<(usize, usize, Span)> = self
             .call_graph
             .iter()
@@ -12612,6 +12753,16 @@ impl<'a> Checker<'a> {
                     call_span,
                     format!(
                         "'@no_fp' function '{}' cannot call non-'@no_fp' function '{}'",
+                        self.interner.resolve(c_sig.name),
+                        self.interner.resolve(t_sig.name)
+                    ),
+                );
+            } else if c_sig.meta.effects.no_alloc && allocs.contains(&callee) {
+                self.diags.error(
+                    "E0303",
+                    call_span,
+                    format!(
+                        "'@no_alloc' function '{}' cannot call allocating function '{}'",
                         self.interner.resolve(c_sig.name),
                         self.interner.resolve(t_sig.name)
                     ),

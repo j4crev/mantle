@@ -400,6 +400,8 @@ impl<'a> Parser<'a> {
             "no_fp" => AttrKind::NoFp,
             "irq_safe" => AttrKind::IrqSafe,
             "no_alloc" => AttrKind::NoAlloc,
+            "alloc" => AttrKind::Alloc,
+            "per_core" => AttrKind::PerCore,
             "no_mangle" => AttrKind::NoMangle,
             "packed" => AttrKind::Packed,
             "transparent" => AttrKind::Transparent,

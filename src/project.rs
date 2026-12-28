@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::driver::{CompileOptions, OptLevel};
-use crate::layout::BoardProfile;
+use crate::layout::{BoardProfile, MemoryRegion};
 use crate::objfmt::OutputFormat;
 
 #[derive(Debug, Clone)]
@@ -35,6 +35,7 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
     let mut triple_override: Option<String> = None;
     let mut ptr_bits_override: Option<u8> = None;
     let mut has_fpu_override: Option<bool> = None;
+    let mut smp_override: Option<bool> = None;
     let mut march_override: Option<Option<String>> = None;
     let mut mcpu_override: Option<Option<String>> = None;
     let mut mabi_override: Option<Option<String>> = None;
@@ -47,7 +48,16 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
     let mut flash_length_override: Option<u64> = None;
     let mut ram_origin_override: Option<u64> = None;
     let mut ram_length_override: Option<u64> = None;
+    struct RegionBuilder {
+        name: String,
+        origin: Option<u64>,
+        length: Option<u64>,
+        perms: String,
+        noload: bool,
+        sections: Vec<String>,
+    }
     let mut stack_override: Option<u64> = None;
+    let mut extra_region_builders: Vec<RegionBuilder> = Vec::new();
     let mut linker_script: Option<PathBuf> = None;
     let mut extra_objects: Vec<PathBuf> = Vec::new();
 
@@ -126,6 +136,19 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
                     _ => {
                         return Err(format!(
                             "{}:{}: target.has_fpu must be 'true' or 'false'",
+                            manifest_path.display(),
+                            line_no
+                        ));
+                    }
+                });
+            }
+            ("target", "smp") => {
+                smp_override = Some(match val {
+                    "true" => true,
+                    "false" => false,
+                    _ => {
+                        return Err(format!(
+                            "{}:{}: target.smp must be 'true' or 'false'",
                             manifest_path.display(),
                             line_no
                         ));
@@ -212,6 +235,75 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
                     extra_objects.push(root_dir.join(rel));
                 }
             }
+            ("memory", custom_name) if val.starts_with('{') => {
+                let reg = parse_custom_region_inline(custom_name, val, manifest_path, line_no)?;
+                extra_region_builders.push(RegionBuilder {
+                    name: reg.name,
+                    origin: Some(reg.origin),
+                    length: Some(reg.length),
+                    perms: reg.perms,
+                    noload: reg.noload,
+                    sections: reg.sections,
+                });
+            }
+            (sec, field) if sec.starts_with("memory.") => {
+                let reg_name = &sec["memory.".len()..];
+                validate_region_name(reg_name, manifest_path, line_no)?;
+                let pos = if let Some(p) = extra_region_builders
+                    .iter()
+                    .position(|r| r.name == reg_name)
+                {
+                    p
+                } else {
+                    extra_region_builders.push(RegionBuilder {
+                        name: reg_name.to_owned(),
+                        origin: None,
+                        length: None,
+                        perms: "rw".to_owned(),
+                        noload: false,
+                        sections: Vec::new(),
+                    });
+                    extra_region_builders.len() - 1
+                };
+                match field {
+                    "origin" => {
+                        extra_region_builders[pos].origin =
+                            Some(parse_size_or_int(val, manifest_path, line_no)?);
+                    }
+                    "length" => {
+                        extra_region_builders[pos].length =
+                            Some(parse_size_or_int(val, manifest_path, line_no)?);
+                    }
+                    "perms" => {
+                        extra_region_builders[pos].perms =
+                            parse_toml_string(val, manifest_path, line_no)?;
+                    }
+                    "noload" => {
+                        extra_region_builders[pos].noload = match val {
+                            "true" => true,
+                            "false" => false,
+                            _ => {
+                                return Err(format!(
+                                    "{}:{}: memory.{reg_name}.noload must be 'true' or 'false'",
+                                    manifest_path.display(),
+                                    line_no
+                                ));
+                            }
+                        };
+                    }
+                    "sections" => {
+                        extra_region_builders[pos].sections =
+                            parse_toml_string_array(val, manifest_path, line_no)?;
+                    }
+                    _ => {
+                        return Err(format!(
+                            "{}:{}: unknown field '{field}' in '[memory.{reg_name}]' (expected origin, length, perms, noload, sections)",
+                            manifest_path.display(),
+                            line_no
+                        ));
+                    }
+                }
+            }
             _ => {
                 return Err(format!(
                     "{}:{}: unknown config key '[{section}].{key}'",
@@ -262,6 +354,9 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
     }
     if let Some(fpu) = has_fpu_override {
         board.has_fpu = fpu;
+    }
+    if let Some(smp) = smp_override {
+        board.smp = smp;
     }
     if let Some(m) = march_override {
         board.march = m;
@@ -314,6 +409,43 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
             ));
         }
         board.stack_size = stk;
+    }
+    for rb in extra_region_builders {
+        let rname = rb.name;
+        let orig = rb.origin;
+        let len = rb.length;
+        let perms = rb.perms;
+        let noload = rb.noload;
+        let mut sections = rb.sections;
+        let Some(origin) = orig else {
+            return Err(format!(
+                "{}: memory.{rname} requires 'origin'",
+                manifest_path.display()
+            ));
+        };
+        let Some(length) = len else {
+            return Err(format!(
+                "{}: memory.{rname} requires 'length'",
+                manifest_path.display()
+            ));
+        };
+        if length == 0 {
+            return Err(format!(
+                "{}: memory.{rname}.length must be greater than 0",
+                manifest_path.display()
+            ));
+        }
+        if sections.is_empty() {
+            sections.push(format!(".{rname}"));
+        }
+        board.extra_regions.push(MemoryRegion {
+            name: rname,
+            origin,
+            length,
+            perms,
+            noload,
+            sections,
+        });
     }
 
     Ok(ProjectManifest {
@@ -540,6 +672,126 @@ fn parse_region_table(
         }
     }
     Ok((origin, length))
+}
+
+fn validate_region_name(name: &str, path: &Path, line_no: usize) -> Result<(), String> {
+    if name.is_empty()
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || matches!(name, "flash" | "ram" | "stack" | "linker_script")
+    {
+        return Err(format!(
+            "{}:{}: invalid custom memory region name '{name}'",
+            path.display(),
+            line_no
+        ));
+    }
+    Ok(())
+}
+
+fn parse_custom_region_inline(
+    name: &str,
+    val: &str,
+    path: &Path,
+    line_no: usize,
+) -> Result<MemoryRegion, String> {
+    validate_region_name(name, path, line_no)?;
+    let inner = val
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .ok_or_else(|| {
+            format!(
+                "{}:{}: memory.{name} expects inline table '{{ origin = ..., length = ... }}'",
+                path.display(),
+                line_no
+            )
+        })?;
+    let mut origin = None;
+    let mut length = None;
+    let mut perms = "rw".to_owned();
+    let mut noload = false;
+    let mut sections: Vec<String> = Vec::new();
+    // Split on top-level commas (not inside [...] or "...")
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut in_quotes = false;
+    for (i, b) in inner.bytes().enumerate() {
+        match b {
+            b'"' => in_quotes = !in_quotes,
+            b'[' if !in_quotes => bracket_depth += 1,
+            b']' if !in_quotes => bracket_depth = bracket_depth.saturating_sub(1),
+            b',' if !in_quotes && bracket_depth == 0 => {
+                parts.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&inner[start..]);
+    for part in parts {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = p.split_once('=') else {
+            return Err(format!(
+                "{}:{}: expected 'key = value' inside memory.{name}",
+                path.display(),
+                line_no
+            ));
+        };
+        match k.trim() {
+            "origin" => origin = Some(parse_size_or_int(v.trim(), path, line_no)?),
+            "length" => length = Some(parse_size_or_int(v.trim(), path, line_no)?),
+            "perms" => perms = parse_toml_string(v.trim(), path, line_no)?,
+            "noload" => {
+                noload = match v.trim() {
+                    "true" => true,
+                    "false" => false,
+                    _ => {
+                        return Err(format!(
+                            "{}:{}: memory.{name}.noload must be 'true' or 'false'",
+                            path.display(),
+                            line_no
+                        ));
+                    }
+                };
+            }
+            "sections" => sections = parse_toml_string_array(v.trim(), path, line_no)?,
+            other => {
+                return Err(format!(
+                    "{}:{}: unknown field '{other}' in memory.{name}",
+                    path.display(),
+                    line_no
+                ));
+            }
+        }
+    }
+    let Some(origin) = origin else {
+        return Err(format!(
+            "{}:{}: memory.{name} requires 'origin'",
+            path.display(),
+            line_no
+        ));
+    };
+    let Some(length) = length else {
+        return Err(format!(
+            "{}:{}: memory.{name} requires 'length'",
+            path.display(),
+            line_no
+        ));
+    };
+    if sections.is_empty() {
+        sections.push(format!(".{name}"));
+    }
+    Ok(MemoryRegion {
+        name: name.to_owned(),
+        origin,
+        length,
+        perms,
+        noload,
+        sections,
+    })
 }
 
 fn strip_comment(line: &str) -> &str {

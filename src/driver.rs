@@ -16,7 +16,7 @@ use crate::mir::{MirProgram, lower};
 use crate::objfmt::{OutputFormat, elf_to_bin, elf_to_ihex};
 use crate::parser::{parse, parse_into};
 use crate::qemu;
-use crate::sema::check_with_options;
+use crate::sema::check_with_full_options;
 use crate::stack_audit::{ElfAuditReport, audit_elf64};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,12 +109,14 @@ pub fn check_source(
         return Err(diags);
     }
 
-    let checked = check_with_options(
+    let builtin_syms = board.builtin_linker_symbols();
+    let checked = check_with_full_options(
         &mut ast,
         &interner,
         board.ptr_bits,
         board.has_fpu,
-        Some(board.builtin_linker_symbols()),
+        board.smp,
+        Some(&builtin_syms),
         &mut diags,
     );
     if diags.has_errors() {
@@ -185,12 +187,13 @@ pub fn check_file_frontend_only(path: &Path, opts: &CompileOptions) -> Result<Di
     }
 
     let builtin_syms = validate_builtin.then(|| opts.board.builtin_linker_symbols());
-    let _checked = check_with_options(
+    let _checked = check_with_full_options(
         &mut ast,
         &interner,
         opts.board.ptr_bits,
         opts.board.has_fpu,
-        builtin_syms,
+        opts.board.smp,
+        builtin_syms.as_deref(),
         &mut diags,
     );
     if diags.has_errors() {
@@ -230,12 +233,13 @@ fn check_file_inner(
     }
 
     let builtin_syms = validate_builtin_linker_symbols.then(|| board.builtin_linker_symbols());
-    let checked = check_with_options(
+    let checked = check_with_full_options(
         &mut ast,
         &interner,
         board.ptr_bits,
         board.has_fpu,
-        builtin_syms,
+        board.smp,
+        builtin_syms.as_deref(),
         &mut diags,
     );
     if diags.has_errors() {
@@ -586,12 +590,13 @@ pub fn test_file_filtered(
 
     let builtin_syms = (opts.linker_script.is_none() && opts.extra_objects.is_empty())
         .then(|| opts.board.builtin_linker_symbols());
-    let checked = check_with_options(
+    let checked = check_with_full_options(
         &mut ast,
         &interner,
         opts.board.ptr_bits,
         opts.board.has_fpu,
-        builtin_syms,
+        opts.board.smp,
+        builtin_syms.as_deref(),
         &mut diags,
     );
     if diags.has_errors() {

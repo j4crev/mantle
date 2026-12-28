@@ -769,6 +769,8 @@ pub enum AttrKind {
     NoFp,
     IrqSafe,
     NoAlloc,
+    Alloc,
+    PerCore,
     NoMangle,
     Allow(AllowRule),
     Section(String),

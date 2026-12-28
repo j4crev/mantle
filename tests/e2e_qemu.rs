@@ -4285,3 +4285,68 @@ fn test_spinlock_orderings_and_cache_intrinsics() {
     assert_eq!(report.failed, 0, "stdout:\n{}", report.raw_stdout);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_phase2_multi_region_dma_size_report_and_per_core_build() {
+    let dir = temp_build_dir("phase2_regions_e2e");
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("mantle.toml"),
+        r#"[package]
+name = "dma_app"
+entry = "src/main.mantle"
+
+[target]
+board = "riscv64-qemu-virt"
+smp = true
+
+[memory]
+ram = { origin = 0x8000_0000, length = "64M" }
+stack = "32K"
+
+[memory.dma]
+origin = 0x8400_0000
+length = "4M"
+noload = true
+sections = [".dma"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/main.mantle"),
+        r#"mmio Power @ 0x0010_0000 { finisher: wo u32 @ 0x00 }
+
+extern symbol __dma_start;
+
+@section(".dma")
+static mut DMA_RING: [u8; 4096] = [0; 4096];
+
+@per_core
+static mut CORE_SCRATCH: u64 = 0;
+
+@entry
+fn main() -> ! {
+    DMA_RING[0] = (__dma_start & 0xFF) as u8;
+    CORE_SCRATCH = DMA_RING[0] as u64;
+    Power.finisher = 0x5555;
+    loop { asm("wfi"); }
+}
+"#,
+    )
+    .unwrap();
+
+    let manifest = mantle::project::load_manifest(&dir.join("mantle.toml")).unwrap();
+    let opts = manifest.to_compile_options();
+    let built = mantle::driver::build_file(&manifest.entry, &opts).expect("multi-region build");
+    let text_report = mantle::stack_audit::format_size_report(&opts.board, &built.audit);
+    assert!(
+        text_report.contains("DMA   (0x84000000)") && text_report.contains("4096"),
+        "expected DMA region usage in size report:\n{text_report}"
+    );
+    let json_report = mantle::stack_audit::format_size_json(&opts.board, &built.audit);
+    assert!(
+        json_report.contains("\"regions\"") && json_report.contains("\"name\": \"dma\""),
+        "expected regions array in JSON size report:\n{json_report}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
