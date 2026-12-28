@@ -9,6 +9,9 @@ Mantle provides **editor-agnostic highlighting and IDE intelligence** through tw
 
 ## VS Code / Cursor ([vscode/](vscode/))
 
+> [!IMPORTANT]
+> The VS Code Marketplace / Open VSX extension (`mantle-lang.mantle`) is not published yet. Until it is live, install the `.vsix` from [GitHub Releases](https://github.com/j4crev/mantle/releases) or install locally using the steps below.
+
 A ready-to-use VS Code extension lives in [editors/vscode/](vscode/). It bundles the TextMate grammar, language configuration, and a `vscode-languageclient` wrapper for `mantle lsp` (semantic tokens, live diagnostics, hardware-aware hover, inlay hints, completions, go-to-definition, references, document symbols, and formatting).
 
 ```sh

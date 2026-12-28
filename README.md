@@ -4,12 +4,14 @@
 
 <h1 align="center">mantle</h1>
 
-A direct-to-hardware systems programming language built from scratch in Rust—scaling from single-core MCU firmware to multi-core SoCs, microkernels, cloud unikernels (`x86_64-pvh`), drivers, and DPDK-style I/O engines with compile-time hardware safety and a sub-100ms edit → QEMU boot loop, without a borrow checker, linker-script boilerplate, or C++ `libLLVM` build dependencies.
+<p align="center">
+  A bare-metal systems programming language built for direct-to-hardware work—from MCUs and drivers to microkernels and cloud unikernels.
+</p>
 
-- **Static bare-metal safety without a borrow checker:** Compile-time effect tracking (`@no_fp`, `@irq_safe`, `@no_alloc`, `@alloc`, `@naked`), SMP awareness (`[target] smp = true`, `@per_core`), effect-typed function pointers with sound closed-world indirect call analysis, per-task `@task(stack = ...)` & preemptive `.stack_sizes` stack-budget enforcement, and a post-link ELF audit guaranteeing zero hidden runtime calls (`memcpy`/`memset`/soft-float).
-- **Hardware-first & ruthlessly simple:** First-class `mmio` register & bitfield blocks (`ro`/`wo`/`rw`/`w1c`) with width and alignment checks, `wait <cond>;` volatile polling, explicit atomic `Order::*` memory orderings + `cpu_relax()` + cache intrinsics (`dcache_*`/`icache_invalidate`), minimal monomorphized generics (`struct Ring<T, const N: usize>`) + `MaybeUninit<T>`, `pub` module/field visibility, `?` error propagation, flat struct layout attributes (`@packed`, `@align(N)`, `@transparent`, `@big_endian`/`@little_endian`, `@bitfield(T)`), and explicit file-path & `[dependencies]` package imports (`import ring from "core/ring.mantle";`).
-- **Zero-boilerplate DX:** Built-in board profiles (`riscv64-qemu-virt`, `aarch64-qemu-virt`, `arm-cortex-m4`, `x86_64-pvh` Firecracker/QEMU unikernel, and more) generate `link.ld` automatically (including custom `[memory.<name>]` regions) and boot straight into QEMU via `mantle run` / `mantle test`.
-- **Fast pure-Rust compiler:** Zero external crate dependencies, zero-copy lexer, arena-indexed AST/HIR/MIR, and clean textual LLVM IR (`.ll`) compiled with `clang` + `ld.lld`.
+- **Static safety, no borrow checker:** Enforces MMIO access modes, interrupt and SMP safety, no-FP/no-alloc boundaries, worst-case stack budgets, and zero hidden runtime calls at compile and link time.
+- **Hardware-first ergonomics:** Native register/bitfield blocks, volatile polling, explicit atomics, cache intrinsics, predictable C-ordered layouts, and lightweight generics without trait-solver bloat.
+- **Zero-boilerplate workflow:** Built-in RISC-V, ARM, AArch64, and x86_64 unikernel profiles auto-generate linker scripts and boot directly into QEMU in under 100ms via `mantle run` and `mantle test`.
+- **Pure-Rust, zero-dependency compiler:** Emits readable LLVM IR compiled with `clang` and `ld.lld`—no C++ `libLLVM` build step.
 
 ## Example: Bare-Metal UART Hello (`riscv64` QEMU `virt`)
 
@@ -133,7 +135,10 @@ cargo test
 
 ### 4. Editor Support (VS Code / Cursor / Neovim / Helix)
 
-Install **Mantle Language Support** (`mantle-lang.mantle`) from the VS Code Marketplace or Open VSX, or see [editors/README.md](editors/README.md) for Neovim, Helix, `bat`, and Shiki setup.
+> [!IMPORTANT]
+> The VS Code Marketplace / Open VSX extension (`mantle-lang.mantle`) is not published yet. In the meantime, install the `.vsix` from [GitHub Releases](https://github.com/j4crev/mantle/releases) or build/symlink it locally from [editors/vscode/](editors/vscode/).
+
+See [editors/README.md](editors/README.md) for VS Code, Neovim, Helix, `bat`, and Shiki setup.
 
 ## CLI Usage
 
@@ -191,7 +196,7 @@ stack = "64K"
 # linker_script = "custom.ld"
 ```
 
-Include other source files using explicit relative paths—either namespaced (`import uart from ...;` for `uart.puts(...)`) or flat (`import "...";`), with no `mod.mantle` convention or implicit directory discovery:
+Include other source files using explicit relative paths—either namespaced (`import uart from ...;` for `uart.puts(...)`) or flat (`import "...";`):
 
 ```rust
 import uart from "drivers/uart.mantle";
