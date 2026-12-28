@@ -4762,7 +4762,12 @@ fn test_package_imports() {
     let manifest = mantle::project::load_manifest(&app.join("mantle.toml"))
         .expect("manifest with path + pinned git deps should load");
     let lock_txt = fs::read_to_string(app.join("mantle.lock")).expect("mantle.lock generated");
-    assert!(lock_txt.contains("name = \"math\"") && lock_txt.contains(&rev));
+    assert!(
+        lock_txt.contains("name = \"math\"")
+            && lock_txt.contains("source = \"path:../mathpkg\"")
+            && lock_txt.contains(&rev),
+        "unexpected mantle.lock contents:\n{lock_txt}"
+    );
 
     let opts = manifest.to_compile_options();
     let report =

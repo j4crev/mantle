@@ -548,10 +548,14 @@ fn resolve_dependencies(
                     ));
                 }
                 let canon = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-                roots.insert(name.clone(), canon.clone());
+                roots.insert(name.clone(), canon);
+                let lock_rel = p
+                    .strip_prefix(root_dir)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
                 lock_body.push_str(&format!(
-                    "\n[[package]]\nname = \"{name}\"\nsource = \"path:{}\"\n",
-                    p.display()
+                    "\n[[package]]\nname = \"{name}\"\nsource = \"path:{lock_rel}\"\n"
                 ));
             }
             DependencySpec::Git { url, rev } => {
