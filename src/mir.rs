@@ -2784,6 +2784,15 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    fn is_zero_const_expr(&self, id: ExprId) -> bool {
+        match &self.ast.expr(id).kind {
+            ExprKind::IntLit(0) | ExprKind::BoolLit(false) => true,
+            ExprKind::ArrayRepeat { value, .. } => self.is_zero_const_expr(*value),
+            ExprKind::ArrayLit(elems) => elems.iter().all(|&e| self.is_zero_const_expr(e)),
+            _ => false,
+        }
+    }
+
     fn lower_zero_place(&mut self, dst: MirPlace, ty: &Ty) {
         match ty {
             Ty::Unit | Ty::Never | Ty::Error => {}
@@ -5095,7 +5104,10 @@ impl<'a> FnBuilder<'a> {
                 if matches!(
                     self.checked.expr_res[value.0 as usize],
                     ExprResolution::MaybeUninitZeroed(_)
-                ) {
+                ) || (!dst.volatile
+                    && matches!(elem.as_ref(), Ty::Array { .. })
+                    && self.is_zero_const_expr(*value))
+                {
                     self.lower_zero_place(dst, &Ty::Array { elem, len });
                     return;
                 }

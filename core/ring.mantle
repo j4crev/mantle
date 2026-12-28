@@ -10,7 +10,7 @@ export struct Ring<T, const N: usize> {
 }
 
 impl<T, const N: usize> Ring<T, N> {
-    export fn new() -> Self {
+    export const fn new() -> Self {
         static_assert(N > 0 && (N & (N - 1)) == 0, "Ring capacity N must be a power of two");
         return Ring {
             buf: [MaybeUninit::uninit(); N],

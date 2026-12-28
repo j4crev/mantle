@@ -181,7 +181,7 @@ static mut TICKS: u64 = 0;                          // .bss (zeroinitializer)
 static mut RING: [u8; 256] = [0; 256];              // custom section, 0 bytes in image
 ```
 
-- `static` initializers must be compile-time constant expressions (zero runtime `.init_array` constructors).
+- `static` initializers must be compile-time constant expressions (zero runtime `.init_array` constructors). Encapsulated structs with private fields can expose `[export] const fn` constructors (e.g. `SpinLock::new(...)`, `Ring::new()`, `RamDisk::zeroed()`) that evaluate directly at compile time into `.bss` (`zeroinitializer`) or `.data`.
 - All-zero `static mut` initializers emit LLVM `zeroinitializer` so `ld.lld` places them in `.bss`.
 - Optional `@section(".name")`, `@per_core` (places a static in `.percpu` for core-local SMP storage), `@no_mangle`, and `@allow(irq_race)` attributes are supported on `static` declarations.
 

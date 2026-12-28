@@ -1,0 +1,201 @@
+// Flagship Mantle VirtIO-Block + Multi-Task Unikernel.
+// Boots live in QEMU `riscv64` `virt`, probes real VirtIO-MMIO block storage
+// (or falls back to RamDisk), runs a CRC32-checksummed KV log store, validates
+// untrusted `UserPtr<T>` syscalls, registers `@task` roots, and exercises CLINT IRQs.
+
+import opt from "core/option.mantle";
+import res from "core/result.mantle";
+import arena from "core/arena.mantle";
+import addr from "core/addr.mantle";
+import con from "console.mantle";
+import irq from "irq.mantle";
+import blk from "block.mantle";
+import vblk from "virtio_blk.mantle";
+import kv from "kvlog.mantle";
+import sched from "sched.mantle";
+
+extern symbol __text_start;
+extern symbol __text_end;
+extern symbol __dma_start;
+extern symbol __dma_end;
+extern symbol __percpu_start;
+extern symbol __percpu_end;
+extern symbol __stack_bottom;
+extern symbol __stack_top;
+
+static mut VIRTIO_DEV: vblk.VirtioBlkDev = vblk.VirtioBlkDev::empty();
+
+static mut FALLBACK_RAMDISK: blk.RamDisk = blk.RamDisk::zeroed();
+
+static mut ARENA_BACKING: [u8; 1024] = [0; 1024];
+
+@no_alloc
+fn bytes_eq(a: []const u8, b: []const u8) -> bool {
+    if a.len != b.len {
+        return false;
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+@alloc
+fn run_storage_selftest(dev: blk.BlockDevice) -> res.Result<u32, kv.KvErr> {
+    let mut store: kv.KvLog = kv.KvLog::new(dev);
+
+    // 1. Write two records to disk
+    let s1: u32 = store.put("boot.mode", "mantle-unikernel")?;
+    let s2: u32 = store.put("engine.ver", "v2-virtio")?;
+
+    // 2. Validate untrusted syscall UserPtr<UserPutReq>
+    let mut good_req: kv.UserPutReq = kv.UserPutReq {
+        key_id: 0x0102_0304,
+        value: 0xCAFE_BABE_1234_5678,
+    };
+    let good_addr: usize = (&mut good_req as *kv.UserPutReq) as usize;
+    let good_ptr: addr.UserPtr<kv.UserPutReq> = addr.UserPtr::from_raw(good_addr);
+    let _s3: u32 = store.syscall_put_u64(good_ptr, good_addr + 64)?;
+
+    // Untrusted NULL / out-of-bounds user pointers must be rejected cleanly
+    let null_ptr: addr.UserPtr<kv.UserPutReq> = addr.UserPtr::from_raw(0);
+    let null_res = store.syscall_put_u64(null_ptr, 0xFFFF_FFFF);
+    if null_res.is_ok() {
+        return res.Result::Err(kv.KvErr::BadUserPtr);
+    }
+
+    // 3. Remount a fresh `KvLog` against the same BlockDevice to verify real on-disk persistence!
+    let mut remounted: kv.KvLog = kv.KvLog::new(dev);
+    let scanned: usize = remounted.remount_and_scan()?;
+    if scanned != 3 {
+        return res.Result::Err(kv.KvErr::NotFound);
+    }
+
+    let mut val_buf: [u8; 64] = [0; 64];
+    let n1: usize = remounted.get("boot.mode", val_buf[0..64])?;
+    if !bytes_eq(val_buf[0..n1], "mantle-unikernel") {
+        return res.Result::Err(kv.KvErr::CorruptCrc);
+    }
+    let n2: usize = remounted.get("engine.ver", val_buf[0..64])?;
+    if !bytes_eq(val_buf[0..n2], "v2-virtio") {
+        return res.Result::Err(kv.KvErr::CorruptCrc);
+    }
+
+    return res.Result::Ok(s1 + s2 + (scanned as u32));
+}
+
+@entry
+fn kmain() -> ! {
+    con.log("boot", "mantle virtio_unikernel starting");
+    con.log_range("mem", "text", __text_start, __text_end);
+    con.log_range("mem", "dma", __dma_start, __dma_end);
+    con.log_range("mem", "percpu", __percpu_start, __percpu_end);
+    con.log_range("mem", "stack", __stack_bottom, __stack_top);
+
+    // 1. Bounded Arena init scratch
+    let mut boot_arena: arena.Arena = arena.Arena::from_slice(ARENA_BACKING[0..1024]);
+    let scratch_opt: opt.Option<*u8> = boot_arena.alloc(128, 16);
+    if scratch_opt.is_none() {
+        con.log("boot", "arena alloc failed");
+        con.shutdown(false);
+    }
+    con.log_kv_u64("mem", "arena_used", boot_arena.used() as u64);
+
+    // 2. Register independent `@task` roots in scheduler
+    let mut scheduler: sched.Scheduler = sched.Scheduler::new();
+    let t1: opt.Option<u32> = scheduler.spawn(sched.telemetry_task, 4096);
+    let t2: opt.Option<u32> = scheduler.spawn(sched.scrub_task, 4096);
+    if t1.is_none() || t2.is_none() {
+        con.log("sched", "task spawn failed");
+        con.shutdown(false);
+    }
+    con.log_kv_u64("sched", "tasks_registered", scheduler.active_tasks() as u64);
+
+    // 3. Arm CLINT timer IRQ and wait for at least 2 live hardware ticks
+    irq.init_timer();
+    wait irq.total_irqs() >= 2 or 10_000_000 {
+        con.log("irq", "timer tick timeout");
+        con.shutdown(false);
+    }
+    sched.record_telemetry_tick();
+    con.log_kv_u64("irq", "core_ticks", irq.core_ticks());
+    con.log_kv_u64("irq", "total_irqs", irq.total_irqs());
+
+    // 4. Probe real VirtIO-MMIO block device (or fall back to RamDisk)
+    let probe_res = VIRTIO_DEV.probe_and_init();
+    let active_dev: blk.BlockDevice = match probe_res {
+        res.Result::Ok(base) => {
+            con.log_kv_hex("virtio", "blk_mmio_base", base as u64);
+            con.log_kv_u64("virtio", "sectors", VIRTIO_DEV.capacity_sectors());
+            VIRTIO_DEV.as_block_device()
+        }
+        res.Result::Err(_) => {
+            con.log("virtio", "no virtio-blk attached; using ramdisk fallback");
+            FALLBACK_RAMDISK.as_block_device()
+        }
+    };
+
+    // 5. Run full persistent CRC32 KV-log self-test over active BlockDevice vtable
+    let st = run_storage_selftest(active_dev);
+    match st {
+        res.Result::Ok(score) => {
+            con.log_kv_u64("kvlog", "selftest_ok_score", score as u64);
+        }
+        res.Result::Err(e) => {
+            con.log_kv_u64("kvlog", "selftest_failed_err", e as u64);
+            irq.disable_timer();
+            con.shutdown(false);
+        }
+    }
+
+    let snap: sched.TaskMetrics = sched.snapshot_metrics();
+    con.log_kv_u64("sched", "telemetry_polls", snap.telemetry_polls);
+    irq.disable_timer();
+    con.log("boot", "all checks passed; shutting down cleanly");
+    con.shutdown(true);
+}
+
+// -----------------------------------------------------------------------------
+// Co-located headless unit tests (`mantle test examples/virtio_unikernel`)
+// -----------------------------------------------------------------------------
+
+@test
+fn test_kvlog_persistence_and_crc_corruption() {
+    FALLBACK_RAMDISK.clear();
+    let dev: blk.BlockDevice = FALLBACK_RAMDISK.as_block_device();
+    let ok = run_storage_selftest(dev);
+    assert(ok.is_ok());
+
+    // Flip a payload byte directly on disk to verify CRC32 corruption detection
+    let mut bad_sec: [u8; 512] = [0; 512];
+    let rd = dev.read_sector(0, bad_sec[0..512]);
+    assert(rd.is_ok());
+    bad_sec[20] = bad_sec[20] ^ 0xFF;
+    let wr = dev.write_sector(0, bad_sec[0..512]);
+    assert(wr.is_ok());
+
+    let mut check_log: kv.KvLog = kv.KvLog::new(dev);
+    let scan_res = check_log.remount_and_scan();
+    let err_code: u8 = match scan_res {
+        res.Result::Ok(_) => 0,
+        res.Result::Err(e) => e as u8,
+    };
+    assert_eq(err_code, kv.KvErr::CorruptCrc as u8);
+}
+
+@test
+fn test_scheduler_and_metrics_spinlock() {
+    let mut s: sched.Scheduler = sched.Scheduler::new();
+    let a = s.spawn(sched.telemetry_task, 4096);
+    let b = s.spawn(sched.scrub_task, 4096);
+    assert(a.is_some());
+    assert(b.is_some());
+    assert_eq(s.active_tasks(), 2);
+
+    let before: sched.TaskMetrics = sched.snapshot_metrics();
+    sched.record_telemetry_tick();
+    let after: sched.TaskMetrics = sched.snapshot_metrics();
+    assert_eq(after.telemetry_polls, before.telemetry_polls + 1);
+}

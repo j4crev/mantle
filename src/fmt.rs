@@ -17,6 +17,7 @@ pub fn format_source(src: &str) -> Result<String, String> {
     let mut pos = 0usize;
     let mut out = String::with_capacity(len + 64);
     let mut line_pieces: Vec<Piece<'_>> = Vec::with_capacity(32);
+    let mut delim_stack: Vec<bool> = Vec::new();
     let mut indent: usize = 0;
     let mut prev_blank = false;
     let mut had_lex_error = false;
@@ -106,7 +107,7 @@ pub fn format_source(src: &str) -> Result<String, String> {
             prev_blank = false;
 
             // Compute leading dedent if the line starts with closing delimiters `}`, `)`, `]`
-            let mut leading_closes = 0usize;
+            let mut leading_close_count = 0usize;
             for p in &line_pieces {
                 if matches!(
                     p,
@@ -115,31 +116,54 @@ pub fn format_source(src: &str) -> Result<String, String> {
                         ..
                     }
                 ) {
-                    leading_closes += 1;
+                    leading_close_count += 1;
                 } else {
                     break;
                 }
             }
-            let line_indent = indent.saturating_sub(leading_closes);
+            let mut leading_dedent = 0usize;
+            let stack_len = delim_stack.len();
+            for i in 0..leading_close_count.min(stack_len) {
+                if delim_stack[stack_len - 1 - i] {
+                    leading_dedent += 1;
+                }
+            }
+            let line_indent = indent.saturating_sub(leading_dedent);
             for _ in 0..line_indent {
                 out.push_str("    ");
             }
             format_line_into(&line_pieces, &mut out);
             out.push('\n');
 
-            // Update delimiter nesting depth (`{...}`, `(...)`, `[...]`) for subsequent lines
-            let mut opens = 0usize;
-            let mut closes = 0usize;
+            // Update delimiter stack: any unmatched openers remaining at end-of-line
+            // contribute at most +1 indent level total (so `foo(Bar {` indents once, not twice).
+            let mut opened_on_line: usize = 0;
             for p in &line_pieces {
                 if let Piece::Tok { kind, .. } = p {
                     match kind {
-                        TokenKind::LBrace | TokenKind::LParen | TokenKind::LBracket => opens += 1,
-                        TokenKind::RBrace | TokenKind::RParen | TokenKind::RBracket => closes += 1,
+                        TokenKind::LBrace | TokenKind::LParen | TokenKind::LBracket => {
+                            opened_on_line += 1;
+                        }
+                        TokenKind::RBrace | TokenKind::RParen | TokenKind::RBracket => {
+                            if opened_on_line > 0 {
+                                opened_on_line -= 1;
+                            } else if let Some(indented) = delim_stack.pop()
+                                && indented
+                            {
+                                indent = indent.saturating_sub(1);
+                            }
+                        }
                         _ => {}
                     }
                 }
             }
-            indent = indent.saturating_add(opens).saturating_sub(closes);
+            for i in 0..opened_on_line {
+                let add_indent = i == 0;
+                delim_stack.push(add_indent);
+                if add_indent {
+                    indent += 1;
+                }
+            }
         }
 
         if pos >= len {
@@ -587,7 +611,7 @@ fn needs_space(
     prev: TokenKind,
     prev_text: &str,
     cur: TokenKind,
-    _cur_text: &str,
+    cur_text: &str,
     _next: Option<(TokenKind, &str)>,
 ) -> bool {
     // Tightly glued tokens: never insert a space
@@ -626,8 +650,11 @@ fn needs_space(
         return false;
     }
 
-    // Attributes `@entry`, `@irq(...)` vs MMIO binding `@ 0x1000_0000`
+    // Attributes `@entry`, `@irq(...)`, `@no_alloc fn(...)` vs MMIO binding `@ 0x1000_0000`
     if prev == TokenKind::At {
+        if matches!(cur_text, "irq_safe" | "no_fp" | "no_alloc" | "stack") {
+            return false;
+        }
         return !matches!(prev_prev, None | Some(TokenKind::LBrace | TokenKind::Semi))
             || !matches!(cur, TokenKind::Ident);
     }

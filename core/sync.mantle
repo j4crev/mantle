@@ -9,7 +9,7 @@ export struct SpinLock<T> {
 }
 
 impl<T> SpinLock<T> {
-    export fn new(val: T) -> Self {
+    export const fn new(val: T) -> Self {
         return SpinLock {
             locked: false,
             data: val,

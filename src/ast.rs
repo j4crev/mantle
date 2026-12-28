@@ -516,6 +516,7 @@ impl Ast {
         FnDecl {
             attrs: orig.attrs.clone(),
             exported: orig.exported,
+            is_const: orig.is_const,
             is_extern: orig.is_extern,
             name: orig.name,
             name_span: orig.name_span,
@@ -818,6 +819,7 @@ pub struct Param {
 pub struct FnDecl {
     pub attrs: Vec<Attr>,
     pub exported: bool,
+    pub is_const: bool,
     pub is_extern: bool,
     pub name: SymbolId,
     pub name_span: Span,

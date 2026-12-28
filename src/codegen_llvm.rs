@@ -366,11 +366,11 @@ fn emit_llvm_ir_inner(
     let mut dbg = debug_files.map(DebugMetadata::new);
 
     // Whole-program call-graph reachability pruning (after full `sema` + safety checks):
-    // when `@entry` is present (and not test mode), BFS from live roots (`@entry`, `@irq`,
-    // `@no_mangle`, `@section`) across calls and inline-asm symbol refs so unreachable HAL/helper
-    // and dead `@test` functions are never emitted to `.ll` or compiled by `clang`.
+    // when `@entry` is present OR in `test_mode`, BFS from live roots across calls and inline-asm
+    // symbol refs so unreachable HAL/helper functions (and compile-time-only `const fn` constructors)
+    // are never emitted to `.ll` or compiled by `clang`.
     let n_fns = program.functions.len();
-    let emit_func_mask: Vec<bool> = if whole_program {
+    let emit_func_mask: Vec<bool> = if whole_program || test_mode {
         let fn_name_to_idx: HashMap<&str, usize> = program
             .functions
             .iter()
@@ -385,13 +385,20 @@ fn emit_llvm_ir_inner(
         let mut reachable = vec![false; n_fns];
         let mut queue: VecDeque<usize> = VecDeque::new();
         for (idx, f) in program.functions.iter().enumerate() {
-            if f.meta.is_entry
-                || f.meta.is_task
-                || f.meta.is_irq
-                || f.meta.is_no_mangle
-                || f.meta.section.is_some()
-                || address_taken_set.contains(f.name.as_str())
-            {
+            let is_live_root = if test_mode {
+                (f.meta.is_test && test_filter.is_none_or(|flt| f.name.contains(flt)))
+                    || f.meta.is_irq
+                    || f.meta.is_no_mangle
+                    || address_taken_set.contains(f.name.as_str())
+            } else {
+                f.meta.is_entry
+                    || f.meta.is_task
+                    || f.meta.is_irq
+                    || f.meta.is_no_mangle
+                    || f.meta.section.is_some()
+                    || address_taken_set.contains(f.name.as_str())
+            };
+            if is_live_root {
                 reachable[idx] = true;
                 queue.push_back(idx);
             }

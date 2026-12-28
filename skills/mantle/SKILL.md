@@ -158,7 +158,7 @@ export struct Ring<T, const CAP: usize> {
     head: usize,
 }
 impl<T, const CAP: usize> Ring<T, CAP> {
-    export fn new() -> Self {
+    export const fn new() -> Self {
         static_assert(CAP > 0 && (CAP & (CAP - 1)) == 0);
         return Ring { buf: [MaybeUninit::uninit(); CAP], head: 0 };
     }

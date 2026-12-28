@@ -1,0 +1,297 @@
+// Real VirtIO-MMIO v2 (modern) block device driver for QEMU riscv64 `virt`.
+// Places split virtqueue rings and DMA bounce buffers in the dedicated `[memory.dma]`
+// section (`@section(".dma")`), performs 3-descriptor chained DMA transfers, and
+// implements the `BlockDevOps` function-pointer vtable.
+
+import res from "core/result.mantle";
+import virtio from "core/virtio.mantle";
+import blk from "block.mantle";
+
+const VIRTIO_MMIO_BASE: usize = 0x1000_1000;
+const VIRTIO_MMIO_STRIDE: usize = 0x1000;
+const VIRTIO_MMIO_SLOTS: usize = 8;
+const VIRTIO_DEV_BLK: u32 = 2;
+
+const STATUS_ACK: u32 = 1;
+const STATUS_DRIVER: u32 = 2;
+const STATUS_DRIVER_OK: u32 = 4;
+const STATUS_FEATURES_OK: u32 = 8;
+
+const VIRTIO_BLK_T_IN: u32 = 0;
+const VIRTIO_BLK_T_OUT: u32 = 1;
+
+const QSIZE: usize = 8;
+
+mmio VirtioBlkConfig {
+    cap_lo: ro u32 @ 0x100,
+    cap_hi: ro u32 @ 0x104,
+}
+
+@align(16)
+struct VirtioBlkReqHdr {
+    req_type: u32,
+    reserved: u32,
+    sector: u64,
+}
+
+static_assert(size_of(VirtioBlkReqHdr) == 16, "VirtioBlkReqHdr must be 16 bytes");
+
+@align(4096)
+struct DmaRingPage {
+    desc: [virtio.VirtqDesc; 8],
+    avail: virtio.VirtqAvail<8>,
+    _pad: [u8; 4096 - 128 - 20],
+}
+
+@align(4096)
+struct DmaUsedPage {
+    used: virtio.VirtqUsed<8>,
+}
+
+@align(4096)
+struct DmaIoScratch {
+    hdr: VirtioBlkReqHdr,
+    data: [u8; 512],
+    status: u8,
+}
+
+@section(".dma")
+@align(4096)
+static mut DMA_RING: DmaRingPage = DmaRingPage {
+    desc: [virtio.VirtqDesc { addr: 0, len: 0, flags: 0, next: 0 }; 8],
+    avail: virtio.VirtqAvail { flags: 0, idx: 0, ring: [0; 8] },
+    _pad: [0; 4096 - 128 - 20],
+};
+
+@section(".dma")
+@align(4096)
+static mut DMA_USED: DmaUsedPage = DmaUsedPage {
+    used: virtio.VirtqUsed {
+        flags: 0,
+        idx: 0,
+        ring: [virtio.VirtqUsedElem { id: 0, len: 0 }; 8],
+    },
+};
+
+@section(".dma")
+@align(4096)
+static mut DMA_IO: DmaIoScratch = DmaIoScratch {
+    hdr: VirtioBlkReqHdr { req_type: 0, reserved: 0, sector: 0 },
+    data: [0; 512],
+    status: 0xFF,
+};
+
+export struct VirtioBlkDev {
+    base_addr: usize,
+    sectors: u64,
+    last_used: u16,
+    ready: bool,
+}
+
+impl VirtioBlkDev {
+    export const fn empty() -> Self {
+        return VirtioBlkDev {
+            base_addr: 0,
+            sectors: 0,
+            last_used: 0,
+            ready: false,
+        };
+    }
+
+    export fn base_addr(&self) -> usize {
+        return self.base_addr;
+    }
+
+    export fn capacity_sectors(&self) -> u64 {
+        return self.sectors;
+    }
+
+    export fn probe_and_init(&mut self) -> res.Result<usize, blk.BlkErr> {
+        let mut found_addr: usize = 0;
+        for slot in 0..VIRTIO_MMIO_SLOTS {
+            let addr: usize = VIRTIO_MMIO_BASE + slot * VIRTIO_MMIO_STRIDE;
+            let dev: virtio.VirtioMmio = virtio.VirtioMmio @ addr;
+            if dev.magic_value == virtio.VIRTIO_MAGIC && dev.device_id == VIRTIO_DEV_BLK {
+                if dev.version != 2 {
+                    return res.Result::Err(blk.BlkErr::BadVersion);
+                }
+                found_addr = addr;
+                break;
+            }
+        }
+        if found_addr == 0 {
+            return res.Result::Err(blk.BlkErr::NoDevice);
+        }
+
+        let dev: virtio.VirtioMmio = virtio.VirtioMmio @ found_addr;
+        // 1. Reset & negotiate VirtIO 1.0 modern features
+        dev.status = 0;
+        fence();
+        dev.status = STATUS_ACK;
+        dev.status = STATUS_ACK | STATUS_DRIVER;
+
+        dev.device_features_sel = 0;
+        let _f0: u32 = dev.device_features;
+        dev.device_features_sel = 1;
+        let _f1: u32 = dev.device_features;
+
+        // Accept minimal baseline features (polling mode, 512B sectors)
+        dev.driver_features_sel = 0;
+        dev.driver_features = 0;
+        dev.driver_features_sel = 1;
+        dev.driver_features = 1; // VIRTIO_F_VERSION_1 (bit 32)
+        dev.status = STATUS_ACK | STATUS_DRIVER | STATUS_FEATURES_OK;
+        fence();
+        if (dev.status & STATUS_FEATURES_OK) == 0 {
+            return res.Result::Err(blk.BlkErr::FeatureReject);
+        }
+
+        // 2. Configure split virtqueue 0 backed by `[memory.dma]`
+        dev.queue_sel = 0;
+        let qmax: u32 = dev.queue_num_max;
+        if qmax < QSIZE as u32 {
+            return res.Result::Err(blk.BlkErr::QueueTooSmall);
+        }
+        dev.queue_num = QSIZE as u32;
+
+        DMA_RING.avail.flags = 0;
+        DMA_RING.avail.idx = 0;
+        DMA_USED.used.flags = 0;
+        DMA_USED.used.idx = 0;
+
+        let desc_addr: u64 = (&DMA_RING.desc[0] as *const virtio.VirtqDesc) as usize as u64;
+        let avail_addr: u64 = (&DMA_RING.avail as *const virtio.VirtqAvail<8>) as usize as u64;
+        let used_addr: u64 = (&DMA_USED.used as *const virtio.VirtqUsed<8>) as usize as u64;
+
+        dev.queue_desc_low = (desc_addr & 0xFFFF_FFFF) as u32;
+        dev.queue_desc_high = (desc_addr >> 32) as u32;
+        dev.queue_driver_low = (avail_addr & 0xFFFF_FFFF) as u32;
+        dev.queue_driver_high = (avail_addr >> 32) as u32;
+        dev.queue_device_low = (used_addr & 0xFFFF_FFFF) as u32;
+        dev.queue_device_high = (used_addr >> 32) as u32;
+        fence();
+        dev.queue_ready = 1;
+
+        // 3. Mark DRIVER_OK and read device sector capacity
+        dev.status = STATUS_ACK | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK;
+        fence();
+
+        let cfg: VirtioBlkConfig = VirtioBlkConfig @ found_addr;
+        let cap: u64 = (cfg.cap_lo as u64) | ((cfg.cap_hi as u64) << 32);
+
+        self.base_addr = found_addr;
+        self.sectors = cap;
+        self.last_used = 0;
+        self.ready = true;
+        return res.Result::Ok(found_addr);
+    }
+
+    @no_alloc
+    export fn submit_rw(&mut self, is_write: bool, lba: u64) -> res.Result<usize, blk.BlkErr> {
+        if !self.ready {
+            return res.Result::Err(blk.BlkErr::NoDevice);
+        }
+        if lba >= self.sectors {
+            return res.Result::Err(blk.BlkErr::OutOfRange);
+        }
+
+        DMA_IO.hdr = VirtioBlkReqHdr {
+            req_type: if is_write { VIRTIO_BLK_T_OUT } else { VIRTIO_BLK_T_IN },
+            reserved: 0,
+            sector: lba,
+        };
+        let status_ptr: *volatile u8 = &mut DMA_IO.status as *volatile u8;
+        *status_ptr = 0xFF;
+
+        let hdr_pa: u64 = (&DMA_IO.hdr as *const VirtioBlkReqHdr) as usize as u64;
+        let data_pa: u64 = (&DMA_IO.data[0] as *const u8) as usize as u64;
+        let status_pa: u64 = (&DMA_IO.status as *const u8) as usize as u64;
+
+        // 3-descriptor chain: [0] req header -> [1] 512B sector -> [2] 1B status
+        DMA_RING.desc[0] = virtio.VirtqDesc {
+            addr: hdr_pa,
+            len: 16,
+            flags: virtio.VIRTQ_DESC_F_NEXT,
+            next: 1,
+        };
+        DMA_RING.desc[1] = virtio.VirtqDesc {
+            addr: data_pa,
+            len: blk.SECTOR_SIZE as u32,
+            flags: if is_write {
+                virtio.VIRTQ_DESC_F_NEXT
+            } else {
+                virtio.VIRTQ_DESC_F_NEXT | virtio.VIRTQ_DESC_F_WRITE
+            },
+            next: 2,
+        };
+        DMA_RING.desc[2] = virtio.VirtqDesc {
+            addr: status_pa,
+            len: 1,
+            flags: virtio.VIRTQ_DESC_F_WRITE,
+            next: 0,
+        };
+
+        let avail_slot: usize = (DMA_RING.avail.idx as usize) & (QSIZE - 1);
+        DMA_RING.avail.ring[avail_slot] = 0;
+
+        dcache_clean((&DMA_IO as *const DmaIoScratch) as usize, size_of(DmaIoScratch));
+        dcache_clean((&DMA_RING as *const DmaRingPage) as usize, size_of(DmaRingPage));
+        fence();
+        DMA_RING.avail.idx +%= 1;
+        dcache_clean(
+            (&DMA_RING.avail as *const virtio.VirtqAvail<8>) as usize,
+            size_of(virtio.VirtqAvail<8>),
+        );
+
+        let dev: virtio.VirtioMmio = virtio.VirtioMmio @ self.base_addr;
+        virtio.VirtQueue::<8>::notify(dev, 0);
+
+        let used_idx_ptr: *const volatile u16 = &DMA_USED.used.idx as *const volatile u16;
+        let target: u16 = self.last_used +% 1;
+        wait *used_idx_ptr == target or 5_000_000 {
+            return res.Result::Err(blk.BlkErr::Timeout);
+        }
+        self.last_used = target;
+
+        dcache_invalidate((&DMA_IO as *const DmaIoScratch) as usize, size_of(DmaIoScratch));
+        fence();
+        if *status_ptr != 0 {
+            return res.Result::Err(blk.BlkErr::IoError);
+        }
+        return res.Result::Ok(blk.SECTOR_SIZE);
+    }
+
+    export fn as_block_device(&mut self) -> blk.BlockDevice {
+        let ops: blk.BlockDevOps = blk.BlockDevOps {
+            read_sector: vblk_read,
+            write_sector: vblk_write,
+            capacity_sectors: vblk_cap,
+        };
+        return blk.BlockDevice::new(self as *u8, ops);
+    }
+}
+
+@no_alloc
+fn vblk_read(ctx: *u8, lba: u64, dst: []u8) -> res.Result<usize, blk.BlkErr> {
+    let dev: *VirtioBlkDev = ctx as *VirtioBlkDev;
+    let n: usize = dev.submit_rw(false, lba)?;
+    for i in 0..blk.SECTOR_SIZE {
+        dst[i] = DMA_IO.data[i];
+    }
+    return res.Result::Ok(n);
+}
+
+@no_alloc
+fn vblk_write(ctx: *u8, lba: u64, src: []const u8) -> res.Result<usize, blk.BlkErr> {
+    let dev: *VirtioBlkDev = ctx as *VirtioBlkDev;
+    for i in 0..blk.SECTOR_SIZE {
+        DMA_IO.data[i] = src[i];
+    }
+    return dev.submit_rw(true, lba);
+}
+
+@no_alloc
+fn vblk_cap(ctx: *u8) -> u64 {
+    let dev: *VirtioBlkDev = ctx as *VirtioBlkDev;
+    return dev.sectors;
+}

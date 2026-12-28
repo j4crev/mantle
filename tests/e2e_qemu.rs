@@ -4833,3 +4833,79 @@ fn bad_path(s: *slab.Slab<u32, 4>) {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_virtio_unikernel_live_disk_io_and_tests_in_qemu() {
+    use std::process::Command;
+
+    let uni_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/virtio_unikernel");
+    let manifest = mantle::project::load_manifest(&uni_dir.join("mantle.toml"))
+        .expect("virtio_unikernel manifest should load");
+    let dir = temp_build_dir("virtio_unikernel_e2e");
+    let mut opts = manifest.to_compile_options();
+    opts.build_dir = dir.join("build");
+
+    // 1. Co-located headless unit tests (RamDisk vtable, CRC32 corruption detection, SpinLock, Scheduler)
+    let report =
+        mantle::driver::test_file(&manifest.entry, &opts).expect("virtio_unikernel tests failed");
+    assert_eq!(report.passed, 2, "stdout:\n{}", report.raw_stdout);
+    assert_eq!(report.failed, 0, "stdout:\n{}", report.raw_stdout);
+
+    // 2. Build ELF & verify `.stack_sizes` + DMA region + independent `@task` roots
+    let built =
+        mantle::driver::build_file(&manifest.entry, &opts).expect("virtio_unikernel build failed");
+    let size_txt = mantle::stack_audit::format_size_report(&opts.board, &built.audit);
+    assert!(
+        size_txt.contains("DMA   (0x84000000)")
+            && size_txt.contains("telemetry_task")
+            && size_txt.contains("scrub_task"),
+        "expected DMA region and @task roots in size report:\n{size_txt}"
+    );
+
+    // 3. Boot live in QEMU with a real modern VirtIO-MMIO v2 virtual disk image and verify on-disk bytes!
+    let disk_img = dir.join("vblk.img");
+    fs::write(&disk_img, vec![0u8; 512 * 128]).unwrap();
+    let out = Command::new(&opts.board.qemu_bin)
+        .args([
+            "-machine",
+            "virt",
+            "-bios",
+            "none",
+            "-nographic",
+            "-serial",
+            "stdio",
+            "-monitor",
+            "none",
+            "-global",
+            "virtio-mmio.force-legacy=false",
+            "-drive",
+            &format!("file={},format=raw,id=hd0,if=none", disk_img.display()),
+            "-device",
+            "virtio-blk-device,drive=hd0",
+            "-kernel",
+        ])
+        .arg(&built.elf_path)
+        .output()
+        .expect("failed to run qemu-system-riscv64");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "virtio_unikernel QEMU exit failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains("[virtio] blk_mmio_base=")
+            && stdout.contains("[virtio] sectors=128")
+            && stdout.contains("[kvlog] selftest_ok_score=6")
+            && stdout.contains("all checks passed; shutting down cleanly"),
+        "unexpected virtio_unikernel serial output:\n{stdout}"
+    );
+
+    // Verify sector 0 on host disk image actually contains our persisted MKV1 record!
+    let disk_bytes = fs::read(&disk_img).unwrap();
+    assert_eq!(&disk_bytes[0..4], b"MKV1");
+    assert_eq!(&disk_bytes[16..25], b"boot.mode");
+    assert_eq!(&disk_bytes[25..41], b"mantle-unikernel");
+
+    let _ = fs::remove_dir_all(&dir);
+}

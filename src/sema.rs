@@ -1033,6 +1033,7 @@ struct OwnedChecker {
     mono_enum_origin: HashMap<usize, (usize, Vec<MonoArg>)>,
     active_type_params: HashMap<SymbolId, Ty>,
     active_const_params: HashMap<SymbolId, u64>,
+    const_env: HashMap<SymbolId, ConstValue>,
     pending_mono_fns: Vec<PendingMonoFn>,
     mono_depth: usize,
     fn_uses_fp: HashSet<usize>,
@@ -1123,6 +1124,7 @@ impl OwnedChecker {
             mono_enum_origin: HashMap::new(),
             active_type_params: HashMap::new(),
             active_const_params: HashMap::new(),
+            const_env: HashMap::new(),
             pending_mono_fns: Vec::new(),
             mono_depth: 0,
             fn_uses_fp: HashSet::new(),
@@ -1217,6 +1219,7 @@ impl OwnedChecker {
             mono_enum_origin: self.mono_enum_origin,
             active_type_params: self.active_type_params,
             active_const_params: self.active_const_params,
+            const_env: self.const_env,
             pending_mono_fns: self.pending_mono_fns,
             mono_depth: self.mono_depth,
             fn_uses_fp: self.fn_uses_fp,
@@ -1305,6 +1308,7 @@ struct Checker<'a> {
     mono_enum_origin: HashMap<usize, (usize, Vec<MonoArg>)>,
     active_type_params: HashMap<SymbolId, Ty>,
     active_const_params: HashMap<SymbolId, u64>,
+    const_env: HashMap<SymbolId, ConstValue>,
     pending_mono_fns: Vec<PendingMonoFn>,
     mono_depth: usize,
     fn_uses_fp: HashSet<usize>,
@@ -1389,6 +1393,7 @@ impl<'a> Checker<'a> {
             mono_enum_origin: self.mono_enum_origin,
             active_type_params: self.active_type_params,
             active_const_params: self.active_const_params,
+            const_env: self.const_env,
             pending_mono_fns: self.pending_mono_fns,
             mono_depth: self.mono_depth,
             fn_uses_fp: self.fn_uses_fp,
@@ -3803,9 +3808,275 @@ impl<'a> Checker<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn eval_const_struct_ctor(
+        &mut self,
+        struct_idx: usize,
+        ns: Option<(SymbolId, Span)>,
+        base: SymbolId,
+        base_span: Span,
+        base_generic_args: &[GenericArg],
+        member: SymbolId,
+        member_span: Span,
+        args: &[ExprId],
+        span: Span,
+    ) -> Option<ConstValue> {
+        let target_mod = match ns {
+            Some((ns_sym, ns_span)) => match self.resolve_ns_alias(ns_sym) {
+                Some(m) => Some(m),
+                None => {
+                    self.diags.error(
+                        "E0081",
+                        ns_span,
+                        format!(
+                            "unknown import namespace '{}'",
+                            self.interner.resolve(ns_sym)
+                        ),
+                    );
+                    return None;
+                }
+            },
+            None => None,
+        };
+        let resolved_idx = if !base_generic_args.is_empty() {
+            let tmpl = self.lookup_generic_struct_checked(target_mod, base, base_span)?;
+            self.instantiate_struct_from_ast_args(tmpl, base_generic_args, span)?
+        } else if let Some(idx) = self.lookup_struct(target_mod, base) {
+            idx
+        } else if let Some(tmpl) = self.lookup_generic_struct_checked(target_mod, base, base_span)
+            && self
+                .mono_struct_origin
+                .get(&struct_idx)
+                .is_some_and(|(t, _)| *t == tmpl)
+        {
+            struct_idx
+        } else {
+            self.lookup_struct_checked(target_mod, base, base_span)?
+        };
+        if resolved_idx != struct_idx {
+            self.diags.error(
+                "E0073",
+                span,
+                format!(
+                    "type mismatch: expected '{}', found '{}'",
+                    Ty::Struct(struct_idx).display(),
+                    Ty::Struct(resolved_idx).display()
+                ),
+            );
+            return None;
+        }
+
+        // Locate matching `impl` method (concrete or generic template)
+        struct ConstCtor {
+            method_mod: ModuleId,
+            decl: FnDecl,
+            tparams: Vec<(SymbolId, Ty)>,
+            cparams: Vec<(SymbolId, u64)>,
+        }
+        let st_mod = self.structs[struct_idx].module;
+        let st_name = self.structs[struct_idx].name;
+        let mut found_method: Option<ConstCtor> = None;
+
+        if let Some((tmpl_idx, mono_args)) = self.mono_struct_origin.get(&struct_idx).cloned()
+            && let Item::Struct(s_tmpl) = &self.ast.items[tmpl_idx]
+        {
+            let tmpl_name = s_tmpl.name;
+            let tmpl_mod = self.item_mod(tmpl_idx);
+            let impl_indices = self
+                .generic_impls
+                .get(&(tmpl_mod, tmpl_name))
+                .cloned()
+                .unwrap_or_default();
+            for imp_idx in impl_indices {
+                let imp_mod = self.item_mod(imp_idx);
+                if let Item::Impl(imp) = &self.ast.items[imp_idx]
+                    && let Some(m) = imp.methods.iter().find(|m| m.name == member)
+                {
+                    let mut tparams = Vec::new();
+                    let mut cparams = Vec::new();
+                    for (gp, arg) in imp.generic_params.iter().zip(mono_args.iter()) {
+                        match arg {
+                            MonoArg::Ty(t) => tparams.push((gp.name, t.clone())),
+                            MonoArg::Const(v) => cparams.push((gp.name, *v)),
+                        }
+                    }
+                    found_method = Some(ConstCtor {
+                        method_mod: imp_mod,
+                        decl: m.clone(),
+                        tparams,
+                        cparams,
+                    });
+                    break;
+                }
+            }
+        }
+        if found_method.is_none() {
+            for (item_idx, item) in self.ast.items.iter().enumerate() {
+                if self.item_mod(item_idx) == st_mod
+                    && let Item::Impl(imp) = item
+                    && imp.target == st_name
+                    && imp.generic_params.is_empty()
+                    && let Some(m) = imp.methods.iter().find(|m| m.name == member)
+                {
+                    found_method = Some(ConstCtor {
+                        method_mod: st_mod,
+                        decl: m.clone(),
+                        tparams: Vec::new(),
+                        cparams: Vec::new(),
+                    });
+                    break;
+                }
+            }
+        }
+
+        let Some(ConstCtor {
+            method_mod,
+            decl: method_decl,
+            tparams,
+            cparams,
+        }) = found_method
+        else {
+            self.diags.error(
+                "E0065",
+                member_span,
+                format!(
+                    "struct '{}' has no associated function '{}'",
+                    self.interner.resolve(st_name),
+                    self.interner.resolve(member)
+                ),
+            );
+            return None;
+        };
+        if !method_decl.exported && method_mod != self.current_mod {
+            self.diags.error(
+                "E0085",
+                member_span,
+                format!(
+                    "associated function '{}::{}' is private to module '{}'",
+                    self.interner.resolve(st_name),
+                    self.interner.resolve(member),
+                    self.ast.module_names[method_mod.0 as usize]
+                ),
+            );
+            return None;
+        }
+        if !method_decl.is_const {
+            self.diags.error(
+                "E0042",
+                member_span,
+                format!(
+                    "'{}::{}' is not a 'const fn' and cannot be called in a static initializer",
+                    self.interner.resolve(st_name),
+                    self.interner.resolve(member)
+                ),
+            );
+            return None;
+        }
+        if args.len() != method_decl.params.len() {
+            self.diags.error(
+                "E0066",
+                span,
+                format!(
+                    "'{}::{}' expects {} argument(s), found {}",
+                    self.interner.resolve(st_name),
+                    self.interner.resolve(member),
+                    method_decl.params.len(),
+                    args.len()
+                ),
+            );
+            return None;
+        }
+
+        // Resolve parameter types in the method's module + generic parameter environment
+        let prev_mod = self.current_mod;
+        let prev_impl = self.current_impl_target;
+        let prev_ty = std::mem::take(&mut self.active_type_params);
+        let prev_const = std::mem::take(&mut self.active_const_params);
+        self.current_mod = method_mod;
+        self.current_impl_target = Some(ImplTarget::Struct(struct_idx));
+        for (k, v) in &tparams {
+            self.active_type_params.insert(*k, v.clone());
+        }
+        for (k, v) in &cparams {
+            self.active_const_params.insert(*k, *v);
+        }
+        let param_tys: Vec<(SymbolId, Ty)> = method_decl
+            .params
+            .iter()
+            .map(|p| (p.name, self.resolve_type(p.ty)))
+            .collect();
+
+        // Evaluate call arguments in the CALLER's module & environment
+        let saved_t = std::mem::replace(&mut self.active_type_params, prev_ty);
+        let saved_c = std::mem::replace(&mut self.active_const_params, prev_const);
+        self.current_mod = prev_mod;
+        self.current_impl_target = prev_impl;
+
+        let mut new_env: HashMap<SymbolId, ConstValue> = HashMap::new();
+        for ((pname, pty), &arg_expr) in param_tys.iter().zip(args.iter()) {
+            let cv = self.eval_const_value(arg_expr, pty)?;
+            new_env.insert(*pname, cv);
+        }
+
+        // Now evaluate the `const fn` body inside the method's module
+        let prev_env = std::mem::replace(&mut self.const_env, new_env);
+        let prev_ty2 = std::mem::replace(&mut self.active_type_params, saved_t);
+        let prev_const2 = std::mem::replace(&mut self.active_const_params, saved_c);
+        self.current_mod = method_mod;
+        self.current_impl_target = Some(ImplTarget::Struct(struct_idx));
+
+        let mut result: Option<ConstValue> = None;
+        for &sid in &method_decl.body {
+            match self.ast.stmt(sid).kind.clone() {
+                StmtKind::StaticAssert { cond, message } => {
+                    self.check_static_assert(cond, message.as_deref(), self.ast.stmt(sid).span);
+                }
+                StmtKind::Let { name, ty, init, .. } => {
+                    let Some(ty_id) = ty else {
+                        self.diags.error(
+                            "E0042",
+                            self.ast.stmt(sid).span,
+                            "'let' binding inside 'const fn' requires an explicit type annotation",
+                        );
+                        break;
+                    };
+                    let l_ty = self.resolve_type(ty_id);
+                    let Some(cv) = self.eval_const_value(init, &l_ty) else {
+                        break;
+                    };
+                    self.const_env.insert(name, cv);
+                }
+                StmtKind::Return(Some(ret_expr)) => {
+                    result = self.eval_const_value(ret_expr, &Ty::Struct(struct_idx));
+                    break;
+                }
+                _ => {
+                    self.diags.error(
+                        "E0042",
+                        self.ast.stmt(sid).span,
+                        "unsupported statement in 'const fn' static initializer (supported: 'static_assert', typed 'let', 'return')",
+                    );
+                    break;
+                }
+            }
+        }
+
+        self.const_env = prev_env;
+        self.active_type_params = prev_ty2;
+        self.active_const_params = prev_const2;
+        self.current_mod = prev_mod;
+        self.current_impl_target = prev_impl;
+        result
+    }
+
     fn eval_const_value(&mut self, id: ExprId, expected: &Ty) -> Option<ConstValue> {
         let node = self.ast.expr(id);
         let span = node.span;
+        if let ExprKind::Ident(sym) = node.kind
+            && let Some(cv) = self.const_env.get(&sym).cloned()
+        {
+            return Some(cv);
+        }
         match expected {
             t if t.is_int() && *t != Ty::IntLit => match self.eval_const_int(id, t) {
                 Some(v) => Some(ConstValue::Int(v, t.clone())),
@@ -4065,6 +4336,29 @@ impl<'a> Checker<'a> {
                 Some(ConstValue::FnPtr(fid))
             }
             Ty::Struct(struct_idx) => {
+                if let ExprKind::PathCall {
+                    ns,
+                    base,
+                    base_span,
+                    base_generic_args,
+                    member,
+                    member_span,
+                    args,
+                    ..
+                } = &node.kind
+                {
+                    return self.eval_const_struct_ctor(
+                        *struct_idx,
+                        *ns,
+                        *base,
+                        *base_span,
+                        base_generic_args,
+                        *member,
+                        *member_span,
+                        args,
+                        span,
+                    );
+                }
                 let ExprKind::StructLit {
                     ns,
                     name,
@@ -4076,7 +4370,7 @@ impl<'a> Checker<'a> {
                     self.diags.error(
                         "E0042",
                         span,
-                        "static struct initializer must be a struct literal",
+                        "static struct initializer must be a struct literal or 'const fn' constructor call",
                     );
                     return None;
                 };

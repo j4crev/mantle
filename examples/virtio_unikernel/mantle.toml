@@ -1,0 +1,22 @@
+[package]
+name = "virtio_unikernel"
+entry = "src/main.mantle"
+
+[target]
+board = "riscv64-qemu-virt"
+opt = "2"
+smp = true
+
+[memory]
+ram = { origin = 0x8000_0000, length = "64M" }
+stack = "32K"
+
+[memory.dma]
+origin = 0x8400_0000
+length = "4M"
+perms = "rw"
+noload = true
+sections = [".dma"]
+
+[dependencies]
+core = { path = "../../core" }

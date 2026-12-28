@@ -1,0 +1,342 @@
+// Persistent CRC32-checksummed key-value log store layered over `BlockDevice`.
+// Exercises:
+// - `@big_endian` on-disk record headers (wire-safe serialization)
+// - `core/slab.mantle` (`@alloc` index allocation), `core/ring.mantle` (audit log),
+//   `core/arena.mantle` (`@alloc` scratch), and `core/addr.mantle` (`UserPtr<T>` validation)
+// - Postfix `?` + `defer` cleanup across I/O paths
+
+import opt from "core/option.mantle";
+import res from "core/result.mantle";
+import ring from "core/ring.mantle";
+import slab from "core/slab.mantle";
+import addr from "core/addr.mantle";
+import blk from "block.mantle";
+
+export const RECORD_MAGIC: u32 = 0x4D4B_5631; // "MKV1"
+export const MAX_RECORDS: usize = 8;
+
+export enum KvErr: u8 {
+    Io = 1,
+    CorruptCrc = 2,
+    BadMagic = 3,
+    Full = 4,
+    KeyTooLong = 5,
+    ValTooLong = 6,
+    NotFound = 7,
+    BadUserPtr = 8,
+}
+
+@big_endian
+struct RecordHeader {
+    magic: u32,
+    seq: u32,
+    key_len: u16,
+    val_len: u16,
+    crc32: u32,
+}
+
+static_assert(size_of(RecordHeader) == 16, "RecordHeader must be 16 bytes on disk");
+
+export struct IndexEntry {
+    export lba: u64,
+    export seq: u32,
+    export key_hash: u32,
+    export key_len: u16,
+    export val_len: u16,
+}
+
+export struct AuditEvent {
+    export seq: u32,
+    export lba: u64,
+    export is_write: bool,
+}
+
+export struct UserPutReq {
+    export key_id: u32,
+    export value: u64,
+}
+
+@no_alloc
+@no_fp
+export fn crc32_bytes(data: []const u8) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for b in data {
+        crc = crc ^ (b as u32);
+        for _bit in 0..8 {
+            let mask: u32 = 0 -% (crc & 1);
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    return ~crc;
+}
+
+@no_alloc
+fn write_be32(buf: []u8, off: usize, v: u32) {
+    buf[off] = ((v >> 24) & 0xFF) as u8;
+    buf[off + 1] = ((v >> 16) & 0xFF) as u8;
+    buf[off + 2] = ((v >> 8) & 0xFF) as u8;
+    buf[off + 3] = (v & 0xFF) as u8;
+}
+
+@no_alloc
+fn read_be32(buf: []const u8, off: usize) -> u32 {
+    return ((buf[off] as u32) << 24)
+    | ((buf[off + 1] as u32) << 16)
+    | ((buf[off + 2] as u32) << 8)
+    | (buf[off + 3] as u32);
+}
+
+@no_alloc
+fn write_be16(buf: []u8, off: usize, v: u16) {
+    buf[off] = ((v >> 8) & 0xFF) as u8;
+    buf[off + 1] = (v & 0xFF) as u8;
+}
+
+@no_alloc
+fn read_be16(buf: []const u8, off: usize) -> u16 {
+    return ((buf[off] as u16) << 8) | (buf[off + 1] as u16);
+}
+
+export struct KvLog {
+    dev: blk.BlockDevice,
+    index: slab.Slab<IndexEntry, 16>,
+    handles: [usize; 16],
+    count: usize,
+    next_seq: u32,
+    audit: ring.Ring<AuditEvent, 16>,
+    ops_completed: u32,
+}
+
+impl KvLog {
+    export fn new(dev: blk.BlockDevice) -> Self {
+        return KvLog {
+            dev: dev,
+            index: slab.Slab::new(),
+            handles: [0; 16],
+            count: 0,
+            next_seq: 1,
+            audit: ring.Ring::new(),
+            ops_completed: 0,
+        };
+    }
+
+    export fn record_count(&self) -> usize {
+        return self.count;
+    }
+
+    export fn ops_completed(&self) -> u32 {
+        return self.ops_completed;
+    }
+
+    export fn pop_audit(&mut self) -> opt.Option<AuditEvent> {
+        return self.audit.pop();
+    }
+
+    // Appends a checksummed KV record to the next free disk sector and indexes it in `Slab`.
+    @alloc
+    export fn put(&mut self, key: []const u8, val: []const u8) -> res.Result<u32, KvErr> {
+        defer {
+            self.ops_completed +%= 1;
+        }
+        if self.count >= MAX_RECORDS {
+            return res.Result::Err(KvErr::Full);
+        }
+        if key.len == 0 || key.len > 64 {
+            return res.Result::Err(KvErr::KeyTooLong);
+        }
+        if val.len > 400 {
+            return res.Result::Err(KvErr::ValTooLong);
+        }
+
+        let mut sector: [u8; 512] = [0; 512];
+        let payload_len: usize = key.len + val.len;
+        for i in 0..key.len {
+            sector[16 + i] = key[i];
+        }
+        for i in 0..val.len {
+            sector[16 + key.len + i] = val[i];
+        }
+        let crc: u32 = crc32_bytes(sector[16..(16 + payload_len)]);
+
+        let hdr: RecordHeader = RecordHeader {
+            magic: RECORD_MAGIC,
+            seq: self.next_seq,
+            key_len: key.len as u16,
+            val_len: val.len as u16,
+            crc32: crc,
+        };
+        write_be32(sector[0..512], 0, hdr.magic);
+        write_be32(sector[0..512], 4, hdr.seq);
+        write_be16(sector[0..512], 8, hdr.key_len);
+        write_be16(sector[0..512], 10, hdr.val_len);
+        write_be32(sector[0..512], 12, hdr.crc32);
+
+        let lba: u64 = self.count as u64;
+        let wr = self.dev.write_sector(lba, sector[0..512]);
+        if wr.is_err() {
+            return res.Result::Err(KvErr::Io);
+        }
+
+        let entry: IndexEntry = IndexEntry {
+            lba: lba,
+            seq: self.next_seq,
+            key_hash: crc32_bytes(key),
+            key_len: key.len as u16,
+            val_len: val.len as u16,
+        };
+        let handle_opt: opt.Option<usize> = self.index.alloc(entry);
+        let handle: usize = match handle_opt {
+            opt.Option::Some(h) => h,
+            opt.Option::None => return res.Result::Err(KvErr::Full),
+        };
+        self.handles[self.count] = handle;
+        self.count += 1;
+        let seq: u32 = self.next_seq;
+        self.next_seq +%= 1;
+        let _ = self.audit.push(AuditEvent {
+            seq: seq,
+            lba: lba,
+            is_write: true,
+        });
+        return res.Result::Ok(seq);
+    }
+
+    // Scans sectors 0..MAX_RECORDS from the block device, verifying CRC32 on every record.
+    @alloc
+    export fn remount_and_scan(&mut self) -> res.Result<usize, KvErr> {
+        let mut sector: [u8; 512] = [0; 512];
+        let mut found: usize = 0;
+        let cap: u64 = self.dev.capacity_sectors();
+        let limit: usize = if (MAX_RECORDS as u64) < cap {
+            MAX_RECORDS
+        } else {
+            cap as usize
+        };
+
+        for s in 0..limit {
+            let rd = self.dev.read_sector(s as u64, sector[0..512]);
+            if rd.is_err() {
+                return res.Result::Err(KvErr::Io);
+            }
+            let magic: u32 = read_be32(sector[0..512], 0);
+            if magic == 0 {
+                break;
+            }
+            if magic != RECORD_MAGIC {
+                return res.Result::Err(KvErr::BadMagic);
+            }
+            let seq: u32 = read_be32(sector[0..512], 4);
+            let klen: u16 = read_be16(sector[0..512], 8);
+            let vlen: u16 = read_be16(sector[0..512], 10);
+            let stored_crc: u32 = read_be32(sector[0..512], 12);
+            let total: usize = (klen as usize) + (vlen as usize);
+            if total > 464 {
+                return res.Result::Err(KvErr::CorruptCrc);
+            }
+            let calc_crc: u32 = crc32_bytes(sector[16..(16 + total)]);
+            if calc_crc != stored_crc {
+                return res.Result::Err(KvErr::CorruptCrc);
+            }
+
+            let entry: IndexEntry = IndexEntry {
+                lba: s as u64,
+                seq: seq,
+                key_hash: crc32_bytes(sector[16..(16 + (klen as usize))]),
+                key_len: klen,
+                val_len: vlen,
+            };
+            let h_opt: opt.Option<usize> = self.index.alloc(entry);
+            let h: usize = match h_opt {
+                opt.Option::Some(v) => v,
+                opt.Option::None => return res.Result::Err(KvErr::Full),
+            };
+            self.handles[found] = h;
+            found += 1;
+            if seq >= self.next_seq {
+                self.next_seq = seq +% 1;
+            }
+        }
+        self.count = found;
+        return res.Result::Ok(found);
+    }
+
+    // Zero-alloc hot-path lookup: reads sector from BlockDevice and verifies CRC32.
+    @no_alloc
+    export fn get(&mut self, key: []const u8, out_val: []u8) -> res.Result<usize, KvErr> {
+        defer {
+            self.ops_completed +%= 1;
+        }
+        let target_hash: u32 = crc32_bytes(key);
+        let mut sector: [u8; 512] = [0; 512];
+        let mut idx: usize = self.count;
+        while idx > 0 {
+            idx -= 1;
+            let h: usize = self.handles[idx];
+            let entry_opt: opt.Option<*const IndexEntry> = self.index.get_ptr(h);
+            let entry_ptr: *const IndexEntry = match entry_opt {
+                opt.Option::Some(p) => p,
+                opt.Option::None => continue,
+            };
+            if entry_ptr.key_hash != target_hash || entry_ptr.key_len as usize != key.len {
+                continue;
+            }
+            let rd = self.dev.read_sector(entry_ptr.lba, sector[0..512]);
+            if rd.is_err() {
+                return res.Result::Err(KvErr::Io);
+            }
+            let klen: usize = read_be16(sector[0..512], 8) as usize;
+            let vlen: usize = read_be16(sector[0..512], 10) as usize;
+            let stored_crc: u32 = read_be32(sector[0..512], 12);
+            let calc_crc: u32 = crc32_bytes(sector[16..(16 + klen + vlen)]);
+            if calc_crc != stored_crc {
+                return res.Result::Err(KvErr::CorruptCrc);
+            }
+            let mut key_eq: bool = klen == key.len;
+            if key_eq {
+                for i in 0..klen {
+                    if sector[16 + i] != key[i] {
+                        key_eq = false;
+                        break;
+                    }
+                }
+            }
+            if !key_eq {
+                continue;
+            }
+            if out_val.len < vlen {
+                return res.Result::Err(KvErr::ValTooLong);
+            }
+            for i in 0..vlen {
+                out_val[i] = sector[16 + klen + i];
+            }
+            let _ = self.audit.push(AuditEvent {
+                seq: entry_ptr.seq,
+                lba: entry_ptr.lba,
+                is_write: false,
+            });
+            return res.Result::Ok(vlen);
+        }
+        return res.Result::Err(KvErr::NotFound);
+    }
+
+    // Simulated syscall entry accepting an untrusted `UserPtr<UserPutReq>`, validating bounds
+    // before touching user memory.
+    @alloc
+    export fn syscall_put_u64(
+        &mut self,
+        user_req: addr.UserPtr<UserPutReq>,
+        user_limit: usize,
+    ) -> res.Result<u32, KvErr> {
+        let req_res = user_req.read_checked(user_limit);
+        let req: UserPutReq = match req_res {
+            res.Result::Ok(v) => v,
+            res.Result::Err(_) => return res.Result::Err(KvErr::BadUserPtr),
+        };
+        let mut key_buf: [u8; 4] = [0; 4];
+        write_be32(key_buf[0..4], 0, req.key_id);
+        let mut val_buf: [u8; 8] = [0; 8];
+        write_be32(val_buf[0..8], 0, (req.value >> 32) as u32);
+        write_be32(val_buf[0..8], 4, (req.value & 0xFFFF_FFFF) as u32);
+        return self.put(key_buf[0..4], val_buf[0..8]);
+    }
+}

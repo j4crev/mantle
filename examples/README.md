@@ -57,3 +57,24 @@ mantle build examples/hello_unikernel.mantle --board x86_64-pvh
 mantle size  examples/hello_unikernel.mantle --board x86_64-pvh
 mantle run   examples/hello_unikernel.mantle --board x86_64-pvh
 ```
+
+## 7. `virtio_unikernel/` (RISC-V `virt` — Live VirtIO-Block + Multi-Task Unikernel on `core/`)
+
+Full multi-file unikernel built on [`core/`](../core/mantle.toml) (`[dependencies]`, `[target] smp = true`, `[memory.dma]`, `@per_core`, `@task(stack = "4K")`, effect-typed `BlockDevOps` vtables, `@irq_safe fn()` hook table, `UserPtr<T>`, `Ring`/`Slab`/`Arena`/`SpinLock`, and a real VirtIO-MMIO v2 block driver with 3-descriptor chained DMA):
+
+```sh
+mantle test examples/virtio_unikernel
+mantle size examples/virtio_unikernel
+mantle run  examples/virtio_unikernel
+```
+
+Or boot against a real QEMU virtual disk:
+
+```sh
+dd if=/dev/zero of=/tmp/disk.img bs=512 count=128
+qemu-system-riscv64 -machine virt -bios none -nographic -serial stdio -monitor none \
+  -global virtio-mmio.force-legacy=false \
+  -drive file=/tmp/disk.img,format=raw,id=hd0,if=none \
+  -device virtio-blk-device,drive=hd0 \
+  -kernel examples/virtio_unikernel/.mantle/build/main.elf
+```

@@ -1,0 +1,120 @@
+// Effect-typed BlockDevice vtable abstraction + RamDisk backend for headless testing.
+
+import res from "core/result.mantle";
+
+export const SECTOR_SIZE: usize = 512;
+
+export enum BlkErr: u8 {
+    NoDevice = 1,
+    BadVersion = 2,
+    FeatureReject = 3,
+    QueueTooSmall = 4,
+    OutOfRange = 5,
+    BadBufLen = 6,
+    IoError = 7,
+    Timeout = 8,
+}
+
+export struct BlockDevOps {
+    export read_sector: @no_alloc fn(*u8, u64, []u8) -> res.Result<usize, BlkErr>,
+    export write_sector: @no_alloc fn(*u8, u64, []const u8) -> res.Result<usize, BlkErr>,
+    export capacity_sectors: @no_alloc fn(*u8) -> u64,
+}
+
+export struct BlockDevice {
+    ctx: *u8,
+    ops: BlockDevOps,
+}
+
+impl BlockDevice {
+    export fn new(ctx: *u8, ops: BlockDevOps) -> Self {
+        return BlockDevice { ctx: ctx, ops: ops };
+    }
+
+    @no_alloc
+    export fn read_sector(&self, lba: u64, dst: []u8) -> res.Result<usize, BlkErr> {
+        if dst.len < SECTOR_SIZE {
+            return res.Result::Err(BlkErr::BadBufLen);
+        }
+        return self.ops.read_sector(self.ctx, lba, dst);
+    }
+
+    @no_alloc
+    export fn write_sector(&self, lba: u64, src: []const u8) -> res.Result<usize, BlkErr> {
+        if src.len < SECTOR_SIZE {
+            return res.Result::Err(BlkErr::BadBufLen);
+        }
+        return self.ops.write_sector(self.ctx, lba, src);
+    }
+
+    @no_alloc
+    export fn capacity_sectors(&self) -> u64 {
+        return self.ops.capacity_sectors(self.ctx);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// In-memory RamDisk backend (16 sectors = 8 KiB) implementing `BlockDevOps`
+// -----------------------------------------------------------------------------
+
+export const RAMDISK_SECTORS: usize = 16;
+
+export struct RamDisk {
+    sectors: [[u8; 512]; 16],
+}
+
+impl RamDisk {
+    export const fn zeroed() -> Self {
+        return RamDisk {
+            sectors: [[0; 512]; 16],
+        };
+    }
+
+    export fn clear(&mut self) {
+        for s in 0..RAMDISK_SECTORS {
+            for b in 0..SECTOR_SIZE {
+                self.sectors[s][b] = 0;
+            }
+        }
+    }
+
+    export fn as_block_device(&mut self) -> BlockDevice {
+        let ops: BlockDevOps = BlockDevOps {
+            read_sector: ramdisk_read,
+            write_sector: ramdisk_write,
+            capacity_sectors: ramdisk_cap,
+        };
+        return BlockDevice::new(self as *u8, ops);
+    }
+}
+
+@no_alloc
+fn ramdisk_read(ctx: *u8, lba: u64, dst: []u8) -> res.Result<usize, BlkErr> {
+    if lba >= RAMDISK_SECTORS as u64 {
+        return res.Result::Err(BlkErr::OutOfRange);
+    }
+    let rd: *RamDisk = ctx as *RamDisk;
+    let s: usize = lba as usize;
+    for i in 0..SECTOR_SIZE {
+        dst[i] = rd.sectors[s][i];
+    }
+    return res.Result::Ok(SECTOR_SIZE);
+}
+
+@no_alloc
+fn ramdisk_write(ctx: *u8, lba: u64, src: []const u8) -> res.Result<usize, BlkErr> {
+    if lba >= RAMDISK_SECTORS as u64 {
+        return res.Result::Err(BlkErr::OutOfRange);
+    }
+    let rd: *RamDisk = ctx as *RamDisk;
+    let s: usize = lba as usize;
+    for i in 0..SECTOR_SIZE {
+        rd.sectors[s][i] = src[i];
+    }
+    return res.Result::Ok(SECTOR_SIZE);
+}
+
+@no_alloc
+fn ramdisk_cap(_ctx: *u8) -> u64 {
+    return RAMDISK_SECTORS as u64;
+}

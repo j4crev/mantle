@@ -175,7 +175,9 @@ impl<'a> Parser<'a> {
                 } else {
                     self.recover_item();
                 }
-            } else if self.at(TokenKind::KwFn) {
+            } else if self.at(TokenKind::KwFn)
+                || (self.at(TokenKind::KwConst) && self.peek(1).kind == TokenKind::KwFn)
+            {
                 if let Some(decl) = self.parse_fn(attrs, exported) {
                     self.ast.push_item(self.module_id, Item::Fn(decl));
                 } else {
@@ -1296,7 +1298,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_fn(&mut self, attrs: Vec<Attr>, exported: bool) -> Option<FnDecl> {
+        let const_tok = self.eat(TokenKind::KwConst);
+        let is_const = const_tok.is_some();
         let kw = self.expect(TokenKind::KwFn, "'fn'")?;
+        let start_span = const_tok.map_or(kw.span, |t| t.span);
         let (name, name_span) = self.expect_ident("function name")?;
         let generic_params = self.parse_generic_params();
         self.expect(TokenKind::LParen, "'('")?;
@@ -1359,6 +1364,7 @@ impl<'a> Parser<'a> {
         Some(FnDecl {
             attrs,
             exported,
+            is_const,
             is_extern: false,
             name,
             name_span,
@@ -1366,7 +1372,7 @@ impl<'a> Parser<'a> {
             params,
             ret_ty,
             body,
-            span: kw.span.merge(body_span),
+            span: start_span.merge(body_span),
         })
     }
 
@@ -1428,6 +1434,7 @@ impl<'a> Parser<'a> {
         Some(FnDecl {
             attrs,
             exported,
+            is_const: false,
             is_extern: true,
             name,
             name_span,

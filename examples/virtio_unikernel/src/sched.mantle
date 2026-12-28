@@ -1,0 +1,99 @@
+// Multi-task registry and SMP SpinLock-guarded telemetry subsystem.
+// Demonstrates independent `@task(stack = "4K")` roots audited separately from `kmain`.
+
+import opt from "core/option.mantle";
+import slab from "core/slab.mantle";
+import sync from "core/sync.mantle";
+import irq from "irq.mantle";
+
+export struct TaskMetrics {
+    export telemetry_polls: u64,
+    export scrub_passes: u64,
+}
+
+static mut METRICS_LOCK: sync.SpinLock<TaskMetrics> = sync.SpinLock::new(TaskMetrics {
+    telemetry_polls: 0,
+    scrub_passes: 0,
+});
+
+export struct TaskDesc {
+    export id: u32,
+    export entry_addr: usize,
+    export stack_bytes: usize,
+}
+
+export struct Scheduler {
+    tasks: slab.Slab<TaskDesc, 8>,
+    next_id: u32,
+}
+
+impl Scheduler {
+    export fn new() -> Self {
+        return Scheduler {
+            tasks: slab.Slab::new(),
+            next_id: 1,
+        };
+    }
+
+    @alloc
+    export fn spawn(&mut self, entry: fn() -> !, stack_bytes: usize) -> opt.Option<u32> {
+        let tid: u32 = self.next_id;
+        let desc: TaskDesc = TaskDesc {
+            id: tid,
+            entry_addr: entry as usize,
+            stack_bytes: stack_bytes,
+        };
+        let slot: opt.Option<usize> = self.tasks.alloc(desc);
+        if slot.is_none() {
+            return opt.Option::None;
+        }
+        self.next_id +%= 1;
+        return opt.Option::Some(tid);
+    }
+
+    export fn active_tasks(&self) -> usize {
+        return self.tasks.in_use();
+    }
+}
+
+@no_alloc
+export fn record_telemetry_tick() {
+    let m: *TaskMetrics = METRICS_LOCK.lock();
+    defer {
+        METRICS_LOCK.unlock();
+    }
+    m.telemetry_polls +%= 1;
+}
+
+@no_alloc
+export fn snapshot_metrics() -> TaskMetrics {
+    let m: *TaskMetrics = METRICS_LOCK.lock();
+    let copy: TaskMetrics = *m;
+    METRICS_LOCK.unlock();
+    return copy;
+}
+
+// Independent task roots audited against their own 4 KiB stack budgets (never charged to `kmain`)
+@task(stack = "4K")
+export fn telemetry_task() -> ! {
+    let mut scratch: [u8; 256] = [0; 256];
+    loop {
+        scratch[0] = (irq.total_irqs() & 0xFF) as u8;
+        record_telemetry_tick();
+        cpu_relax();
+        asm("wfi");
+    }
+}
+
+@task(stack = "4K")
+export fn scrub_task() -> ! {
+    let mut page_buf: [u8; 512] = [0; 512];
+    loop {
+        page_buf[0] = 0x5A;
+        let m: *TaskMetrics = METRICS_LOCK.lock();
+        m.scrub_passes +%= 1;
+        METRICS_LOCK.unlock();
+        cpu_relax();
+        asm("wfi");
+    }
+}

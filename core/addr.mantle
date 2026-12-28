@@ -15,7 +15,7 @@ export struct PhysAddr {
 }
 
 impl PhysAddr {
-    export fn new(addr: usize) -> Self {
+    export const fn new(addr: usize) -> Self {
         return PhysAddr { raw: addr };
     }
 
