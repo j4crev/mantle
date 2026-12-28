@@ -3920,6 +3920,7 @@ fn kmain() -> ! {
         CodegenOptions {
             opt_for_size: true,
             elide_empty_reset_sections: true,
+            pvh_boot: false,
         },
         None,
     );
@@ -3951,6 +3952,7 @@ fn kmain() -> ! {
         CodegenOptions {
             opt_for_size: true,
             elide_empty_reset_sections: true,
+            pvh_boot: false,
         },
         None,
     );
@@ -3974,6 +3976,7 @@ fn kmain() -> ! {
         CodegenOptions {
             opt_for_size: true,
             elide_empty_reset_sections: true,
+            pvh_boot: false,
         },
         None,
     );

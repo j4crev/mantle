@@ -4516,3 +4516,140 @@ fn main() -> ! {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_phase4_x86_64_pvh_unikernel_and_test_harness_build() {
+    use mantle::codegen_llvm::{CodegenOptions, emit_test_llvm_ir_with_options};
+    use mantle::diag::{Diagnostics, FileMap};
+    use mantle::intern::Interner;
+    use mantle::lexer::lex;
+    use mantle::mir::lower;
+    use mantle::parser::parse;
+    use mantle::qemu::qemu_args_for_test;
+    use mantle::sema::check_with_full_options;
+    use mantle::stack_audit::audit_elf64;
+    use std::process::Command;
+
+    let dir = temp_build_dir("phase4_x86_64_pvh");
+    let board = BoardProfile::from_name("x86_64-pvh").expect("x86_64-pvh board");
+    assert!(board.pvh_boot);
+    assert_eq!(board.irq_hw_frame_bytes, 160);
+
+    // 1. Build flagship `examples/hello_unikernel.mantle` and verify PVH ELF note + IDT + audit
+    let example = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/hello_unikernel.mantle");
+    let opts = CompileOptions {
+        board: board.clone(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("build_hello"),
+        ..CompileOptions::default()
+    };
+    let built = mantle::driver::build_file(&example, &opts).expect("x86_64-pvh build failed");
+    let elf_bytes = fs::read(&built.elf_path).unwrap();
+    // Verify ELF contains `Xen\0` note + XEN_ELFNOTE_PHYS32_ENTRY (18) + `.note.Xen` section
+    assert!(
+        built.audit.sections.iter().any(|s| s.name == ".note.Xen"),
+        "expected .note.Xen section in x86_64-pvh ELF: {:?}",
+        built.audit.sections
+    );
+    assert!(
+        elf_bytes.windows(4).any(|w| w == b"Xen\0"),
+        "expected Xen ELF note owner string in x86_64-pvh ELF"
+    );
+    let qargs = qemu_args_for_test(&board, &built.elf_path);
+    assert!(
+        qargs.iter().any(|a| a.contains("isa-debug-exit")),
+        "expected isa-debug-exit in x86_64-pvh QEMU args: {qargs:?}"
+    );
+
+    // 2. Verify x86_64-pvh `@test` + `@test(should_trap)` harness compiles, links, and passes ELF audit
+    let test_src = r#"
+@test
+fn test_add() {
+    let x: u32 = 20 + 22;
+    assert_eq(x, 42);
+}
+
+@test(should_trap)
+fn test_overflow_traps() {
+    let a: u8 = 250;
+    let b: u8 = 20;
+    let _c: u8 = a + b;
+}
+"#;
+    let mut diags = Diagnostics::new();
+    let tokens = lex(test_src, &mut diags);
+    let mut interner = Interner::new();
+    let mut ast = parse(test_src, &tokens, &mut interner, &mut diags);
+    assert!(!diags.has_errors());
+    let checked = check_with_full_options(&mut ast, &interner, 64, false, false, None, &mut diags);
+    assert!(!diags.has_errors());
+    let mir = lower(&ast, &checked, &interner);
+    let mut fm = FileMap::new();
+    fm.add_file("pvh_test.mantle", test_src.into());
+    let ir = emit_test_llvm_ir_with_options(
+        &mir,
+        &board.target_triple,
+        board.ptr_bits,
+        false,
+        CodegenOptions {
+            opt_for_size: false,
+            elide_empty_reset_sections: false,
+            pvh_boot: true,
+        },
+        None,
+        &fm,
+        None,
+    );
+    let ll = dir.join("pvh_test.ll");
+    let obj = dir.join("pvh_test.o");
+    let ld = dir.join("pvh_test.ld");
+    let elf = dir.join("pvh_test.elf");
+    fs::write(&ll, &ir).unwrap();
+    fs::write(&ld, board.generate_linker_script("__mantle_reset")).unwrap();
+    let mut cc = Command::new("clang");
+    cc.args([
+        "-target",
+        &board.target_triple,
+        "-O2",
+        "-ffreestanding",
+        "-fno-builtin",
+        "-nostdlib",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-fstack-size-section",
+        "-Wno-override-module",
+    ]);
+    for fl in &board.extra_clang_flags {
+        cc.arg(fl);
+    }
+    let c_out = cc.arg("-c").arg(&ll).arg("-o").arg(&obj).output().unwrap();
+    assert!(
+        c_out.status.success(),
+        "clang x86_64-pvh test harness failed:\n{}",
+        String::from_utf8_lossy(&c_out.stderr)
+    );
+    let l_out = Command::new("ld.lld")
+        .args(["-T"])
+        .arg(&ld)
+        .args(["--gc-sections", "-o"])
+        .arg(&elf)
+        .arg(&obj)
+        .output()
+        .unwrap();
+    assert!(
+        l_out.status.success(),
+        "ld.lld x86_64-pvh test harness failed:\n{}",
+        String::from_utf8_lossy(&l_out.stderr)
+    );
+    let test_elf_bytes = fs::read(&elf).unwrap();
+    let audit = audit_elf64(
+        &test_elf_bytes,
+        &mir,
+        board.stack_size,
+        board.irq_hw_frame_bytes,
+    )
+    .expect("x86_64-pvh test ELF audit failed");
+    assert!(audit.text_bytes > 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}

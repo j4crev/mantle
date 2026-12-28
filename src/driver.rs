@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::ast::{Ast, Item, ModuleId, ModuleImport};
 use crate::codegen_llvm::{
-    CodegenOptions, emit_llvm_ir, emit_llvm_ir_with_options, emit_test_llvm_ir_with_opt,
+    CodegenOptions, emit_llvm_ir_with_options, emit_test_llvm_ir_with_options,
 };
 use crate::diag::{Diagnostics, FileMap};
 use crate::intern::Interner;
@@ -124,11 +124,16 @@ pub fn check_source(
     }
 
     let mir = lower(&ast, &checked, &interner);
-    let llvm_ir = emit_llvm_ir(
+    let llvm_ir = emit_llvm_ir_with_options(
         &mir,
         &board.target_triple,
         board.ptr_bits,
         board.flash_origin.is_some(),
+        CodegenOptions {
+            opt_for_size: false,
+            elide_empty_reset_sections: false,
+            pvh_boot: board.pvh_boot,
+        },
         None,
     );
     let _ = filename;
@@ -258,6 +263,7 @@ fn check_file_inner(
         CodegenOptions {
             opt_for_size,
             elide_empty_reset_sections: validate_builtin_linker_symbols,
+            pvh_boot: board.pvh_boot,
         },
         debug_info.then_some(&files),
     );
@@ -626,12 +632,16 @@ pub fn test_file_filtered(
         ));
     }
 
-    let llvm_ir = emit_test_llvm_ir_with_opt(
+    let llvm_ir = emit_test_llvm_ir_with_options(
         &mir,
         &opts.board.target_triple,
         opts.board.ptr_bits,
         opts.board.flash_origin.is_some(),
-        opts.opt == OptLevel::Oz,
+        CodegenOptions {
+            opt_for_size: opts.opt == OptLevel::Oz,
+            elide_empty_reset_sections: false,
+            pvh_boot: opts.board.pvh_boot,
+        },
         opts.debug_info.then_some(&files),
         &files,
         filter,

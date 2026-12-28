@@ -83,7 +83,7 @@ Enable heterogeneous runtime driver tables, C FFI callbacks, and preemptive mult
 
 Deliver a millisecond-booting `x86_64` unikernel target (QEMU + Firecracker) and a minimal, auditable package & `core` library story written once in final idiomatic Mantle.
 
-- [ ] **First-class `x86_64` PVH / Firecracker unikernel target (`x86_64-pvh`)** *(orthogonal to Phases 1–3; can be pulled forward anytime)*
+- [x] **First-class `x86_64` PVH / Firecracker unikernel target (`x86_64-pvh`)** *(orthogonal to Phases 1–3; can be pulled forward anytime)*
   - Add `x86_64-pvh` board profile emitting `XEN_ELFNOTE_PHYS32_ENTRY` so the linked ELF boots directly under both `qemu-system-x86_64 -kernel` and Firecracker / Cloud Hypervisor with zero BIOS/GRUB/ISO.
   - Implement turnkey non-naked `@entry` `__mantle_reset` startup (32-bit protected mode → identity-mapped 2 MiB paging → 64-bit long mode, minimal GDT, `.bss` zeroing, 16-byte-aligned `__stack_top`, jump to entry).
   - Auto-generate 256-entry IDT + `iretq` context-save trampolines for `@irq(vector = ...)` with accurate `irq_hw_frame_bytes` accounting in `.stack_sizes`.

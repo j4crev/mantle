@@ -24,7 +24,7 @@ mantle svd   <chip.svd> -o regs.mantle    # generate `mmio` blocks, field `enum`
 
 `<target>` may be a `.mantle` file, a project directory containing `mantle.toml`, a `mantle.toml` path, or omitted (auto-loads `./mantle.toml`).
 
-Options: `--board riscv64-qemu-virt|riscv64-qemu-virt-fp|riscv32-esp32c3|aarch64-qemu-virt|arm-cortex-m0+|arm-cortex-m4|arm-cortex-m4f|arm-cortex-m4-qemu|arm-cortex-m33|x86_64-freestanding`, `--opt 0|2|z` (default `2`), `--format elf|bin|hex` (default `elf`), `--json`, `--linker-script <path>`, `--link-obj <path>` (repeatable), `--filter <substr>`, `-o <path>`.
+Options: `--board riscv64-qemu-virt|riscv64-qemu-virt-fp|riscv32-esp32c3|aarch64-qemu-virt|arm-cortex-m0+|arm-cortex-m4|arm-cortex-m4f|arm-cortex-m4-qemu|arm-cortex-m33|x86_64-freestanding|x86_64-pvh`, `--opt 0|2|z` (default `2`), `--format elf|bin|hex` (default `elf`), `--json`, `--linker-script <path>`, `--link-obj <path>` (repeatable), `--filter <substr>`, `-o <path>`.
 
 ## 2. Core Mantle Patterns
 

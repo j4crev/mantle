@@ -35,6 +35,10 @@ pub fn qemu_args_with_gdb(board: &BoardProfile, elf: &Path, gdb: bool) -> Vec<St
         "-monitor".to_owned(),
         "none".to_owned(),
     ]);
+    if board.pvh_boot {
+        args.push("-device".to_owned());
+        args.push("isa-debug-exit,iobase=0xf4,iosize=0x04".to_owned());
+    }
     if gdb {
         args.push("-s".to_owned());
         args.push("-S".to_owned());

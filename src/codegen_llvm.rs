@@ -193,6 +193,7 @@ impl fmt::Display for IrVal {
 pub struct CodegenOptions {
     pub opt_for_size: bool,
     pub elide_empty_reset_sections: bool,
+    pub pvh_boot: bool,
 }
 
 pub fn emit_llvm_ir(
@@ -229,6 +230,7 @@ pub fn emit_llvm_ir_with_opt(
         CodegenOptions {
             opt_for_size,
             elide_empty_reset_sections: false,
+            pvh_boot: false,
         },
         debug_files,
         None,
@@ -294,6 +296,28 @@ pub fn emit_test_llvm_ir_filtered(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn emit_test_llvm_ir_with_options(
+    program: &MirProgram,
+    target_triple: &str,
+    ptr_bits: u8,
+    has_flash: bool,
+    cg_opts: CodegenOptions,
+    debug_files: Option<&FileMap>,
+    test_files: &FileMap,
+    filter: Option<&str>,
+) -> String {
+    emit_llvm_ir_inner(
+        program,
+        target_triple,
+        ptr_bits,
+        has_flash,
+        cg_opts,
+        debug_files,
+        Some((test_files, filter)),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn emit_test_llvm_ir_with_opt(
     program: &MirProgram,
     target_triple: &str,
@@ -312,6 +336,7 @@ pub fn emit_test_llvm_ir_with_opt(
         CodegenOptions {
             opt_for_size,
             elide_empty_reset_sections: false,
+            pvh_boot: false,
         },
         debug_files,
         Some((test_files, filter)),
@@ -854,6 +879,14 @@ fn emit_llvm_ir_inner(
         && target_triple.starts_with("aarch64")
         && program.functions.iter().any(|f| f.meta.is_irq);
 
+    let has_x86_64_irq = target_triple.starts_with("x86_64")
+        && !test_mode
+        && program.functions.iter().any(|f| f.meta.is_irq);
+    if target_triple.starts_with("x86_64") && cg_opts.pvh_boot && (test_mode || auto_reset) {
+        emit_x86_64_pvh_boot(&mut out);
+        writeln!(out).unwrap();
+    }
+
     if test_mode {
         let test_reset_plan = ResetSectionPlan {
             emit_data_copy: has_flash,
@@ -870,6 +903,8 @@ fn emit_llvm_ir_inner(
             ptr_bits,
             program.has_fpu,
             false,
+            false,
+            cg_opts.pvh_boot,
             test_reset_plan,
         );
         writeln!(out).unwrap();
@@ -889,6 +924,8 @@ fn emit_llvm_ir_inner(
             ptr_bits,
             program.has_fpu,
             has_aarch64_irq,
+            has_x86_64_irq,
+            cg_opts.pvh_boot,
             reset_plan,
         );
         writeln!(out).unwrap();
@@ -896,6 +933,10 @@ fn emit_llvm_ir_inner(
 
     if has_aarch64_irq {
         emit_aarch64_vectors(&mut out, program);
+        writeln!(out).unwrap();
+    }
+    if has_x86_64_irq {
+        emit_x86_64_idt(&mut out, program);
         writeln!(out).unwrap();
     }
 
@@ -3021,6 +3062,24 @@ fn emit_test_harness(
         writeln!(out, "  %ch32 = zext i8 %ch to i32").unwrap();
         writeln!(out, "  %dr_p = inttoptr i64 150994944 to ptr").unwrap(); // 0x0900_0000
         writeln!(out, "  store volatile i32 %ch32, ptr %dr_p, align 4").unwrap();
+    } else if target_triple.starts_with("x86_64") {
+        // COM1 16550 serial port (0x3F8 data, 0x3FD LSR bit 5 THRE)
+        writeln!(
+            out,
+            "  %lsr = call i8 asm sideeffect \"movw $$0x3fd, %dx\\0Ainb %dx, %al\", \"={{al}},~{{rdx}}\"() #3"
+        )
+        .unwrap();
+        writeln!(out, "  %bit = and i8 %lsr, 32").unwrap();
+        writeln!(out, "  %rdy = icmp ne i8 %bit, 0").unwrap();
+        writeln!(out, "  br i1 %rdy, label %emit, label %wait_tx").unwrap();
+        writeln!(out, "emit:").unwrap();
+        writeln!(out, "  %bp = getelementptr inbounds i8, ptr %s, i64 %i").unwrap();
+        writeln!(out, "  %ch = load i8, ptr %bp, align 1").unwrap();
+        writeln!(
+            out,
+            "  call void asm sideeffect \"movw $$0x3f8, %dx\\0Aoutb %al, %dx\", \"{{al}},~{{rdx}}\"(i8 %ch) #3"
+        )
+        .unwrap();
     } else {
         writeln!(out, "  %st_p = inttoptr i32 1073758212 to ptr").unwrap(); // 0x4000_4004
         writeln!(out, "  %st = load volatile i32, ptr %st_p, align 4").unwrap();
@@ -3264,6 +3323,129 @@ fn emit_test_harness(
         writeln!(out, "  call void @__mantle_test_abort()").unwrap();
         writeln!(out, "  unreachable").unwrap();
         writeln!(out, "}}").unwrap();
+    } else if target_triple.starts_with("x86_64") {
+        // SysV x86_64 callee-saved setjmp/longjmp wrapper + #UD (vector 6) IDT trap recovery
+        let invoke_asm = escape_llvm_asm(
+            ".section .text.__mantle_test_invoke,\"ax\",@progbits\n\
+             .globl __mantle_test_invoke\n\
+             .type __mantle_test_invoke,@function\n\
+             .balign 16\n\
+             __mantle_test_invoke:\n\
+             pushq %rbx\n\
+             pushq %rbp\n\
+             pushq %r12\n\
+             pushq %r13\n\
+             pushq %r14\n\
+             pushq %r15\n\
+             subq $8, %rsp\n\
+             leaq __mantle_test_jmpbuf(%rip), %rax\n\
+             movq %rsp, 0(%rax)\n\
+             leaq 1f(%rip), %rcx\n\
+             movq %rcx, 8(%rax)\n\
+             call *%rdi\n\
+             xorl %eax, %eax\n\
+             jmp 2f\n\
+             1:\n\
+             movl $1, %eax\n\
+             2:\n\
+             addq $8, %rsp\n\
+             popq %r15\n\
+             popq %r14\n\
+             popq %r13\n\
+             popq %r12\n\
+             popq %rbp\n\
+             popq %rbx\n\
+             ret\n\
+             .size __mantle_test_invoke, .-__mantle_test_invoke\n\
+             .section .text.__mantle_test_trap,\"ax\",@progbits\n\
+             .globl __mantle_test_trap\n\
+             .type __mantle_test_trap,@function\n\
+             __mantle_test_trap:\n\
+             leaq __mantle_test_trap_resume(%rip), %rax\n\
+             movq %rax, 0(%rsp)\n\
+             leaq __mantle_test_jmpbuf(%rip), %rcx\n\
+             movq 0(%rcx), %rdx\n\
+             movq %rdx, 24(%rsp)\n\
+             iretq\n\
+             .size __mantle_test_trap, .-__mantle_test_trap\n\
+             .section .bss.__mantle_test_idt,\"aw\",@nobits\n\
+             .balign 16\n\
+             __mantle_test_idt:\n\
+             .skip 4096\n\
+             __mantle_test_idtr:\n\
+             .skip 10\n\
+             .section .text.__mantle_test_load_idt,\"ax\",@progbits\n\
+             .globl __mantle_test_load_idt\n\
+             __mantle_test_load_idt:\n\
+             leaq __mantle_test_idt(%rip), %rdi\n\
+             leaq __mantle_test_trap(%rip), %rax\n\
+             movl $32, %ecx\n\
+             3:\n\
+             movw %ax, 0(%rdi)\n\
+             movw $0x08, 2(%rdi)\n\
+             movb $0, 4(%rdi)\n\
+             movb $0x8e, 5(%rdi)\n\
+             movq %rax, %rdx\n\
+             shrq $16, %rdx\n\
+             movw %dx, 6(%rdi)\n\
+             shrq $16, %rdx\n\
+             movl %edx, 8(%rdi)\n\
+             movl $0, 12(%rdi)\n\
+             addq $16, %rdi\n\
+             decl %ecx\n\
+             jnz 3b\n\
+             leaq __mantle_test_idt(%rip), %rax\n\
+             leaq __mantle_test_idtr(%rip), %rcx\n\
+             movw $4095, 0(%rcx)\n\
+             movq %rax, 2(%rcx)\n\
+             lidt (%rcx)\n\
+             ret",
+        );
+        writeln!(out, "module asm \"{invoke_asm}\"").unwrap();
+        writeln!(out, "declare dso_local i32 @__mantle_test_invoke(ptr) #0").unwrap();
+        writeln!(out, "declare dso_local void @__mantle_test_load_idt() #0").unwrap();
+
+        let abort_asm = escape_llvm_asm(
+            "leaq __mantle_test_jmpbuf(%rip), %rax\n\
+             movq 0(%rax), %rsp\n\
+             jmp *8(%rax)",
+        );
+        writeln!(out, "define dso_local void @__mantle_test_abort() #1 {{").unwrap();
+        writeln!(out, "entry:").unwrap();
+        writeln!(out, "  call void asm sideeffect \"{abort_asm}\", \"\"() #2").unwrap();
+        writeln!(out, "  unreachable").unwrap();
+        writeln!(out, "}}").unwrap();
+
+        writeln!(
+            out,
+            "define dso_local void @__mantle_test_trap_resume() #0 {{"
+        )
+        .unwrap();
+        writeln!(out, "entry:").unwrap();
+        writeln!(
+            out,
+            "  call void @__mantle_test_puts(ptr @.test.trap_msg, {p_int} {})",
+            trap_msg.len()
+        )
+        .unwrap();
+        writeln!(out, "  call void @__mantle_test_abort()").unwrap();
+        writeln!(out, "  unreachable").unwrap();
+        writeln!(out, "}}").unwrap();
+
+        writeln!(
+            out,
+            "define dso_local void @__mantle_test_fail(ptr %msg, {p_int} %len) #0 {{"
+        )
+        .unwrap();
+        writeln!(out, "entry:").unwrap();
+        writeln!(
+            out,
+            "  call void @__mantle_test_puts(ptr %msg, {p_int} %len)"
+        )
+        .unwrap();
+        writeln!(out, "  call void @__mantle_test_abort()").unwrap();
+        writeln!(out, "  unreachable").unwrap();
+        writeln!(out, "}}").unwrap();
     } else {
         // ARM Cortex-M4 (Thumb-2): AAPCS setjmp/longjmp wrapper + exception-return trap recovery.
         let invoke_asm = escape_llvm_asm(
@@ -3388,6 +3570,8 @@ fn emit_test_harness(
             "  call void asm sideeffect \"adrp x0, __mantle_test_vectors\\0Aadd x0, x0, :lo12:__mantle_test_vectors\\0Amsr vbar_el1, x0\\0Aisb\", \"~{{x0}}\"() #3"
         )
         .unwrap();
+    } else if target_triple.starts_with("x86_64") {
+        writeln!(out, "  call void @__mantle_test_load_idt()").unwrap();
     }
     writeln!(out, "  %failed_slot = alloca i32").unwrap();
     writeln!(out, "  store i32 0, ptr %failed_slot").unwrap();
@@ -3456,6 +3640,16 @@ fn emit_test_harness(
             "  call void asm sideeffect \"movz x0, #0x0008\\0Amovk x0, #0x8400, lsl #16\\0Ahvc #0\", \"~{{x0}}\"() #3"
         )
         .unwrap();
+    } else if target_triple.starts_with("x86_64") {
+        // QEMU isa-debug-exit at I/O port 0xF4 (exit code = (val << 1) | 1).
+        writeln!(out, "  %total_fail = load i32, ptr %failed_slot").unwrap();
+        writeln!(out, "  %all_ok = icmp eq i32 %total_fail, 0").unwrap();
+        writeln!(out, "  %exit_b = select i1 %all_ok, i8 0, i8 1").unwrap();
+        writeln!(
+            out,
+            "  call void asm sideeffect \"movw $$0xf4, %dx\\0Aoutb %al, %dx\", \"{{al}},~{{rdx}}\"(i8 %exit_b) #3"
+        )
+        .unwrap();
     } else {
         // ARM Cortex-M semihosting SYS_EXIT (0x18) with ADP_Stopped_ApplicationExit (0x20026).
         writeln!(
@@ -3466,7 +3660,12 @@ fn emit_test_harness(
     }
     writeln!(out, "  br label %halt").unwrap();
     writeln!(out, "halt:").unwrap();
-    writeln!(out, "  call void asm sideeffect \"wfi\", \"\"() #3").unwrap();
+    let halt_insn = if target_triple.starts_with("x86_64") {
+        "hlt"
+    } else {
+        "wfi"
+    };
+    writeln!(out, "  call void asm sideeffect \"{halt_insn}\", \"\"() #3").unwrap();
     writeln!(out, "  br label %halt").unwrap();
     writeln!(out, "}}").unwrap();
 }
@@ -3609,6 +3808,8 @@ fn emit_auto_reset(
     ptr_bits: u8,
     has_fpu: bool,
     has_aarch64_irq: bool,
+    has_x86_64_irq: bool,
+    pvh_boot: bool,
     plan: ResetSectionPlan,
 ) {
     let asm_body = if target_triple.starts_with("riscv") {
@@ -3849,7 +4050,19 @@ fn emit_auto_reset(
         writeln!(s, "bl {entry_name}").unwrap();
         s
     } else if target_triple.starts_with("x86_64") {
-        let mut s = String::from("leaq __stack_top(%rip), %rsp\n");
+        let mut s = String::new();
+        if pvh_boot {
+            // Reload 64-bit data segments after far jump from 32-bit PVH entry
+            s.push_str(
+                "movw $$0x10, %ax\n\
+                 movw %ax, %ds\n\
+                 movw %ax, %es\n\
+                 movw %ax, %ss\n\
+                 movw %ax, %fs\n\
+                 movw %ax, %gs\n",
+            );
+        }
+        s.push_str("leaq __stack_top(%rip), %rsp\nandq $$-16, %rsp\n");
         if plan.emit_bss_zero {
             s.push_str(
                 "leaq __bss_start(%rip), %rdi\n\
@@ -3864,6 +4077,9 @@ fn emit_auto_reset(
                  andq $$7, %rcx\n\
                  rep stosb\n",
             );
+        }
+        if has_x86_64_irq {
+            s.push_str("call __mantle_x86_64_load_idt\n");
         }
         writeln!(s, "jmp {entry_name}").unwrap();
         s
@@ -3881,6 +4097,208 @@ fn emit_auto_reset(
     writeln!(out, "  call void asm sideeffect \"{escaped}\", \"\"() #2").unwrap();
     writeln!(out, "  unreachable").unwrap();
     writeln!(out, "}}").unwrap();
+}
+
+/// Emits `XEN_ELFNOTE_PHYS32_ENTRY` (`.note.Xen`) and the 32-bit protected-mode -> 64-bit
+/// long-mode PVH boot trampoline (`__mantle_pvh_start`), identity-mapping the first 1 GiB
+/// using 2 MiB huge pages in `.pvh_pt` (NOLOAD, 0 bytes on disk) before jumping to `__mantle_reset`.
+fn emit_x86_64_pvh_boot(out: &mut String) {
+    let pvh_asm = escape_llvm_asm(
+        ".section .note.Xen,\"a\",@note\n\
+         .balign 4\n\
+         .long 4\n\
+         .long 4\n\
+         .long 18\n\
+         .asciz \"Xen\"\n\
+         .balign 4\n\
+         .long __mantle_pvh_start\n\
+         .section .pvh_pt,\"aw\",@nobits\n\
+         .balign 4096\n\
+         __mantle_pvh_pml4:\n\
+         .skip 4096\n\
+         __mantle_pvh_pdpt:\n\
+         .skip 4096\n\
+         __mantle_pvh_pd:\n\
+         .skip 4096\n\
+         .section .rodata.__mantle_pvh_gdt,\"a\",@progbits\n\
+         .balign 8\n\
+         __mantle_pvh_gdt:\n\
+         .quad 0\n\
+         .quad 0x00af9a000000ffff\n\
+         .quad 0x00cf92000000ffff\n\
+         __mantle_pvh_gdtr:\n\
+         .word 23\n\
+         .long __mantle_pvh_gdt\n\
+         .section .text.entry,\"ax\",@progbits\n\
+         .code32\n\
+         .globl __mantle_pvh_start\n\
+         .type __mantle_pvh_start,@function\n\
+         .balign 16\n\
+         __mantle_pvh_start:\n\
+         cli\n\
+         cld\n\
+         movl $__mantle_pvh_pml4, %edi\n\
+         xorl %eax, %eax\n\
+         movl $3072, %ecx\n\
+         rep stosl\n\
+         movl $__mantle_pvh_pdpt, %eax\n\
+         orl $3, %eax\n\
+         movl %eax, __mantle_pvh_pml4\n\
+         movl $__mantle_pvh_pd, %eax\n\
+         orl $3, %eax\n\
+         movl %eax, __mantle_pvh_pdpt\n\
+         movl $__mantle_pvh_pd, %edi\n\
+         movl $0x83, %eax\n\
+         movl $512, %ecx\n\
+         1:\n\
+         movl %eax, 0(%edi)\n\
+         movl $0, 4(%edi)\n\
+         addl $0x200000, %eax\n\
+         addl $8, %edi\n\
+         decl %ecx\n\
+         jnz 1b\n\
+         movl $__mantle_pvh_pml4, %eax\n\
+         movl %eax, %cr3\n\
+         movl %cr4, %eax\n\
+         orl $0x20, %eax\n\
+         movl %eax, %cr4\n\
+         movl $0xc0000080, %ecx\n\
+         rdmsr\n\
+         orl $0x100, %eax\n\
+         wrmsr\n\
+         movl %cr0, %eax\n\
+         orl $0x80000001, %eax\n\
+         movl %eax, %cr0\n\
+         lgdt __mantle_pvh_gdtr\n\
+         ljmp $0x08, $__mantle_reset\n\
+         .size __mantle_pvh_start, .-__mantle_pvh_start\n\
+         .code64",
+    );
+    writeln!(out, "module asm \"{pvh_asm}\"").unwrap();
+}
+
+/// Emits a 256-entry x86_64 IDT and 160-byte (40 B hw frame + 120 B 15-GPR) `iretq`
+/// trampolines for `@irq(vector = N)` handlers, plus `__mantle_x86_64_load_idt`.
+fn emit_x86_64_idt(out: &mut String, program: &MirProgram) {
+    let mut vec_handlers: Vec<(u32, &str)> = Vec::new();
+    for func in &program.functions {
+        if !func.meta.is_irq {
+            continue;
+        }
+        let slot = func.meta.irq_vector.unwrap_or(32);
+        if slot < 256 {
+            vec_handlers.push((slot, func.name.as_str()));
+        }
+    }
+
+    let mut asm = String::from(
+        ".section .bss.__mantle_x86_64_idt,\"aw\",@nobits\n\
+         .balign 16\n\
+         __mantle_x86_64_idt:\n\
+         .skip 4096\n\
+         __mantle_x86_64_idtr:\n\
+         .skip 10\n\
+         .section .text.irq,\"ax\",@progbits\n\
+         .globl __mantle_x86_64_default_irq\n\
+         __mantle_x86_64_default_irq:\n\
+         iretq\n",
+    );
+
+    for &(slot, handler) in &vec_handlers {
+        writeln!(
+            asm,
+            ".globl __mantle_x86_64_irq_tramp_{slot}\n\
+             .balign 16\n\
+             __mantle_x86_64_irq_tramp_{slot}:\n\
+             pushq %rax\n\
+             pushq %rcx\n\
+             pushq %rdx\n\
+             pushq %rsi\n\
+             pushq %rdi\n\
+             pushq %r8\n\
+             pushq %r9\n\
+             pushq %r10\n\
+             pushq %r11\n\
+             pushq %rbp\n\
+             pushq %rbx\n\
+             pushq %r12\n\
+             pushq %r13\n\
+             pushq %r14\n\
+             pushq %r15\n\
+             call {handler}\n\
+             popq %r15\n\
+             popq %r14\n\
+             popq %r13\n\
+             popq %r12\n\
+             popq %rbx\n\
+             popq %rbp\n\
+             popq %r11\n\
+             popq %r10\n\
+             popq %r9\n\
+             popq %r8\n\
+             popq %rdi\n\
+             popq %rsi\n\
+             popq %rdx\n\
+             popq %rcx\n\
+             popq %rax\n\
+             iretq"
+        )
+        .unwrap();
+    }
+
+    asm.push_str(
+        ".globl __mantle_x86_64_load_idt\n\
+         .balign 16\n\
+         __mantle_x86_64_load_idt:\n\
+         leaq __mantle_x86_64_idt(%rip), %rdi\n\
+         leaq __mantle_x86_64_default_irq(%rip), %rax\n\
+         movl $256, %ecx\n\
+         1:\n\
+         movw %ax, 0(%rdi)\n\
+         movw $0x08, 2(%rdi)\n\
+         movb $0, 4(%rdi)\n\
+         movb $0x8e, 5(%rdi)\n\
+         movq %rax, %rdx\n\
+         shrq $16, %rdx\n\
+         movw %dx, 6(%rdi)\n\
+         shrq $16, %rdx\n\
+         movl %edx, 8(%rdi)\n\
+         movl $0, 12(%rdi)\n\
+         addq $16, %rdi\n\
+         decl %ecx\n\
+         jnz 1b\n",
+    );
+    for &(slot, _) in &vec_handlers {
+        let off = slot * 16;
+        writeln!(
+            asm,
+            "leaq __mantle_x86_64_idt(%rip), %rdi\n\
+             addq ${off}, %rdi\n\
+             leaq __mantle_x86_64_irq_tramp_{slot}(%rip), %rax\n\
+             movw %ax, 0(%rdi)\n\
+             movw $0x08, 2(%rdi)\n\
+             movb $0, 4(%rdi)\n\
+             movb $0x8e, 5(%rdi)\n\
+             movq %rax, %rdx\n\
+             shrq $16, %rdx\n\
+             movw %dx, 6(%rdi)\n\
+             shrq $16, %rdx\n\
+             movl %edx, 8(%rdi)\n\
+             movl $0, 12(%rdi)"
+        )
+        .unwrap();
+    }
+    asm.push_str(
+        "leaq __mantle_x86_64_idt(%rip), %rax\n\
+         leaq __mantle_x86_64_idtr(%rip), %rcx\n\
+         movw $4095, 0(%rcx)\n\
+         movq %rax, 2(%rcx)\n\
+         lidt (%rcx)\n\
+         ret",
+    );
+
+    let esc = escape_llvm_asm(&asm);
+    writeln!(out, "module asm \"{esc}\"").unwrap();
 }
 
 /// Emits an aligned 16-entry AArch64 EL1 `VBAR_EL1` vector table (`.text.vectors`, align 2048)

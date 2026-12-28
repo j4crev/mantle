@@ -15,6 +15,7 @@ pub struct BoardProfile {
     pub ptr_bits: u8,
     pub has_fpu: bool,
     pub smp: bool,
+    pub pvh_boot: bool,
     pub march: Option<String>,
     pub mcpu: Option<String>,
     pub mabi: Option<String>,
@@ -55,12 +56,13 @@ impl BoardProfile {
             }
             "arm-cortex-m33" | "cortex-m33" | "thumbv8m" => Some(Self::arm_cortex_m33()),
             "x86_64-freestanding" | "x86_64" => Some(Self::x86_64_freestanding()),
+            "x86_64-pvh" | "pvh" | "firecracker" => Some(Self::x86_64_pvh()),
             _ => None,
         }
     }
 
     pub fn supported_names() -> &'static str {
-        "riscv64-qemu-virt, riscv64-qemu-virt-fp, riscv32-esp32c3, aarch64-qemu-virt, arm-cortex-m0+, arm-cortex-m4, arm-cortex-m4f, arm-cortex-m4-qemu, arm-cortex-m33, x86_64-freestanding"
+        "riscv64-qemu-virt, riscv64-qemu-virt-fp, riscv32-esp32c3, aarch64-qemu-virt, arm-cortex-m0+, arm-cortex-m4, arm-cortex-m4f, arm-cortex-m4-qemu, arm-cortex-m33, x86_64-freestanding, x86_64-pvh"
     }
 
     pub fn riscv64_qemu_virt() -> Self {
@@ -70,6 +72,7 @@ impl BoardProfile {
             ptr_bits: 64,
             has_fpu: false,
             smp: false,
+            pvh_boot: false,
             march: Some("rv64imac".into()),
             mcpu: None,
             mabi: Some("lp64".into()),
@@ -98,6 +101,7 @@ impl BoardProfile {
             ptr_bits: 64,
             has_fpu: true,
             smp: false,
+            pvh_boot: false,
             march: Some("rv64imafdc".into()),
             mcpu: None,
             mabi: Some("lp64d".into()),
@@ -126,6 +130,7 @@ impl BoardProfile {
             ptr_bits: 32,
             has_fpu: false,
             smp: false,
+            pvh_boot: false,
             march: Some("rv32imac".into()),
             mcpu: None,
             mabi: Some("ilp32".into()),
@@ -154,6 +159,7 @@ impl BoardProfile {
             ptr_bits: 64,
             has_fpu: true,
             smp: false,
+            pvh_boot: false,
             march: None,
             mcpu: Some("cortex-a53".into()),
             mabi: None,
@@ -182,6 +188,7 @@ impl BoardProfile {
             ptr_bits: 32,
             has_fpu: false,
             smp: false,
+            pvh_boot: false,
             march: None,
             mcpu: Some("cortex-m0plus".into()),
             mabi: None,
@@ -210,6 +217,7 @@ impl BoardProfile {
             ptr_bits: 32,
             has_fpu: false,
             smp: false,
+            pvh_boot: false,
             march: None,
             mcpu: Some("cortex-m4".into()),
             mabi: None,
@@ -238,6 +246,7 @@ impl BoardProfile {
             ptr_bits: 32,
             has_fpu: true,
             smp: false,
+            pvh_boot: false,
             march: None,
             mcpu: Some("cortex-m4".into()),
             mabi: None,
@@ -266,6 +275,7 @@ impl BoardProfile {
             ptr_bits: 32,
             has_fpu: false,
             smp: false,
+            pvh_boot: false,
             march: None,
             mcpu: Some("cortex-m4".into()),
             mabi: None,
@@ -294,6 +304,7 @@ impl BoardProfile {
             ptr_bits: 32,
             has_fpu: false,
             smp: false,
+            pvh_boot: false,
             march: None,
             mcpu: Some("cortex-m33".into()),
             mabi: None,
@@ -322,6 +333,7 @@ impl BoardProfile {
             ptr_bits: 64,
             has_fpu: false,
             smp: false,
+            pvh_boot: false,
             march: None,
             mcpu: None,
             mabi: None,
@@ -339,6 +351,41 @@ impl BoardProfile {
             ram_length: 128 * 1024 * 1024, // 128 MiB
             stack_size: 64 * 1024,         // 64 KiB
             irq_hw_frame_bytes: 0,
+            qemu_bin: "qemu-system-x86_64".into(),
+            qemu_machine: "q35".into(),
+            qemu_cpu: None,
+            qemu_bios_none: false,
+            extra_regions: Vec::new(),
+            runner: None,
+        }
+    }
+
+    /// Cloud-unikernel x86_64 PVH boot profile (direct ELF boot in QEMU `-kernel` and Firecracker).
+    pub fn x86_64_pvh() -> Self {
+        Self {
+            name: "x86_64-pvh".into(),
+            target_triple: "x86_64-unknown-none-elf".into(),
+            ptr_bits: 64,
+            has_fpu: false,
+            smp: false,
+            pvh_boot: true,
+            march: None,
+            mcpu: None,
+            mabi: None,
+            mcmodel: None,
+            extra_clang_flags: vec![
+                "-mno-red-zone".into(),
+                "-mno-mmx".into(),
+                "-mno-sse".into(),
+                "-mno-sse2".into(),
+            ],
+            output_arch: "i386:x86-64".into(),
+            flash_origin: None,
+            flash_length: None,
+            ram_origin: 0x0010_0000,
+            ram_length: 128 * 1024 * 1024, // 128 MiB
+            stack_size: 64 * 1024,         // 64 KiB
+            irq_hw_frame_bytes: 160,       // 40 B x86_64 hw frame + 120 B 15-GPR iretq trampoline
             qemu_bin: "qemu-system-x86_64".into(),
             qemu_machine: "q35".into(),
             qemu_cpu: None,
@@ -479,6 +526,22 @@ SECTIONS {{
             );
         }
 
+        let pvh_note_sec = if self.pvh_boot {
+            "\n    .note.Xen : ALIGN(4) {\n        KEEP(*(.note.Xen))\n    } > RAM\n"
+        } else {
+            ""
+        };
+        let pvh_pt_sec = if self.pvh_boot {
+            "\n    .pvh_pt (NOLOAD) : ALIGN(4096) {\n        KEEP(*(.pvh_pt))\n    } > RAM\n"
+        } else {
+            ""
+        };
+        let discard_note = if self.pvh_boot {
+            ""
+        } else {
+            "\n        *(.note*)"
+        };
+
         format!(
             r#"/* Auto-generated by Mantle for board '{board}' */
 OUTPUT_ARCH({arch})
@@ -489,7 +552,7 @@ MEMORY {{
 {extra_mem}}}
 
 SECTIONS {{
-    . = ORIGIN(RAM);
+    . = ORIGIN(RAM);{pvh_note_sec}
 
     .text : {{
         __text_start = .;
@@ -524,7 +587,7 @@ SECTIONS {{
         *(COMMON)
         . = ALIGN(8);
         __bss_end = .;
-    }} > RAM
+    }} > RAM{pvh_pt_sec}
 
     .percpu (NOLOAD) : ALIGN(8) {{
         __percpu_start = .;
@@ -541,8 +604,7 @@ SECTIONS {{
     }} > RAM
 
     /DISCARD/ : {{
-        *(.eh_frame*)
-        *(.note*)
+        *(.eh_frame*){discard_note}
         *(.comment*)
     }}
 }}

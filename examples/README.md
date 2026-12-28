@@ -47,3 +47,13 @@ Demonstrates turnkey AArch64 startup (`__mantle_reset` with `adrp`/`mov sp`/`.bs
 mantle build examples/aarch64_uart.mantle --board aarch64-qemu-virt
 mantle size  examples/aarch64_uart.mantle --board aarch64-qemu-virt
 ```
+
+## 6. `hello_unikernel.mantle` (`x86_64-pvh` — Firecracker / QEMU PVH Cloud Unikernel)
+
+Demonstrates Mantle's turnkey `x86_64-pvh` unikernel boot profile: auto-generated `XEN_ELFNOTE_PHYS32_ENTRY` (`.note.Xen`), 32→64-bit long-mode trampoline with identity-mapped 2 MiB pages, 256-entry IDT + 160-byte GPR-save `iretq` trampoline (`@irq(vector = 32)`), COM1 `0x3F8` serial output, and `isa-debug-exit` clean shutdown—zero BIOS, GRUB, or ISO required.
+
+```sh
+mantle build examples/hello_unikernel.mantle --board x86_64-pvh
+mantle size  examples/hello_unikernel.mantle --board x86_64-pvh
+mantle run   examples/hello_unikernel.mantle --board x86_64-pvh
+```

@@ -433,7 +433,7 @@ entry = "src/main.mantle"
 [target]
 board = "riscv64-qemu-virt" # Built-in: riscv64-qemu-virt, riscv64-qemu-virt-fp, riscv32-esp32c3,
                             # aarch64-qemu-virt, arm-cortex-m0+, arm-cortex-m4, arm-cortex-m4f,
-                            # arm-cortex-m4-qemu, arm-cortex-m33, x86_64-freestanding
+                            # arm-cortex-m4-qemu, arm-cortex-m33, x86_64-freestanding, x86_64-pvh
 opt = "2"                   # "0" | "2" | "z"
 format = "elf"              # "elf" | "bin" | "hex"
 # Optional custom target overrides (works with or without `board`):
