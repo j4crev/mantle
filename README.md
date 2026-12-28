@@ -1,6 +1,6 @@
 # mantle
 
-A bare-metal systems programming language built from scratch in Rust. Mantle gives you compile-time hardware safety and a sub-100ms edit → QEMU boot loop without a borrow checker, linker-script boilerplate, or C++ `libLLVM` build dependencies.
+A direct-to-hardware systems programming language built from scratch in Rust—scaling from single-core MCU firmware to multi-core SoCs, microkernels, cloud unikernels (`x86_64-pvh`), drivers, and DPDK-style I/O engines with compile-time hardware safety and a sub-100ms edit → QEMU boot loop, without a borrow checker, linker-script boilerplate, or C++ `libLLVM` build dependencies.
 
 - **Static bare-metal safety without a borrow checker:** Compile-time effect tracking (`@no_fp`, `@irq_safe`, `@no_alloc`, `@alloc`, `@naked`), SMP awareness (`[target] smp = true`, `@per_core`), effect-typed function pointers with sound closed-world indirect call analysis, per-task `@task(stack = ...)` & preemptive `.stack_sizes` stack-budget enforcement, and a post-link ELF audit guaranteeing zero hidden runtime calls (`memcpy`/`memset`/soft-float).
 - **Hardware-first & ruthlessly simple:** First-class `mmio` register & bitfield blocks (`ro`/`wo`/`rw`/`w1c`) with width and alignment checks, `wait <cond>;` volatile polling, explicit atomic `Order::*` memory orderings + `cpu_relax()` + cache intrinsics (`dcache_*`/`icache_invalidate`), minimal monomorphized generics (`struct Ring<T, const N: usize>`) + `MaybeUninit<T>`, `export` module/field visibility, `?` error propagation, flat struct layout attributes (`@packed`, `@align(N)`, `@transparent`, `@big_endian`/`@little_endian`, `@bitfield(T)`), and explicit file-path & `[dependencies]` package imports (`import ring from "core/ring.mantle";`).
@@ -175,5 +175,5 @@ Point your coding agent at [`skills/mantle/SKILL.md`](skills/mantle/SKILL.md) (s
 - [Bare-Metal Safety & Audits](docs/bare-metal-safety.md) — MMIO rules, volatile polling, effect tracking, `@allow(...)`, `.stack_sizes` budget enforcement, and zero-hidden-runtime-call auditing
 - [Architecture & Design](DESIGN.md) — compiler pipeline, MIR/LLVM IR lowering, linker generation, and roadmap
 - [Roadmap & Gap Tracker](docs/roadmap.md) — Tier 1/2/3 safety hardening, language expansions, and tooling progress
-- [Examples](examples/README.md) — flagship programs (`hello_uart`, `timer_scheduler`, `uart_shell`, `cortex_m4_blinky`, `aarch64_uart`, `hello_unikernel`) and inspection recipes
+- [Examples](examples/README.md) — flagship programs (`hello_uart`, `timer_scheduler`, `uart_shell`, `cortex_m4_blinky`, `aarch64_uart`, `hello_unikernel`, `virtio_unikernel`) and inspection recipes
 - [`core/` Library](core/) — zero-bloat auditable `Option`, `Result`, `Ring<T, N>`, `Slab<T, N>`, `Arena`, `SpinLock`/`IrqSpinLock`, `PhysAddr`/`VirtAddr`/`UserPtr<T>`, `BufWriter`, and VirtIO MMIO/queue reference building blocks (run `mantle test core`)

@@ -1,11 +1,11 @@
 ---
 name: mantle
-description: Write, build, debug, and test bare-metal freestanding firmware in the Mantle programming language (`.mantle`), targeting `riscv64` QEMU `virt` and freestanding ELF binaries with static MMIO, effect, and `.stack_sizes` stack-depth safety.
+description: Write, build, debug, and test direct-to-hardware software in the Mantle programming language (`.mantle`)—from MCU firmware and multi-core SoCs to microkernels, cloud unikernels (`x86_64-pvh`), VirtIO/hardware drivers, and DPDK-style I/O engines across RISC-V, AArch64, ARM Cortex-M, and x86_64, with static MMIO, effect, SMP, and `.stack_sizes` stack-depth safety.
 ---
 
-# Writing Bare-Metal Code in Mantle
+# Writing Direct-to-Hardware Software in Mantle
 
-Use this skill when authoring, porting, debugging, or verifying freestanding programs in **Mantle** (`.mantle`).
+Use this skill when authoring, porting, debugging, or verifying bare-metal firmware, microkernels, cloud unikernels, drivers, or low-level I/O engines in **Mantle** (`.mantle`).
 
 ## 1. Fast Edit → Boot Loop
 
@@ -210,5 +210,6 @@ Avoid these frequent first-try errors:
 - **Stack budget failures (preemptive):** Large stack arrays (e.g. `[u8; 4096]`) count directly against `[memory].stack` via LLVM's `.stack_sizes` section, and `@irq` handlers are added **preemptively** on top of `main` (`main_worst + sum over distinct @irq(priority = N) levels of max(hw_frame + irq_worst)`, including `36 B` hardware exception stacking on `arm-cortex-m4`). Either reduce frame sizes or raise `stack = "..."` in `mantle.toml`.
 - **Hardware FP (`E0304`) & 32-bit 64-bit div (`E0608`):** `f32`/`f64` require a hardware-FPU board (`riscv64-qemu-virt-fp`, `aarch64-qemu-virt`, or `arm-cortex-m4f` for `f32` only) and are forbidden inside `@no_fp`/`@irq`/`@irq_safe` (`E0304`). On 32-bit targets, `u64`/`i64` `/` and `%` are rejected (`E0608`) to avoid hidden `__aeabi_uldivmod` libcalls.
 - **Warnings (`W0001`/`W0002`/`W0003`):** Prefix intentionally unused local variables with `_` to silence `W0001`; avoid `|=`/`&=` on `w1c` MMIO registers (`W0002`)—assign a bitmask with `=` or write the specific bitfield; `W0003` flags `extern symbol` names that aren't in Mantle's auto-generated `link.ld` (pass `--linker-script` or `--link-obj` if defined externally).
-- **Zero-bloat `core/` package:** Add `core = { path = "../core" }` under `[dependencies]` to reuse auditable `Option<T>`, `Result<T, E>`, `Ring<T, N>`, `Slab<T, N>` (`@alloc`), `Arena` (`@alloc`), `SpinLock<T>` / `IrqSpinLock<T>`, `PhysAddr` / `VirtAddr` / `UserPtr<T>`, `BufWriter<N>`, and `VirtioMmio` / `VirtQueue<N>` building blocks (`mantle test core`).
+- **Encapsulated `static` constructors (`const fn`):** Cross-module `export` privacy (`E0085`) prevents constructing a struct with private fields via struct literal outside its defining module. Expose `export const fn new(...) -> Self` (like `SpinLock::new`, `Ring::new`, `RamDisk::zeroed`) so callers can initialize `static` / `static mut` directly at compile time with zero runtime startup code.
+- **Zero-bloat `core/` package:** Add `core = { path = "../core" }` under `[dependencies]` to reuse auditable `Option<T>`, `Result<T, E>`, `Ring<T, N>`, `Slab<T, N>` (`@alloc`), `Arena` (`@alloc`), `SpinLock<T>` / `IrqSpinLock<T>`, `PhysAddr` / `VirtAddr` / `UserPtr<T>`, `BufWriter<N>`, and `VirtioMmio` / `VirtQueue<N>` building blocks (`mantle test core`). See `examples/virtio_unikernel/` for a full multi-file reference unikernel built on `core/`.
 - **Debugging, testing & formatting:** Run `mantle size <target> [--json]` for Flash/RAM section totals and a call-graph `.stack_sizes` tree (or CI JSON), `mantle disasm <target>` for annotated disassembly, `mantle test <target> [--filter <substr>]` to run `@test` and `@test(should_trap)` functions headlessly in QEMU, `mantle fmt [--check] <paths...>` to format `.mantle` source files, `mantle lsp` for editor diagnostics/completion/hover/go-to-def/symbols/references/inlay-hints (auto-detects `mantle.toml`), `mantle build -g <target>` for DWARF debug info, `mantle run --gdb <target>` to pause QEMU for GDB on `tcp::1234`, and `mantle build <target> --emit-ll --emit-ld` to inspect LLVM IR and `link.ld`.
