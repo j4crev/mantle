@@ -4997,3 +4997,21 @@ fn e2e_virtio_unikernel_live_disk_io_and_tests_in_qemu() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_version_flags_print_package_version() {
+    let bin = env!("CARGO_BIN_EXE_mantle");
+    let expected = format!("mantle {}\n", env!("CARGO_PKG_VERSION"));
+    for flag in ["--version", "-V", "version"] {
+        let out = std::process::Command::new(bin)
+            .arg(flag)
+            .output()
+            .expect("failed to execute mantle binary");
+        assert!(
+            out.status.success(),
+            "`mantle {flag}` failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+    }
+}

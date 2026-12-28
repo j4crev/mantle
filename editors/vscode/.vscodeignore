@@ -2,3 +2,7 @@
 .gitignore
 *.vsix
 **/*.map
+**/*.d.ts
+**/node_modules/**/README.md
+**/node_modules/**/CHANGELOG.md
+**/node_modules/**/tsconfig.json

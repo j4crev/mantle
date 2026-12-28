@@ -3,6 +3,12 @@ name = "mantle"
 version = "0.1.0"
 edition = "2024"
 description = "A bare-metal systems programming language"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/j4crev/mantle"
+keywords = ["bare-metal", "embedded", "systems", "compiler", "unikernel"]
+categories = ["compilers", "embedded", "development-tools"]
+publish = false
 
 [[bin]]
 name = "mantle"

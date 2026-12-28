@@ -4,6 +4,21 @@
   "description": "Syntax highlighting and Language Server (LSP) support for the Mantle bare-metal systems programming language.",
   "version": "0.1.0",
   "publisher": "mantle-lang",
+  "license": "MIT",
+  "icon": "icon.png",
+  "galleryBanner": {
+    "color": "#0d1117",
+    "theme": "dark"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/j4crev/mantle.git",
+    "directory": "editors/vscode"
+  },
+  "homepage": "https://github.com/j4crev/mantle#readme",
+  "bugs": {
+    "url": "https://github.com/j4crev/mantle/issues"
+  },
   "engines": {
     "vscode": "^1.85.0"
   },

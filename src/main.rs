@@ -58,6 +58,7 @@ OPTIONS:
     --link-obj <path>   Link an additional .o/.a object or archive (repeatable)
     --filter <substr>   For 'test': run only '@test' functions matching substring
     -o <path>           Output path
+    -V, --version       Print version information
     -h, --help          Show this help message"#,
         boards = BoardProfile::supported_names()
     );
@@ -67,6 +68,10 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         print_usage();
+        return;
+    }
+    if matches!(args[0].as_str(), "-V" | "--version" | "version") {
+        println!("mantle {}", env!("CARGO_PKG_VERSION"));
         return;
     }
 

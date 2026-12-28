@@ -1,4 +1,12 @@
-# mantle
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg" />
+    <img alt="Mantle logo" src="assets/logo-light.svg" width="96" height="96" />
+  </picture>
+</p>
+
+<h1 align="center">mantle</h1>
 
 A direct-to-hardware systems programming language built from scratch in Rust—scaling from single-core MCU firmware to multi-core SoCs, microkernels, cloud unikernels (`x86_64-pvh`), drivers, and DPDK-style I/O engines with compile-time hardware safety and a sub-100ms edit → QEMU boot loop, without a borrow checker, linker-script boilerplate, or C++ `libLLVM` build dependencies.
 
@@ -135,6 +143,7 @@ Common options:
 - `--emit-ld` — print generated linker script (`.ld`)
 - `--linker-script <path>` — override auto-generated `link.ld` with a custom script
 - `-o <path>` — output path
+- `-V`, `--version` — print version information
 
 ## Multi-File Projects (`mantle.toml`)
 
@@ -177,3 +186,7 @@ Point your coding agent at [`skills/mantle/SKILL.md`](skills/mantle/SKILL.md) (s
 - [Roadmap & Gap Tracker](docs/roadmap.md) — Tier 1/2/3 safety hardening, language expansions, and tooling progress
 - [Examples](examples/README.md) — flagship programs (`hello_uart`, `timer_scheduler`, `uart_shell`, `cortex_m4_blinky`, `aarch64_uart`, `hello_unikernel`, `virtio_unikernel`) and inspection recipes
 - [`core/` Library](core/) — zero-bloat auditable `Option`, `Result`, `Ring<T, N>`, `Slab<T, N>`, `Arena`, `SpinLock`/`IrqSpinLock`, `PhysAddr`/`VirtAddr`/`UserPtr<T>`, `BufWriter`, and VirtIO MMIO/queue reference building blocks (run `mantle test core`)
+
+## License
+
+Licensed under the [MIT License](LICENSE).
