@@ -4132,3 +4132,103 @@ fn test_maybe_uninit_slab_and_ptrs() {
     assert_eq!(report.failed, 0, "stdout:\n{}", report.raw_stdout);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_phase1_try_operator_with_defer_and_critical_in_qemu() {
+    let dir = temp_build_dir("phase1_try_op");
+    let src = dir.join("try_test.mantle");
+    fs::write(
+        &src,
+        r#"enum Option<T> {
+    None,
+    Some(T),
+}
+
+enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+
+enum IoErr: u8 {
+    Empty = 1,
+    Overflow = 2,
+}
+
+static mut DEFER_COUNT: u32 = 0;
+
+fn parse_nz(v: u32) -> Result<u32, IoErr> {
+    if v == 0 {
+        return Result::Err(IoErr::Empty);
+    }
+    if v > 100 {
+        return Result::Err(IoErr::Overflow);
+    }
+    return Result::Ok(v * 2);
+}
+
+fn pipeline(a: u32, b: u32) -> Result<u32, IoErr> {
+    defer {
+        DEFER_COUNT += 1;
+    }
+    let x: u32 = parse_nz(a)?;
+    let mut y: u32 = 0;
+    critical {
+        y = parse_nz(b)?;
+    }
+    return Result::Ok(x + y);
+}
+
+fn opt_double(x: Option<u32>) -> Option<u32> {
+    let v: u32 = x?;
+    return Option::Some(v * 2);
+}
+
+@test
+fn test_try_result_option_and_defer_cleanup() {
+    DEFER_COUNT = 0;
+    let r_ok = pipeline(5, 7);
+    let ok_val: u32 = match r_ok {
+        Result::Ok(v) => v,
+        Result::Err(_) => 0,
+    };
+    assert_eq(ok_val, 24);
+    assert_eq(DEFER_COUNT, 1);
+
+    // Early error inside critical block still runs defer and restores interrupts
+    let r_err = pipeline(5, 0);
+    let err_code: u8 = match r_err {
+        Result::Ok(_) => 0,
+        Result::Err(e) => e as u8,
+    };
+    assert_eq(err_code, IoErr::Empty as u8);
+    assert_eq(DEFER_COUNT, 2);
+
+    let o1 = opt_double(Option::Some(21));
+    let o1_v: u32 = match o1 {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
+    assert_eq(o1_v, 42);
+
+    let o2 = opt_double(Option::None);
+    assert(match o2 {
+        Option::None => true,
+        Option::Some(_) => false,
+    });
+}
+"#,
+    )
+    .unwrap();
+
+    let opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("build"),
+        ..CompileOptions::default()
+    };
+    let report =
+        mantle::driver::test_file(&src, &opts).expect("Phase 1 ? operator QEMU tests failed");
+    assert_eq!(report.passed, 1, "stdout:\n{}", report.raw_stdout);
+    assert_eq!(report.failed, 0, "stdout:\n{}", report.raw_stdout);
+    let _ = fs::remove_dir_all(&dir);
+}

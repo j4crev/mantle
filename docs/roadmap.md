@@ -24,7 +24,7 @@ Unlock zero-cost reusable data structures, safe encapsulated wrappers (`Ring<T, 
   - Built-in zero-overhead `MaybeUninit<T>` wrapper matching `T`'s size and alignment with `uninit()`, `zeroed()`, `write(val: T)`, `assume_init()`, and `as_ptr()` / `as_mut_ptr()`.
   - Enables constructing `Ring<T, const N>`, `Slab<T, const N>`, and DMA descriptor queues for opaque `T` without needing a `Default` trait or wasting cycles zeroing large uninitialized backing buffers.
   - Support constant `MaybeUninit::uninit()` / `zeroed()` in `static mut` initializers (lowering to LLVM `zeroinitializer` in `.bss` with 0 image bytes).
-- [ ] **Lightweight error propagation (`?`)**
+- [x] **Lightweight error propagation (`?`)**
   - Postfix `?` operator on `Result<T, E>` / `Option<T>` (zero exceptions, zero unwinding, no `From` trait solver): propagates `Err(e)` / `None` via early return and unwraps `Ok(v)` / `Some(v)`.
   - Composes cleanly with lexical `defer` (LIFO cleanup on early error return) and `critical { ... }` (restoring interrupt state before returning).
   - Compile-time diagnostic when `?` is used in a function with an incompatible return type or mismatched error type.

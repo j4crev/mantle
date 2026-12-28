@@ -248,8 +248,10 @@ mmio Irq @ 0x2000_0000 {
 
 Standard statements: `let`, `let mut`, `if` / `else if` / `else` (statement or value expression), `match`, `while`, `for x in slice_or_array`, numeric range loops `for i in lo..hi` / `for i in lo..=hi` (safe even across full-width `0..=255` on `u8`), `loop`, `break`, `continue`, `return`, lexical `defer`, and compound assignments (`+=`, `-=`, `*=`, `&=`, `|=`, `^=`, `<<=`, `>>=`).
 
-### Lexical `defer`
-`defer { ... }` or `defer stmt;` schedules deterministic cleanup statements to run in LIFO order when leaving the enclosing block via fallthrough, `return` (after evaluating the return value), `break`, or `continue`. `return` is forbidden inside `defer` (`E0057`).
+### Lexical `defer` & Error Propagation (`?`)
+`defer { ... }` or `defer stmt;` schedules deterministic cleanup statements to run in LIFO order when leaving the enclosing block via fallthrough, `return` (after evaluating the return value), `?` early error return, `break`, or `continue`. `return` and `?` are forbidden inside `defer` (`E0057`).
+
+Postfix `?` propagates errors on 2-variant tagged `Result<T, E>` (`Ok(T)` / `Err(E)`) and `Option<T>` (`Some(T)` / `None`) enums with zero exceptions or unwinding: on `Ok`/`Some` it evaluates to the unwrapped `T`; on `Err`/`None` it runs active `defer` blocks, restores active `critical` sections, and returns the error/none variant from the enclosing function (exact error-type match required, `E0079`).
 
 ```rust
 fn tx_packet(u: Uart, data: []const u8) {

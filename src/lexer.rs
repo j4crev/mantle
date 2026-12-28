@@ -99,6 +99,7 @@ pub enum TokenKind {
     Caret,
     CaretEq,
     Tilde,
+    Question,
     Shl,
     Shr,
 
@@ -416,6 +417,7 @@ fn lex_inner(src: &str, base_offset: u32, diags: &mut Diagnostics) -> Vec<Token>
             (b'.', _, _) => (TokenKind::Dot, 1),
             (b'=', _, _) => (TokenKind::Eq, 1),
             (b'!', _, _) => (TokenKind::Bang, 1),
+            (b'?', _, _) => (TokenKind::Question, 1),
             (b'<', _, _) => (TokenKind::Lt, 1),
             (b'>', _, _) => (TokenKind::Gt, 1),
             (b'+', _, _) => (TokenKind::Plus, 1),

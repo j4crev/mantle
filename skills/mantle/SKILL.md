@@ -160,6 +160,7 @@ impl<T, const CAP: usize> Ring<T, CAP> {
     }
 }
 export enum Option<T> { None, Some(T) }
+export enum Result<T, E> { Ok(T), Err(E) } // postfix `?` unwraps Ok/Some or early-returns Err/None (runs `defer` & restores `critical`)
 
 @align(64)
 struct Line { tag: u32, buf: [Byte; N] }

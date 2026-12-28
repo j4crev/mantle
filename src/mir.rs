@@ -1433,6 +1433,7 @@ impl<'a> FnBuilder<'a> {
                         | ExprResolution::MaybeUninitMethod { .. }
                         | ExprResolution::MaybeUninitUninit(_)
                         | ExprResolution::MaybeUninitZeroed(_)
+                        | ExprResolution::TryOp { .. }
                 ) && let ExprKind::Call { args, .. }
                 | ExprKind::NsCall { args, .. }
                 | ExprKind::PathCall { args, .. } = &self.ast.expr(*e).kind
@@ -2284,6 +2285,7 @@ impl<'a> FnBuilder<'a> {
             | ExprResolution::MaybeUninitUninit(_)
             | ExprResolution::MaybeUninitZeroed(_)
             | ExprResolution::MaybeUninitMethod { .. }
+            | ExprResolution::TryOp { .. }
             | ExprResolution::AddrOf(_)
             | ExprResolution::Slice { .. }
             | ExprResolution::AtomicOp { .. }
@@ -3428,6 +3430,108 @@ impl<'a> FnBuilder<'a> {
                     }
                 };
             }
+            ExprResolution::TryOp {
+                src_enum_idx,
+                ok_tag,
+                ok_ty,
+                err_payload_ty,
+                ret_enum_idx,
+                ret_err_tag,
+            } => {
+                let ExprKind::Try(inner_id) = self.ast.expr(id).kind else {
+                    unreachable!();
+                };
+                let src_ty = Ty::Enum(src_enum_idx);
+                let src_local = self.alloc_local(src_ty.clone());
+                let src_place = MirPlace {
+                    base: MirPlaceBase::Local(src_local),
+                    projs: Vec::new(),
+                    ty: src_ty,
+                    volatile: false,
+                };
+                self.lower_expr_into_place(src_place.clone(), inner_id);
+
+                let tag_ty = self.checked.enums[src_enum_idx].backing_ty.clone();
+                let mut tag_place = src_place.clone();
+                tag_place.projs.push(MirProj::TaggedTag {
+                    enum_idx: src_enum_idx,
+                });
+                tag_place.ty = tag_ty.clone();
+                let tag_lid = self.alloc_local(tag_ty.clone());
+                self.push_stmt(MirStmt::Assign(tag_lid, Rvalue::PlaceRead(tag_place)));
+
+                let is_ok = self.alloc_local(Ty::Bool);
+                self.push_stmt(MirStmt::Assign(
+                    is_ok,
+                    Rvalue::Binary {
+                        op: BinaryOp::Eq,
+                        lhs: Operand::Local(tag_lid, tag_ty.clone()),
+                        rhs: Operand::IntConst(ok_tag, tag_ty),
+                        ty: Ty::Bool,
+                    },
+                ));
+
+                let ok_bb = self.new_block();
+                let err_bb = self.new_block();
+                self.terminate(Terminator::Branch {
+                    cond: Operand::Local(is_ok, Ty::Bool),
+                    then_bb: ok_bb,
+                    else_bb: err_bb,
+                });
+
+                self.switch_to(err_bb);
+                let ret_ty = Ty::Enum(ret_enum_idx);
+                let ret_local = self.alloc_local(ret_ty.clone());
+                let ret_place = MirPlace {
+                    base: MirPlaceBase::Local(ret_local),
+                    projs: Vec::new(),
+                    ty: ret_ty.clone(),
+                    volatile: false,
+                };
+                let ret_tag_ty = self.checked.enums[ret_enum_idx].backing_ty.clone();
+                let mut r_tag_place = ret_place.clone();
+                r_tag_place.projs.push(MirProj::TaggedTag {
+                    enum_idx: ret_enum_idx,
+                });
+                r_tag_place.ty = ret_tag_ty.clone();
+                self.push_stmt(MirStmt::PlaceAssign {
+                    place: r_tag_place,
+                    value: Operand::IntConst(ret_err_tag, ret_tag_ty),
+                });
+                if let Some(ety) = err_payload_ty {
+                    let mut dst_pay = ret_place;
+                    dst_pay.projs.push(MirProj::TaggedPayload {
+                        enum_idx: ret_enum_idx,
+                    });
+                    dst_pay.ty = ety.clone();
+                    let mut src_pay = src_place.clone();
+                    src_pay.projs.push(MirProj::TaggedPayload {
+                        enum_idx: src_enum_idx,
+                    });
+                    src_pay.ty = ety.clone();
+                    self.lower_copy_place_to_place(dst_pay, src_pay, &ety);
+                }
+                self.run_scope_actions_from(0);
+                if !self.cur_terminated {
+                    self.terminate(Terminator::Return(Some(Operand::Local(ret_local, ret_ty))));
+                }
+
+                self.switch_to(ok_bb);
+                let ok_local = self.alloc_local(ok_ty.clone());
+                let mut src_ok = src_place;
+                src_ok.projs.push(MirProj::TaggedPayload {
+                    enum_idx: src_enum_idx,
+                });
+                src_ok.ty = ok_ty.clone();
+                let dst_ok = MirPlace {
+                    base: MirPlaceBase::Local(ok_local),
+                    projs: Vec::new(),
+                    ty: ok_ty.clone(),
+                    volatile: false,
+                };
+                self.lower_copy_place_to_place(dst_ok, src_ok, &ok_ty);
+                return Operand::Local(ok_local, ok_ty);
+            }
             ExprResolution::ImplMethodCall {
                 fn_id,
                 receiver_place,
@@ -4324,6 +4428,7 @@ impl<'a> FnBuilder<'a> {
                 ));
                 Operand::Local(lid, ty)
             }
+            ExprKind::Try(_) => unreachable!("TryOp handled via ExprResolution"),
             ExprKind::Path { .. } => unreachable!("enum variant handled via ExprResolution"),
             ExprKind::SizeOf(_) | ExprKind::AlignOf(_) | ExprKind::OffsetOf { .. } => {
                 unreachable!("layout queries handled via ExprResolution::ConstInt")

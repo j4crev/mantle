@@ -206,7 +206,7 @@
         },
         {
           "name": "keyword.operator.arrow.mantle",
-          "match": "(->|=>|@|=)"
+          "match": "(->|=>|@|=|\\?)"
         }
       ]
     }

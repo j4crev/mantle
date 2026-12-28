@@ -398,6 +398,7 @@ impl Ast {
                 expr: self.clone_expr(expr),
                 ty: self.clone_type(ty),
             },
+            ExprKind::Try(expr) => ExprKind::Try(self.clone_expr(expr)),
             ExprKind::Path {
                 ns,
                 base,
@@ -1137,6 +1138,7 @@ pub enum ExprKind {
         expr: ExprId,
         ty: TypeId,
     },
+    Try(ExprId),
     Path {
         ns: Option<(SymbolId, Span)>,
         base: SymbolId,

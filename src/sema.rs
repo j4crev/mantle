@@ -599,6 +599,14 @@ pub enum ExprResolution {
         receiver_place: Option<ResolvedPlace>,
         is_ptr: bool,
     },
+    TryOp {
+        src_enum_idx: usize,
+        ok_tag: u128,
+        ok_ty: Ty,
+        err_payload_ty: Option<Ty>,
+        ret_enum_idx: usize,
+        ret_err_tag: u128,
+    },
     StructField {
         struct_idx: usize,
         field_idx: usize,
@@ -9954,6 +9962,136 @@ impl<'a> Checker<'a> {
                 }
                 target
             }
+            ExprKind::Try(inner) => {
+                if self.defer_depth > 0 {
+                    self.diags
+                        .error("E0057", span, "'?' cannot be used inside a 'defer' block");
+                }
+                let inner_ty = self.check_expr(*inner, None);
+                self.expr_volatile[id.0 as usize] = self.expr_volatile[inner.0 as usize];
+                let Ty::Enum(src_eidx) = inner_ty else {
+                    if inner_ty != Ty::Error {
+                        self.diags.error(
+                            "E0079",
+                            span,
+                            format!(
+                                "'?' requires a 'Result<T, E>' or 'Option<T>' tagged enum, found '{}'",
+                                inner_ty.display()
+                            ),
+                        );
+                    }
+                    return Ty::Error;
+                };
+                let src_en = &self.enums[src_eidx];
+                if !src_en.is_tagged || src_en.variants.len() != 2 {
+                    self.diags.error(
+                        "E0079",
+                        span,
+                        format!(
+                            "'?' requires a 2-variant 'Result' (Ok/Err) or 'Option' (Some/None) tagged enum, found '{}'",
+                            self.interner.resolve(src_en.name)
+                        ),
+                    );
+                    return Ty::Error;
+                }
+                // Identify Result(Ok/Err) vs Option(Some/None) by variant names
+                let mut ok_var: Option<(u128, Ty)> = None;
+                let mut err_var: Option<(u128, Option<Ty>, bool)> = None; // (tag, payload, is_result)
+                for (&vsym, &vtag) in &src_en.variants {
+                    match self.interner.resolve(vsym) {
+                        "Ok" => {
+                            if let Some(pt) = src_en.variant_payloads.get(&vsym) {
+                                ok_var = Some((vtag, pt.clone()));
+                            }
+                        }
+                        "Err" => {
+                            if let Some(pt) = src_en.variant_payloads.get(&vsym) {
+                                err_var = Some((vtag, Some(pt.clone()), true));
+                            }
+                        }
+                        "Some" => {
+                            if let Some(pt) = src_en.variant_payloads.get(&vsym) {
+                                ok_var = Some((vtag, pt.clone()));
+                            }
+                        }
+                        "None" if !src_en.variant_payloads.contains_key(&vsym) => {
+                            err_var = Some((vtag, None, false));
+                        }
+                        _ => {}
+                    }
+                }
+                let (Some((ok_tag, ok_ty)), Some((_, err_payload_ty, is_result))) =
+                    (ok_var, err_var)
+                else {
+                    self.diags.error(
+                        "E0079",
+                        span,
+                        format!(
+                            "'?' requires 'Ok(T)'/'Err(E)' or 'Some(T)'/'None' variants on enum '{}'",
+                            self.interner.resolve(src_en.name)
+                        ),
+                    );
+                    return Ty::Error;
+                };
+                let Ty::Enum(ret_eidx) = self.current_ret_ty.clone() else {
+                    self.diags.error(
+                        "E0079",
+                        span,
+                        format!(
+                            "'?' cannot propagate error in a function returning '{}'",
+                            self.current_ret_ty.display()
+                        ),
+                    );
+                    return Ty::Error;
+                };
+                let ret_en = &self.enums[ret_eidx];
+                let expected_err_name = if is_result { "Err" } else { "None" };
+                let ret_err_match = ret_en.variants.iter().find_map(|(&vsym, &vtag)| {
+                    if self.interner.resolve(vsym) == expected_err_name {
+                        Some((vtag, ret_en.variant_payloads.get(&vsym).cloned()))
+                    } else {
+                        None
+                    }
+                });
+                let Some((ret_err_tag, ret_err_payload)) = ret_err_match else {
+                    self.diags.error(
+                        "E0079",
+                        span,
+                        format!(
+                            "'?' expects enclosing function to return an enum with a '{expected_err_name}' variant, found '{}'",
+                            self.interner.resolve(ret_en.name)
+                        ),
+                    );
+                    return Ty::Error;
+                };
+                if ret_err_payload != err_payload_ty {
+                    self.diags.error(
+                        "E0079",
+                        span,
+                        format!(
+                            "'?' error type mismatch: expression has '{}', enclosing function expects '{}'",
+                            err_payload_ty
+                                .as_ref()
+                                .map(Ty::display)
+                                .unwrap_or_else(|| "()".into()),
+                            ret_err_payload
+                                .as_ref()
+                                .map(Ty::display)
+                                .unwrap_or_else(|| "()".into())
+                        ),
+                    );
+                    return Ty::Error;
+                }
+                self.expr_res[id.0 as usize] = ExprResolution::TryOp {
+                    src_enum_idx: src_eidx,
+                    ok_tag,
+                    ok_ty: ok_ty.clone(),
+                    err_payload_ty,
+                    ret_enum_idx: ret_eidx,
+                    ret_err_tag,
+                };
+                ok_ty
+            }
             ExprKind::Path {
                 ns,
                 base,
@@ -11775,7 +11913,7 @@ impl<'a> Checker<'a> {
                     .unwrap_or(false);
                 target_vol || args.iter().any(|&a| self.expr_reads_volatile(a))
             }
-            ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => {
+            ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } | ExprKind::Try(expr) => {
                 self.expr_reads_volatile(*expr)
             }
             ExprKind::Binary { lhs, rhs, .. } => {

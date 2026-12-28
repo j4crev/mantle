@@ -4916,3 +4916,67 @@ fn bad() {
         "E0039",
     );
 }
+
+#[test]
+fn phase1_try_question_operator_errors_and_fmt() {
+    let src = r#"enum Option<T> {
+    None,
+    Some(T),
+}
+
+enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+
+fn step(x: u32) -> Result<u32, u8> {
+    if x == 0 {
+        return Result::Err(1);
+    }
+    return Result::Ok(x + 1);
+}
+
+fn chain(x: u32) -> Result<u32, u8> {
+    let a: u32 = step(x)?;
+    let b: u32 = step(a)?;
+    return Result::Ok(b);
+}
+"#;
+    let _ir = check_ok(src);
+    let formatted = mantle::fmt::format_source(src).expect("format ? failed");
+    assert!(formatted.contains("step(x)?;"));
+
+    // Mismatched error type
+    check_err_code(
+        r#"
+enum Result<T, E> { Ok(T), Err(E) }
+fn inner() -> Result<u32, u8> { return Result::Err(1); }
+fn outer() -> Result<u32, u16> {
+    let v: u32 = inner()?;
+    return Result::Ok(v);
+}
+"#,
+        "E0079",
+    );
+    // `?` in non-Result/Option function
+    check_err_code(
+        r#"
+enum Option<T> { None, Some(T) }
+fn inner() -> Option<u32> { return Option::None; }
+fn outer() -> u32 { return inner()?; }
+"#,
+        "E0079",
+    );
+    // `?` forbidden inside defer
+    check_err_code(
+        r#"
+enum Option<T> { None, Some(T) }
+fn inner() -> Option<u32> { return Option::None; }
+fn outer() -> Option<u32> {
+    defer { let _ = inner()?; }
+    return Option::Some(1);
+}
+"#,
+        "E0057",
+    );
+}

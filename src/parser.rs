@@ -2741,6 +2741,9 @@ impl<'a> Parser<'a> {
                         );
                     }
                 }
+            } else if let Some(q_tok) = self.eat(TokenKind::Question) {
+                let span = self.ast.expr(expr).span.merge(q_tok.span);
+                expr = self.ast.alloc_expr(ExprKind::Try(expr), span);
             } else {
                 break;
             }

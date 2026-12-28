@@ -268,6 +268,7 @@ fn classify_token(text: &str) -> Option<TokenKind> {
         "^" => TokenKind::Caret,
         "^=" => TokenKind::CaretEq,
         "~" => TokenKind::Tilde,
+        "?" => TokenKind::Question,
         "<<" => TokenKind::Shl,
         ">>" => TokenKind::Shr,
         _ => return None,
@@ -601,6 +602,7 @@ fn needs_space(
             | TokenKind::Dot
             | TokenKind::DotDot
             | TokenKind::DotDotEq
+            | TokenKind::Question
     ) {
         return false;
     }
@@ -617,6 +619,7 @@ fn needs_space(
             | TokenKind::Dot
             | TokenKind::DotDot
             | TokenKind::DotDotEq
+            | TokenKind::Question
             | TokenKind::Bang
             | TokenKind::Tilde
     ) {
