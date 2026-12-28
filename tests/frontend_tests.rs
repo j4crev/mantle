@@ -4276,3 +4276,64 @@ fn kmain() -> ! {
     assert_eq!(data[1].as_i64(), Some(0)); // col 0
     assert_eq!(data[2].as_i64(), Some(11)); // UTF-16 len
 }
+
+#[test]
+fn rejects_mismatched_numeric_and_bool_bitwise_ops() {
+    let rv = mantle::layout::BoardProfile::riscv64_qemu_virt();
+
+    // Regression: `status & FLAG == 0` parses as `u32 & bool`; unify_numeric returned Ty::Error
+    // without emitting a diagnostic, letting invalid `and i32 %a, i1 %b` reach LLVM IR.
+    let bitand_bool = r#"
+fn bad(status: u32) -> bool {
+    if (status & 8 == 0) {
+        return true;
+    }
+    return false;
+}
+"#;
+    let err = mantle::driver::check_source("bitand_bool.mantle", bitand_bool, &rv)
+        .expect_err("expected E0071 for u32 & bool");
+    assert!(
+        err.items().iter().any(|d| d.code == "E0071"),
+        "expected E0071 diagnostic, got: {err:?}"
+    );
+
+    // Mismatched integer widths in arithmetic/bitwise must also error cleanly in sema.
+    let width_mismatch = r#"
+fn bad(a: u32, b: u64) -> u32 {
+    return a + b;
+}
+"#;
+    let err = mantle::driver::check_source("width_mismatch.mantle", width_mismatch, &rv)
+        .expect_err("expected E0071 for u32 + u64");
+    assert!(
+        err.items().iter().any(|d| d.code == "E0071"),
+        "expected E0071 diagnostic, got: {err:?}"
+    );
+
+    // Mismatched range `for` bounds must emit E0056.
+    let bad_range = r#"
+fn bad(a: u32, b: u64) {
+    for i in a..b {}
+}
+"#;
+    let err = mantle::driver::check_source("bad_range.mantle", bad_range, &rv)
+        .expect_err("expected E0056 for u32..u64");
+    assert!(
+        err.items().iter().any(|d| d.code == "E0056"),
+        "expected E0056 diagnostic, got: {err:?}"
+    );
+
+    // Mismatched `rotl` operand types must emit E0071.
+    let bad_rot = r#"
+fn bad(a: u32, b: u64) -> u32 {
+    return rotl(a, b);
+}
+"#;
+    let err = mantle::driver::check_source("bad_rot.mantle", bad_rot, &rv)
+        .expect_err("expected E0071 for rotl(u32, u64)");
+    assert!(
+        err.items().iter().any(|d| d.code == "E0071"),
+        "expected E0071 diagnostic, got: {err:?}"
+    );
+}

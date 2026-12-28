@@ -3870,7 +3870,7 @@ impl<'a> Checker<'a> {
                     elem_ty = Ty::Usize;
                     self.expr_types[start.0 as usize] = Ty::Usize;
                     self.expr_types[end.0 as usize] = Ty::Usize;
-                } else if !elem_ty.is_int() && elem_ty != Ty::Error {
+                } else if !elem_ty.is_int() && st != Ty::Error && et != Ty::Error {
                     self.diags.error(
                         "E0056",
                         span,
@@ -6125,7 +6125,7 @@ impl<'a> Checker<'a> {
                             self.expr_types[args[0].0 as usize] = Ty::U64;
                             self.expr_types[args[1].0 as usize] = Ty::U64;
                         }
-                        if !resolved.is_int() && resolved != Ty::Error {
+                        if !resolved.is_int() && lt != Ty::Error && rt != Ty::Error {
                             self.diags.error(
                                 "E0071",
                                 span,
@@ -6537,7 +6537,8 @@ impl<'a> Checker<'a> {
                                 op,
                                 BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
                             );
-                        if !resolved.is_int() && !float_op_ok && resolved != Ty::Error {
+                        if !resolved.is_int() && !float_op_ok && lt != Ty::Error && rt != Ty::Error
+                        {
                             self.diags.error(
                                 "E0071",
                                 span,
