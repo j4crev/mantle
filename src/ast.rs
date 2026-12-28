@@ -283,6 +283,21 @@ pub enum AllowRule {
     IrqRace,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Endianness {
+    Little,
+    Big,
+}
+
+impl Endianness {
+    pub fn attr_name(self) -> &'static str {
+        match self {
+            Endianness::Little => "@little_endian",
+            Endianness::Big => "@big_endian",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum AttrKind {
     Entry,
@@ -298,7 +313,9 @@ pub enum AttrKind {
     Align(u64),
     Bitfield(RegWidth),
     Packed,
-    ReprC,
+    Transparent,
+    BigEndian,
+    LittleEndian,
 }
 
 #[derive(Debug, Clone)]

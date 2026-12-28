@@ -37,6 +37,7 @@ In Mantle, writing a bitfield on a `w1c` register (`Irq.status.tx_done = true;`)
 
 ## 3. Effect Tracking & Structural Attributes
 
+- **`E0014` (Flat struct layout & endianness safety):** Structs guarantee C declaration-order layout by default; `@packed` cannot combine with `@align(N > 1)`; `@transparent` requires a single non-zero-sized field and cannot combine with other layout attributes; `@big_endian`/`@little_endian` reject pointers, floats, `usize`/`isize`, tagged enums, atomics, and unannotated multi-byte nested structs, and forbid taking `&`/`&mut` or slicing multi-byte fields so wire byte order can never be silently bypassed.
 - **`E0301` (`@naked`):** A `@naked` function must contain only operand-free `asm(...)` statements and emits zero `alloca` or frame setup in LLVM IR.
 - **`E0310`–`E0313` (Typed inline `asm` validation):** Validates options, clobbers, scalar/pointer operand types, mutable output targets, compile-time constant `in(imm)` operands, and `{placeholder}` names at compile time; `out(reg)` defaults to early-clobber (`=&r`).
 - **`E0501` (No dangling stack returns):** Returning `&local`, `&mut local`, or `local_arr[lo..hi]` directly from a function is rejected at compile time.

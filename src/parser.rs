@@ -375,23 +375,9 @@ impl<'a> Parser<'a> {
             "no_alloc" => AttrKind::NoAlloc,
             "no_mangle" => AttrKind::NoMangle,
             "packed" => AttrKind::Packed,
-            "repr" => {
-                self.expect(TokenKind::LParen, "'('")?;
-                let r_tok = self.expect(TokenKind::Ident, "repr kind (e.g. 'C')")?;
-                let rp = self.expect(TokenKind::RParen, "')'")?;
-                span = span.merge(rp.span);
-                match self.slice(r_tok) {
-                    "C" => AttrKind::ReprC,
-                    other => {
-                        self.diags.error(
-                            "E0017",
-                            r_tok.span,
-                            format!("unsupported '@repr({other})' (supported: '@repr(C)')"),
-                        );
-                        return None;
-                    }
-                }
-            }
+            "transparent" => AttrKind::Transparent,
+            "big_endian" => AttrKind::BigEndian,
+            "little_endian" => AttrKind::LittleEndian,
             "allow" => {
                 let (rule, end_span) = self.parse_allow_args()?;
                 span = span.merge(end_span);

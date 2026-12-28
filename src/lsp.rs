@@ -2297,24 +2297,46 @@ fn lookup_hover_markdown(
                     .structs
                     .iter()
                     .find(|st| doc.interner.resolve(st.name) == ident)
-                    && let Some(bw) = st.bitfield_width
                 {
-                    let mut body = format!(
-                        "```mantle\n@bitfield({})\nstruct {ident} {{ /* {} bitfields */ }}\n```",
-                        width_str(bw),
-                        st.bitfields.len()
-                    );
-                    let mut bfs: Vec<_> = st.bitfields.iter().collect();
-                    bfs.sort_by_key(|(_, bf)| bf.lo);
-                    for (&sym, bf) in bfs {
-                        let range = if bf.is_single_bit {
-                            format!("bit {}", bf.lo)
-                        } else {
-                            format!("bits {}..={}", bf.lo, bf.hi)
-                        };
-                        body.push_str(&format!("\n- `{}`: `{range}`", doc.interner.resolve(sym)));
+                    let mut attrs_prefix = String::new();
+                    if st.packed {
+                        attrs_prefix.push_str("@packed\n");
                     }
-                    return Some(body);
+                    if st.transparent {
+                        attrs_prefix.push_str("@transparent\n");
+                    }
+                    if let Some(e) = st.endian {
+                        attrs_prefix.push_str(e.attr_name());
+                        attrs_prefix.push('\n');
+                    }
+                    if let Some(al) = st.align {
+                        attrs_prefix.push_str(&format!("@align({al})\n"));
+                    }
+                    if let Some(bw) = st.bitfield_width {
+                        let mut body = format!(
+                            "```mantle\n{attrs_prefix}@bitfield({})\nstruct {ident} {{ /* {} bitfields */ }}\n```",
+                            width_str(bw),
+                            st.bitfields.len()
+                        );
+                        let mut bfs: Vec<_> = st.bitfields.iter().collect();
+                        bfs.sort_by_key(|(_, bf)| bf.lo);
+                        for (&sym, bf) in bfs {
+                            let range = if bf.is_single_bit {
+                                format!("bit {}", bf.lo)
+                            } else {
+                                format!("bits {}..={}", bf.lo, bf.hi)
+                            };
+                            body.push_str(&format!(
+                                "\n- `{}`: `{range}`",
+                                doc.interner.resolve(sym)
+                            ));
+                        }
+                        return Some(body);
+                    }
+                    return Some(format!(
+                        "```mantle\n{attrs_prefix}struct {ident} {{ /* {} fields */ }}\n```",
+                        s.fields.len()
+                    ));
                 }
                 return Some(format!(
                     "```mantle\nstruct {ident} {{ /* {} fields */ }}\n```",

@@ -1985,7 +1985,6 @@ extern static __bss_end: u8;
 extern static __stack_bottom: u8;
 extern static __stack_top: u8;
 
-@repr(C)
 struct DmaDesc {
     addr: u64,
     len: u32,
@@ -3520,7 +3519,7 @@ fn kmain() -> ! { wait TICKS.load() > 0; loop { asm("wfi"); } }
     assert!(b_default.audit.text_bytes <= 128);
 
     // 7. Pass-2 runtime correctness & safety in QEMU + Cortex-M0+ strict alignment:
-    //    - Embedded `[0; 512]` / `[val; 35]` inside `@repr(C)` struct (word-width) & `@packed` struct (byte-safe)
+    //    - Embedded `[0; 512]` / `[val; 35]` inside aligned struct (word-width) & `@packed` struct (byte-safe)
     //    - Pointer-based `[val; 40]` with deliberately unaligned +1 pointer (runtime fallback!)
     //    - Unrolled small tagged-enum copy + safe constant div/rem + expanded SSA `CheckedArith` & `critical`
     let p2_path = dir.join("pass2_rt.mantle");
@@ -3530,7 +3529,6 @@ fn kmain() -> ! { wait TICKS.load() > 0; loop { asm("wfi"); } }
 mmio Uart0 @ 0x1000_0000 { thr: wo u8 @ 0x00, lsr: ro u8 @ 0x05 { tx_empty: bit 5 } }
 mmio Power @ 0x0010_0000 { finisher: wo u32 @ 0x00 }
 
-@repr(C)
 struct Packet { hdr: u64, payload: [u8; 67] }
 @packed
 struct PackedPkt { tag: u8, payload: [u8; 19] }
@@ -3705,4 +3703,204 @@ fn find_elf64_symbol_addr(data: &[u8], target_name: &str) -> Option<u64> {
         }
     }
     None
+}
+
+#[test]
+fn e2e_transparent_and_endian_structs_in_qemu() {
+    use mantle::driver::test_file;
+    let dir = temp_build_dir("transparent_endian_e2e");
+    let src = dir.join("main.mantle");
+    fs::write(
+        &src,
+        r#"
+@transparent
+struct PhysAddr {
+    raw: u64,
+}
+
+@transparent
+struct PageAddr {
+    inner: PhysAddr,
+}
+
+impl PhysAddr {
+    fn add_off(&self, off: u64) -> PhysAddr {
+        return PhysAddr { raw: self.raw + off };
+    }
+}
+
+enum EtherType: u16 {
+    Ipv4 = 0x0800,
+    Arp = 0x0806,
+}
+
+@packed
+@big_endian
+struct InnerBe {
+    magic: u16,
+}
+
+@packed
+@big_endian
+struct NetPacket {
+    ver: u8,
+    ethertype: EtherType,
+    len: u16,
+    seq: u32,
+    ts: u64,
+    inner: InnerBe,
+    ports: [u16; 4],
+}
+
+@packed
+@little_endian
+struct LePacket {
+    tag: u8,
+    val: u32,
+}
+
+@big_endian
+@bitfield(u16)
+struct TcpFlags {
+    fin: bit 0,
+    syn: bit 1,
+    data_off: bits 12..=15,
+}
+
+static STATIC_ADDR: PhysAddr = PhysAddr { raw: 0x8000_1000 };
+static STATIC_NET: NetPacket = NetPacket {
+    ver: 0x45,
+    ethertype: EtherType::Ipv4,
+    len: 0x1234,
+    seq: 0x0102_0304,
+    ts: 0x0102_0304_0506_0708,
+    inner: InnerBe { magic: 0xBEEF },
+    ports: [0x0050, 0x01BB, 0x1F90, 0x270F],
+};
+static STATIC_FLAGS: TcpFlags = TcpFlags { fin: true, syn: true, data_off: 5 };
+
+fn bump_addr(p: PageAddr) -> PhysAddr {
+    return p.inner.add_off(0x20);
+}
+
+@test
+fn test_transparent_wrapper() {
+    assert_eq(size_of(PhysAddr), 8);
+    assert_eq(align_of(PhysAddr), 8);
+    assert_eq(size_of(PageAddr), 8);
+    assert_eq(STATIC_ADDR.raw, 0x8000_1000);
+    let p = PageAddr { inner: STATIC_ADDR };
+    let out = bump_addr(p);
+    assert_eq(out.raw, 0x8000_1020);
+}
+
+@test
+fn test_big_endian_static_and_raw_bytes() {
+    assert_eq(size_of(NetPacket), 27);
+    assert_eq(align_of(NetPacket), 1);
+
+    // Logical reads return host values
+    assert_eq(STATIC_NET.ver, 0x45);
+    assert_eq(STATIC_NET.ethertype as u16, 0x0800);
+    assert_eq(STATIC_NET.len, 0x1234);
+    assert_eq(STATIC_NET.seq, 0x0102_0304);
+    assert_eq(STATIC_NET.ts, 0x0102_0304_0506_0708);
+    assert_eq(STATIC_NET.inner.magic, 0xBEEF);
+    assert_eq(STATIC_NET.ports[0], 0x0050);
+    assert_eq(STATIC_NET.ports[1], 0x01BB);
+    assert_eq(STATIC_NET.ports[2], 0x1F90);
+    assert_eq(STATIC_NET.ports[3], 0x270F);
+
+    // Raw memory bytes must be in exact big-endian wire order
+    let raw: *const u8 = (&STATIC_NET) as *const u8;
+    assert_eq(raw[0], 0x45);
+    assert_eq(raw[1], 0x08);
+    assert_eq(raw[2], 0x00);
+    assert_eq(raw[3], 0x12);
+    assert_eq(raw[4], 0x34);
+    assert_eq(raw[5], 0x01);
+    assert_eq(raw[6], 0x02);
+    assert_eq(raw[7], 0x03);
+    assert_eq(raw[8], 0x04);
+    assert_eq(raw[9], 0x01);
+    assert_eq(raw[16], 0x08);
+    assert_eq(raw[17], 0xBE);
+    assert_eq(raw[18], 0xEF);
+    assert_eq(raw[19], 0x00);
+    assert_eq(raw[20], 0x50);
+}
+
+@test
+fn test_big_endian_mutations_arrays_and_bitfields() {
+    let mut pkt = STATIC_NET;
+    pkt.len += 2;
+    pkt.seq = 0xAABB_CCDD;
+    pkt.inner.magic = 0xCAFE;
+
+    let raw: *const u8 = (&pkt) as *const u8;
+    assert_eq(raw[3], 0x12);
+    assert_eq(raw[4], 0x36);
+    assert_eq(raw[5], 0xAA);
+    assert_eq(raw[6], 0xBB);
+    assert_eq(raw[7], 0xCC);
+    assert_eq(raw[8], 0xDD);
+    assert_eq(raw[17], 0xCA);
+    assert_eq(raw[18], 0xFE);
+
+    // Array copy out of @big_endian struct into native array must swap every u16 element
+    let native_ports: [u16; 4] = pkt.ports;
+    assert_eq(native_ports[0], 0x0050);
+    assert_eq(native_ports[1], 0x01BB);
+    assert_eq(native_ports[2], 0x1F90);
+    assert_eq(native_ports[3], 0x270F);
+
+    // ArrayRepeat write into @big_endian struct must store BE bytes in memory
+    pkt.ports = [0x1234; 4];
+    assert_eq(pkt.ports[2], 0x1234);
+    assert_eq(raw[19], 0x12);
+    assert_eq(raw[20], 0x34);
+    assert_eq(raw[25], 0x12);
+    assert_eq(raw[26], 0x34);
+
+    // @big_endian @bitfield(u16) static + runtime mutation
+    assert(STATIC_FLAGS.fin);
+    assert(STATIC_FLAGS.syn);
+    assert_eq(STATIC_FLAGS.data_off, 5);
+    assert_eq(STATIC_FLAGS.raw, 0x5003);
+    let f_raw: *const u8 = (&STATIC_FLAGS) as *const u8;
+    assert_eq(f_raw[0], 0x50);
+    assert_eq(f_raw[1], 0x03);
+
+    let mut f = STATIC_FLAGS;
+    f.fin = false;
+    f.data_off = 0xA;
+    assert_eq(f.raw, 0xA002);
+    let f_mut_raw: *const u8 = (&f) as *const u8;
+    assert_eq(f_mut_raw[0], 0xA0);
+    assert_eq(f_mut_raw[1], 0x02);
+
+    // @little_endian stores native LE bytes on RISC-V
+    let le = LePacket { tag: 7, val: 0x1122_3344 };
+    assert_eq(le.val, 0x1122_3344);
+    let le_raw: *const u8 = (&le) as *const u8;
+    assert_eq(le_raw[0], 7);
+    assert_eq(le_raw[1], 0x44);
+    assert_eq(le_raw[2], 0x33);
+    assert_eq(le_raw[3], 0x22);
+    assert_eq(le_raw[4], 0x11);
+}
+"#,
+    )
+    .unwrap();
+
+    let opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("build"),
+        ..CompileOptions::default()
+    };
+    let report = test_file(&src, &opts).expect("transparent & endian QEMU tests failed");
+    assert_eq!(report.passed, 3, "stdout:\n{}", report.raw_stdout);
+    assert_eq!(report.failed, 0, "stdout:\n{}", report.raw_stdout);
+    let _ = fs::remove_dir_all(&dir);
 }

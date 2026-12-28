@@ -60,19 +60,26 @@ for b in digits {
 
 Repeat initializers (`[val; N]`) lower to an explicit in-place MIR loop rather than an aggregate copy, guaranteeing zero hidden `memset`/`memcpy` runtime calls even for large arrays.
 
-### Structs (`struct`), `@align(N)`, `@bitfield(T)`, `impl` Methods, & Layout Introspection
+### Structs (`struct`), `@packed`, `@align(N)`, `@transparent`, `@big_endian`/`@little_endian`, `@bitfield(T)`, `impl` Methods, & Layout Introspection
+All structs preserve declared field order with natural C alignment and padding by default (no `@repr(C)` needed). Flat layout attributes refine packing, alignment, ABI transparency, byte order, and bitfields:
+
 ```rust
 @packed
+@big_endian
 struct FrameHeader {
     kind: u8,
     len: u16,
 }
 
-@repr(C)
 @align(64)
 struct Descriptor {
     addr: u64,
     flags: u32,
+}
+
+@transparent
+struct PhysAddr {
+    raw: usize,
 }
 
 @bitfield(u32)
@@ -98,10 +105,15 @@ impl Descriptor {
 static_assert(size_of(Descriptor) == 64);
 static_assert(align_of(Descriptor) == 64);
 static_assert(offset_of(Descriptor, flags) == 8);
+static_assert(size_of(PhysAddr) == size_of(usize));
 ```
 
 - Every field must be supplied in regular struct literals (no partial initialization).
-- `@packed` emits a packed LLVM struct (`<{ ... }>`) with no inter-field padding; `@repr(C)` preserves declared field order; `@align(N)` (power-of-two `N`, `E0027`) enforces minimum alignment on `struct` and `static` declarations.
+- Regular `struct` declarations guarantee C declaration-order layout with natural alignment and padding by default.
+- `@packed` emits a packed LLVM struct (`<{ ... }>`) with alignment `1` and no inter-field or tail padding (cannot combine with `@align(N)` where `N > 1`).
+- `@align(N)` (power-of-two `N`, `E0027`) enforces minimum alignment on `struct` and `static` declarations.
+- `@transparent` on a single-field non-zero-sized `struct` lowers directly to its inner field's LLVM type and calling-convention ABI (zero-cost newtype wrappers, including across `extern "C"` boundaries; cannot combine with `@packed`, `@align(N)`, `@bitfield(T)`, `@big_endian`, or `@little_endian`).
+- `@big_endian` / `@little_endian` specify explicit wire/storage byte order on `struct` declarations (combinable with `@packed`, `@align(N)`, and `@bitfield(T)`; mutually exclusive with each other). Multi-byte fixed-width integer fields (`u16`–`u64`, `i16`–`i64`, fixed-width unit enums, and arrays of them) are automatically byte-swapped (`@llvm.bswap.*`) on read/write and in static initializers whenever the struct's endianness differs from the target's native byte order. Only fixed-width integers, `bool`, fixed-width unit enums, arrays, and endian-annotated (or byte-only) nested structs are permitted as fields, and taking `&` / `&mut` or slicing multi-byte fields inside an endian-annotated struct is rejected (`E0014`) so byte order cannot be silently stripped.
 - `@bitfield(u8|u16|u32|u64)` defines an in-memory bitfield struct backed by a single integer word (`.raw` accesses the underlying word; `.field` reads/writes bitfields while preserving `*volatile` semantics for DMA descriptors).
 - `impl Struct { ... }` defines non-generic inherent methods (`self`, `&self`, `&mut self`, or associated functions like `Struct::new(...)`) with automatic borrowing on `val.method(...)` and full call-graph/effect/IRQ-race/`.stack_sizes` checking.
 - Compile-time layout builtins `size_of(T)`, `align_of(T)`, `offset_of(S, field)` return target-accurate `usize` constants, and `static_assert(cond[, "msg"])` validates compile-time invariants at top level or inside functions (`E0504`).

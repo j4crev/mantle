@@ -22,7 +22,6 @@ mmio SysTick @ 0xE000_E010 {
     rvr: rw u32 @ 0x04,
 }
 
-@repr(C)
 struct DmaPacket {
     len: u16,
     flags: u16,

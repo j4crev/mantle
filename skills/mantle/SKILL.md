@@ -123,7 +123,11 @@ static LUT: [u8; 4] = ['0', '1', '2', '3'];       // .rodata
 static mut BUF: [u8; 64] = [0; 64];               // .bss (zeroinitializer)
 
 @packed
+@big_endian
 struct Header { kind: u8, len: u16 }
+
+@transparent
+struct PhysAddr { raw: usize }
 
 enum Mode: u8 { Off, Active = 3 }
 

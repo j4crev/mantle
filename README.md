@@ -3,7 +3,7 @@
 A bare-metal systems programming language built from scratch in Rust. Mantle gives you compile-time hardware safety and a sub-100ms edit → QEMU boot loop without a borrow checker, linker-script boilerplate, or C++ `libLLVM` build dependencies.
 
 - **Static bare-metal safety without a borrow checker:** Compile-time effect tracking (`@no_fp`, `@irq_safe`, `@no_alloc`, `@naked`), static call-graph recursion checking, exact `.stack_sizes` stack-budget enforcement, and a post-link ELF64 audit guaranteeing zero hidden runtime calls (`memcpy`/`memset`/soft-float).
-- **Hardware-first & ruthlessly simple:** First-class `mmio` register & bitfield blocks (`ro`/`wo`/`rw`/`w1c`) with width and alignment checks, first-class `wait <cond>;` volatile polling, `@packed`/`@repr(C)` structs, integer-backed enums, fixed arrays `[T; N]`, and explicit file-path imports (`import "drivers/uart.mantle";`).
+- **Hardware-first & ruthlessly simple:** First-class `mmio` register & bitfield blocks (`ro`/`wo`/`rw`/`w1c`) with width and alignment checks, first-class `wait <cond>;` volatile polling, flat struct layout attributes (`@packed`, `@align(N)`, `@transparent`, `@big_endian`/`@little_endian`, `@bitfield(T)`), integer-backed enums, fixed arrays `[T; N]`, and explicit file-path imports (`import "drivers/uart.mantle";`).
 - **Zero-boilerplate DX:** Built-in board profiles (`riscv64-qemu-virt`) generate `link.ld` automatically (exporting `__stack_top`, `__bss_start`, etc.) and boot straight into QEMU with UART streamed to your terminal via `mantle run`.
 - **Fast pure-Rust compiler:** Zero external crate dependencies, zero-copy lexer, arena-indexed AST/HIR/MIR, and clean textual LLVM IR (`.ll`) compiled with `clang` + `ld.lld`.
 

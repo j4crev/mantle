@@ -19,6 +19,8 @@ pub struct BlockId(pub u32);
 pub struct MirStruct {
     pub name: String,
     pub packed: bool,
+    pub transparent: bool,
+    pub endian: Option<Endianness>,
     pub align: Option<u64>,
     pub tail_pad: u64,
     pub fields: Vec<Ty>,
@@ -537,6 +539,8 @@ pub fn lower(ast: &Ast, checked: &CheckedProgram, interner: &Interner) -> MirPro
             MirStruct {
                 name: unique_name,
                 packed: s.packed,
+                transparent: s.transparent,
+                endian: s.endian,
                 align: s.align,
                 tail_pad: s.tail_pad,
                 fields: s.fields.iter().map(|(_, t)| t.clone()).collect(),
@@ -2385,6 +2389,15 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    fn place_endian(&self, place: &MirPlace) -> Option<Endianness> {
+        for proj in place.projs.iter().rev() {
+            if let MirProj::Field { struct_idx, .. } = proj {
+                return self.checked.structs[*struct_idx].endian;
+            }
+        }
+        None
+    }
+
     /// Copies `src` into `dst` without emitting large aggregate loads/stores (zero stealth memcpy).
     fn lower_copy_place_to_place(&mut self, dst: MirPlace, src: MirPlace, ty: &Ty) {
         match ty {
@@ -2395,9 +2408,11 @@ impl<'a> FnBuilder<'a> {
                 } else {
                     Ty::U64
                 };
+                let endian_compatible = self.place_endian(&dst) == self.place_endian(&src);
                 if !dst.volatile
                     && !src.volatile
                     && let Some(elem_bytes) = narrow_scalar_bytes(elem, word_bytes)
+                    && (elem_bytes == 1 || endian_compatible)
                     && let Some(total_bytes) = len.checked_mul(elem_bytes)
                     && total_bytes >= word_bytes
                 {
@@ -4457,8 +4472,10 @@ impl<'a> FnBuilder<'a> {
                 };
                 // Word-width in-place lowering for aligned non-volatile narrow-scalar arrays
                 // (4x-8x faster than byte loops while emitting zero hidden `memset` calls).
+                let dst_has_endian = self.place_endian(&dst).is_some();
                 if !dst.volatile
                     && let Some(elem_bytes) = narrow_scalar_bytes(&elem, word_bytes)
+                    && (elem_bytes == 1 || !dst_has_endian)
                     && let Some(total_bytes) = len.checked_mul(elem_bytes)
                     && total_bytes >= word_bytes
                 {

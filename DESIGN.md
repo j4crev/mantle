@@ -99,7 +99,7 @@ Source files use the `.mantle` extension.
 | Slices | `[]const T`, `[]T`, `[]volatile T`, `[]const volatile T` | Fat pointer `{ ptr, len: usize }`; bounds-checked indexing/sub-slicing (`@llvm.trap()`) |
 | Arrays | `[T; N]` | Compile-time constant expression length `N >= 1`; bounds-checked indexing, zero-`memset` repeat loops |
 | Pointers | `*const T`, `*T`, `*volatile T`, `*const volatile T` | Raw typed pointers; volatile pointers preserve `volatile` across `&p.field` and satisfy `wait` |
-| Aggregates & Aliases | `struct`, `impl`, `@bitfield(T)`, `@align(N)`, `enum`, `type` | Supports unit integer-backed enums, lightweight tagged enums (`{ tag, payload }`), inherent `impl` methods, in-memory `@bitfield(T)` structs, `size_of`/`align_of`/`offset_of`/`static_assert`, and `type` aliases |
+| Aggregates & Aliases | `struct`, `impl`, `@packed`, `@align(N)`, `@transparent`, `@big_endian`/`@little_endian`, `@bitfield(T)`, `enum`, `type` | C declaration-order structs by default; supports unit integer-backed enums, lightweight tagged enums (`{ tag, payload }`), inherent `impl` methods, zero-cost `@transparent` wrappers, auto-byte-swapped `@big_endian`/`@little_endian` wire structs, in-memory `@bitfield(T)` structs, `size_of`/`align_of`/`offset_of`/`static_assert`, and `type` aliases |
 
 Floating-point types (`f32`/`f64`) require a hardware FPU target profile and are rejected inside `@no_fp` / `@irq` / `@irq_safe` functions (`E0304`) so Mantle never links software-float helpers.
 

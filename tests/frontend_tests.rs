@@ -1550,7 +1550,6 @@ extern static __bss_start: u8;
 extern static __bss_end: u8;
 extern static __stack_top: u8;
 
-@repr(C)
 struct DmaDesc {
     addr: u64,
     len: u32,
@@ -4017,10 +4016,9 @@ fn perf_pass2_embedded_arrays_dead_fn_pruning_ssa_fmt_svd_and_lsp() {
 
     let rv = BoardProfile::riscv64_qemu_virt();
 
-    // 1. Embedded array in aligned `@repr(C)` struct lowers `[0; 64]` at word width (store i64)
+    // 1. Embedded array in aligned struct lowers `[0; 64]` at word width (store i64)
     //    AND copies without a runtime alignment branch; `@packed` struct stays byte-safe!
     let struct_arr_src = r#"
-@repr(C)
 struct Packet {
     hdr: u64,
     payload: [u8; 64],
@@ -4335,5 +4333,253 @@ fn bad(a: u32, b: u64) -> u32 {
     assert!(
         err.items().iter().any(|d| d.code == "E0071"),
         "expected E0071 diagnostic, got: {err:?}"
+    );
+}
+
+#[test]
+fn flat_struct_layout_transparent_and_endian_attrs() {
+    // 1. `@repr(C)` is removed and rejected as an unknown attribute (E0017).
+    check_err_code(
+        r#"
+@repr(C)
+struct Legacy { x: u32 }
+"#,
+        "E0017",
+    );
+
+    // 2. `@transparent` lowers directly to the inner LLVM type with identical ABI and layout.
+    let trans_ir = check_ok(
+        r#"
+@transparent
+struct PhysAddr {
+    raw: u64,
+}
+
+@transparent
+struct PageAddr {
+    addr: PhysAddr,
+}
+
+impl PhysAddr {
+    fn offset(&self, delta: u64) -> PhysAddr {
+        return PhysAddr { raw: self.raw + delta };
+    }
+}
+
+static BASE: PhysAddr = PhysAddr { raw: 0x8000_0000 };
+extern "C" fn c_remap(p: PhysAddr) -> PhysAddr;
+
+static_assert(size_of(PhysAddr) == 8);
+static_assert(align_of(PhysAddr) == 8);
+static_assert(offset_of(PhysAddr, raw) == 0);
+static_assert(size_of(PageAddr) == 8);
+static_assert(align_of(PageAddr) == 8);
+
+fn pass_through(p: PageAddr) -> PhysAddr {
+    let shifted = p.addr.offset(16);
+    let _ = BASE.raw;
+    return c_remap(shifted);
+}
+"#,
+    );
+    assert!(
+        !trans_ir.contains("%struct.PhysAddr") && !trans_ir.contains("%struct.PageAddr"),
+        "@transparent structs must not emit wrapper LLVM struct types:\n{trans_ir}"
+    );
+    assert!(
+        trans_ir.contains("declare dso_local i64 @c_remap(i64)"),
+        "@transparent extern \"C\" ABI must match inner type:\n{trans_ir}"
+    );
+    assert!(
+        trans_ir.contains("define dso_local i64 @pass_through(i64 %arg.0)"),
+        "@transparent fn signature must match inner type:\n{trans_ir}"
+    );
+
+    // 3. `@transparent` validation errors (E0014).
+    check_err_code("@transparent\nstruct Empty {}\n", "E0014");
+    check_err_code("@transparent\nstruct Two { a: u32, b: u32 }\n", "E0014");
+    check_err_code("@transparent\nstruct Zst { u: () }\n", "E0014");
+    check_err_code("@transparent\n@packed\nstruct Bad { a: u32 }\n", "E0014");
+    check_err_code("@transparent\n@align(16)\nstruct Bad { a: u32 }\n", "E0014");
+    check_err_code(
+        "@transparent\n@big_endian\nstruct Bad { a: u32 }\n",
+        "E0014",
+    );
+    check_err_code(
+        "@transparent\n@little_endian\nstruct Bad { a: u32 }\n",
+        "E0014",
+    );
+    check_err_code(
+        "@transparent\n@bitfield(u32)\nstruct Bad { a: bit 0 }\n",
+        "E0014",
+    );
+    check_err_code("@transparent\nfn bad() {}\n", "E0014");
+    check_err_code("@transparent\nstatic X: u32 = 1;\n", "E0014");
+
+    // 4. `@big_endian` / `@little_endian` codegen & valid combinations.
+    let endian_ir = check_ok(
+        r#"
+enum EtherType: u16 {
+    Ipv4 = 0x0800,
+    Arp = 0x0806,
+}
+
+struct MacAddr {
+    bytes: [u8; 6],
+}
+
+@packed
+@big_endian
+struct EthHdr {
+    dst: MacAddr,
+    ethertype: EtherType,
+    len: u16,
+    seq: u32,
+    ts: u64,
+    ports: [u16; 2],
+}
+
+@big_endian
+@bitfield(u16)
+struct TcpFlags {
+    fin: bit 0,
+    syn: bit 1,
+    data_off: bits 12..=15,
+}
+
+@packed
+@little_endian
+struct LeHdr {
+    tag: u8,
+    val: u32,
+}
+
+static DEFAULT_ETH: EthHdr = EthHdr {
+    dst: MacAddr { bytes: [1, 2, 3, 4, 5, 6] },
+    ethertype: EtherType::Ipv4,
+    len: 0x1234,
+    seq: 0x0102_0304,
+    ts: 0x0102_0304_0506_0708,
+    ports: [0x0050, 0x01BB],
+};
+
+static DEFAULT_LE: LeHdr = LeHdr { tag: 9, val: 0x1122_3344 };
+
+static_assert(size_of(EthHdr) == 26);
+static_assert(align_of(EthHdr) == 1);
+
+fn use_be(h: *EthHdr, f: *TcpFlags) -> u64 {
+    // Allowed address-of: whole struct, single-byte fields, byte-only nested struct, byte slices
+    let _whole: *const EthHdr = h;
+    let _mac: *const MacAddr = &h.dst;
+    let _b0: *const u8 = &h.dst.bytes[0];
+    let _sl: []const u8 = h.dst.bytes[0..4];
+
+    h.len += 4;
+    h.ports[0] = 443;
+    f.syn = true;
+    let _ = DEFAULT_ETH.len;
+    let _ = DEFAULT_LE.val;
+    return (h.len as u64) + (h.seq as u64) + h.ts + (h.ethertype as u64) + (f.data_off as u64);
+}
+
+fn use_le(h: *LeHdr) -> u32 {
+    h.val = 0xAABB_CCDD;
+    return h.val;
+}
+"#,
+    );
+    assert!(
+        endian_ir.contains("declare i16 @llvm.bswap.i16(i16)"),
+        "expected i16 bswap decl:\n{endian_ir}"
+    );
+    assert!(
+        endian_ir.contains("declare i32 @llvm.bswap.i32(i32)"),
+        "expected i32 bswap decl:\n{endian_ir}"
+    );
+    assert!(
+        endian_ir.contains("declare i64 @llvm.bswap.i64(i64)"),
+        "expected i64 bswap decl:\n{endian_ir}"
+    );
+    // Static BE initializer must store byte-swapped constants:
+    // 0x0800 -> 0x0008 (8), 0x1234 -> 0x3412 (13330), 0x01020304 -> 0x04030201 (67305985)
+    assert!(
+        endian_ir.contains("i16 8, i16 13330, i32 67305985"),
+        "expected byte-swapped static constants in DEFAULT_ETH:\n{endian_ir}"
+    );
+    // `@little_endian` function on LE target must NOT emit bswap calls
+    let use_le_ir = endian_ir
+        .split("define dso_local i32 @use_le(")
+        .nth(1)
+        .expect("missing use_le");
+    let use_le_ir = use_le_ir.split("\n}\n").next().unwrap_or(use_le_ir);
+    assert!(
+        !use_le_ir.contains("llvm.bswap"),
+        "@little_endian on LE target should not emit bswap:\n{use_le_ir}"
+    );
+
+    // 5. `@big_endian` / `@little_endian` error cases (E0014).
+    check_err_code(
+        "@big_endian\n@little_endian\nstruct Both { x: u32 }\n",
+        "E0014",
+    );
+    check_err_code("@big_endian\nstruct PtrField { p: *const u8 }\n", "E0014");
+    check_err_code("@big_endian\nstruct UsizeField { n: usize }\n", "E0014");
+    check_err_code(
+        "enum Tagged { A, B(u16) }\n@big_endian\nstruct Bad { e: Tagged }\n",
+        "E0014",
+    );
+    check_err_code(
+        "@big_endian\nstruct AtomicField { a: AtomicU32 }\n",
+        "E0014",
+    );
+    check_err_code(
+        "struct Unannotated { x: u16 }\n@big_endian\nstruct Outer { u: Unannotated }\n",
+        "E0014",
+    );
+    check_err_code("@big_endian\nfn bad() {}\n", "E0014");
+    check_err_code("@little_endian\nstatic X: u32 = 1;\n", "E0014");
+
+    // Taking pointer or slice of multi-byte field inside endian struct is forbidden (E0014).
+    check_err_code(
+        r#"
+@big_endian
+struct Hdr { len: u16, ports: [u16; 2] }
+fn bad(h: *Hdr) -> *const u16 { return &h.len; }
+"#,
+        "E0014",
+    );
+    check_err_code(
+        r#"
+@little_endian
+struct Hdr { len: u16, ports: [u16; 2] }
+fn bad(h: *Hdr) -> *u16 { return &mut h.len; }
+"#,
+        "E0014",
+    );
+    check_err_code(
+        r#"
+@big_endian
+struct Hdr { len: u16, ports: [u16; 2] }
+fn bad(h: *Hdr) -> *const u16 { return &h.ports[0]; }
+"#,
+        "E0014",
+    );
+    check_err_code(
+        r#"
+@big_endian
+struct Hdr { len: u16, ports: [u16; 2] }
+fn bad(h: *Hdr) -> []const u16 { return h.ports[0..2]; }
+"#,
+        "E0014",
+    );
+    check_err_code(
+        r#"
+@big_endian
+@bitfield(u16)
+struct Flags { syn: bit 1 }
+fn bad(f: *Flags) -> *const u16 { return &f.raw; }
+"#,
+        "E0014",
     );
 }

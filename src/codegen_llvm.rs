@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::{self, Write};
 use std::path::Path;
 
-use crate::ast::{BinaryOp, RegWidth, UnaryOp};
+use crate::ast::{BinaryOp, Endianness, RegWidth, UnaryOp};
 use crate::diag::{FileMap, Span};
 use crate::mir::*;
 use crate::sema::{
@@ -468,7 +468,11 @@ fn emit_llvm_ir_inner(
     writeln!(out, "target triple = \"{target_triple}\"").unwrap();
     writeln!(out).unwrap();
     writeln!(out, "%Slice = type {{ ptr, {ptr_int} }}").unwrap();
+    let tgt_endian = target_endian(target_triple);
     for st in &program.structs {
+        if st.transparent {
+            continue;
+        }
         let mut fields_str: Vec<Cow<'static, str>> = st
             .fields
             .iter()
@@ -532,7 +536,7 @@ fn emit_llvm_ir_inner(
             continue;
         }
         let init_str = match &st.init {
-            Some(init) => emit_mir_const(init, &st.ty, program, ptr_bits),
+            Some(init) => emit_mir_const(init, &st.ty, program, ptr_bits, tgt_endian, false),
             None => "zeroinitializer".to_owned(),
         };
         let nat_align = ty_align(&st.ty, program, ptr_bits);
@@ -625,6 +629,20 @@ fn emit_llvm_ir_inner(
                         let lt = llvm_ty(ty, program, ptr_bits);
                         let name = overflow_intrinsic_name(*op, ty.is_signed(), &lt);
                         overflow_intrinsics.insert((name, lt.into_owned()));
+                    }
+                    MirStmt::PlaceAssign { place, .. } => {
+                        if let Some(lt) = place_bswap_llvm_ty(place, program, ptr_bits, tgt_endian)
+                        {
+                            extra_intrinsics
+                                .insert(format!("declare {lt} @llvm.bswap.{lt}({lt}) #6"));
+                        }
+                    }
+                    MirStmt::Assign(_, Rvalue::PlaceRead(place)) => {
+                        if let Some(lt) = place_bswap_llvm_ty(place, program, ptr_bits, tgt_endian)
+                        {
+                            extra_intrinsics
+                                .insert(format!("declare {lt} @llvm.bswap.{lt}({lt}) #6"));
+                        }
                     }
                     MirStmt::Assign(_, Rvalue::BitIntrinsic { op, ty, .. }) => {
                         let lt = llvm_ty(ty, program, ptr_bits);
@@ -1239,14 +1257,17 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                     field_idx,
                     ..
                 } => {
-                    let st_name = &self.program.structs[*struct_idx].name;
-                    let next = self.next_tmp();
-                    writeln!(
-                        self.out,
-                        "  {next} = getelementptr inbounds %struct.{st_name}, ptr {cur}, i32 0, i32 {field_idx}"
-                    )
-                    .unwrap();
-                    cur = next;
+                    let st = &self.program.structs[*struct_idx];
+                    if !st.transparent {
+                        let st_name = &st.name;
+                        let next = self.next_tmp();
+                        writeln!(
+                            self.out,
+                            "  {next} = getelementptr inbounds %struct.{st_name}, ptr {cur}, i32 0, i32 {field_idx}"
+                        )
+                        .unwrap();
+                        cur = next;
+                    }
                 }
                 MirProj::ArrayIndex {
                     elem_ty,
@@ -1358,12 +1379,29 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
             }
             MirStmt::PlaceAssign { place, value } => {
                 if !is_zst(&place.ty) {
-                    let val = self.emit_operand(value);
+                    let mut val = self.emit_operand(value);
+                    let tgt_endian = target_endian(self.target_triple);
+                    if let Some(bswap_ty) =
+                        place_bswap_llvm_ty(place, self.program, self.ptr_bits, tgt_endian)
+                    {
+                        let swapped = self.next_tmp();
+                        writeln!(
+                            self.out,
+                            "  {swapped} = call {bswap_ty} @llvm.bswap.{bswap_ty}({bswap_ty} {val})"
+                        )
+                        .unwrap();
+                        val = swapped;
+                    }
                     let ptr = self.emit_place_ptr(place);
                     let vol = if place.volatile { " volatile" } else { "" };
+                    let align = if place_is_packed(place, self.program) {
+                        ", align 1"
+                    } else {
+                        ""
+                    };
                     writeln!(
                         self.out,
-                        "  store{vol} {} {val}, ptr {ptr}",
+                        "  store{vol} {} {val}, ptr {ptr}{align}",
                         llvm_ty(&place.ty, self.program, self.ptr_bits)
                     )
                     .unwrap();
@@ -2199,6 +2237,11 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                 let lt = llvm_ty(&place.ty, self.program, self.ptr_bits);
                 let val = self.next_tmp();
                 let vol = if place.volatile { " volatile" } else { "" };
+                let align = if place_is_packed(place, self.program) {
+                    ", align 1"
+                } else {
+                    ""
+                };
                 let range_md = if !place.volatile
                     && place.projs.is_empty()
                     && let MirPlaceBase::Static(sid) = place.base
@@ -2208,8 +2251,25 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                 } else {
                     String::new()
                 };
-                writeln!(self.out, "  {val} = load{vol} {lt}, ptr {ptr}{range_md}").unwrap();
-                val
+                writeln!(
+                    self.out,
+                    "  {val} = load{vol} {lt}, ptr {ptr}{align}{range_md}"
+                )
+                .unwrap();
+                let tgt_endian = target_endian(self.target_triple);
+                if let Some(bswap_ty) =
+                    place_bswap_llvm_ty(place, self.program, self.ptr_bits, tgt_endian)
+                {
+                    let swapped = self.next_tmp();
+                    writeln!(
+                        self.out,
+                        "  {swapped} = call {bswap_ty} @llvm.bswap.{bswap_ty}({bswap_ty} {val})"
+                    )
+                    .unwrap();
+                    swapped
+                } else {
+                    val
+                }
             }
             Rvalue::AddrOf(place) => self.emit_place_ptr(place),
             Rvalue::AtomicLoad { place, kind } => {
@@ -2398,7 +2458,61 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
     }
 }
 
-fn emit_mir_const(c: &MirConst, ty: &Ty, program: &MirProgram, ptr_bits: u8) -> String {
+fn target_endian(target_triple: &str) -> Endianness {
+    let arch = target_triple.split('-').next().unwrap_or("");
+    if arch.ends_with("eb")
+        || arch.ends_with("be")
+        || arch.starts_with("powerpc")
+        || arch.starts_with("sparc")
+    {
+        Endianness::Big
+    } else {
+        Endianness::Little
+    }
+}
+
+fn place_is_packed(place: &MirPlace, program: &MirProgram) -> bool {
+    place.projs.iter().any(|p| {
+        matches!(
+            p,
+            MirProj::Field { struct_idx, .. } if program.structs[*struct_idx].packed
+        )
+    })
+}
+
+fn place_bswap_llvm_ty(
+    place: &MirPlace,
+    program: &MirProgram,
+    ptr_bits: u8,
+    tgt_endian: Endianness,
+) -> Option<&'static str> {
+    let endian = place.projs.iter().rev().find_map(|p| match p {
+        MirProj::Field { struct_idx, .. } => Some(program.structs[*struct_idx].endian),
+        _ => None,
+    })??;
+    if endian == tgt_endian {
+        return None;
+    }
+    let eff_ty = match &place.ty {
+        Ty::Enum(idx) if !program.enums[*idx].is_tagged => &program.enums[*idx].backing_ty,
+        other => other,
+    };
+    match eff_ty.int_bits_for(ptr_bits) {
+        Some(16) => Some("i16"),
+        Some(32) => Some("i32"),
+        Some(64) => Some("i64"),
+        _ => None,
+    }
+}
+
+fn emit_mir_const(
+    c: &MirConst,
+    ty: &Ty,
+    program: &MirProgram,
+    ptr_bits: u8,
+    tgt_endian: Endianness,
+    swap_endian: bool,
+) -> String {
     let ptr_int = if ptr_bits == 32 { "i32" } else { "i64" };
     match c {
         MirConst::Zero => "zeroinitializer".into(),
@@ -2420,7 +2534,17 @@ fn emit_mir_const(c: &MirConst, ty: &Ty, program: &MirProgram, ptr_bits: u8) -> 
                 } else {
                     (*v as u64) & ((1u64 << bits) - 1)
                 };
-                format!("{masked}")
+                let final_val = if swap_endian {
+                    match bits {
+                        16 => (masked as u16).swap_bytes() as u64,
+                        32 => (masked as u32).swap_bytes() as u64,
+                        64 => masked.swap_bytes(),
+                        _ => masked,
+                    }
+                } else {
+                    masked
+                };
+                format!("{final_val}")
             }
         }
         MirConst::Float(v, cty) => format_llvm_float(*v, cty),
@@ -2436,6 +2560,17 @@ fn emit_mir_const(c: &MirConst, ty: &Ty, program: &MirProgram, ptr_bits: u8) -> 
         }
         MirConst::Struct { struct_idx, fields } => {
             let st = &program.structs[*struct_idx];
+            if st.transparent {
+                return emit_mir_const(
+                    &fields[0],
+                    &st.fields[0],
+                    program,
+                    ptr_bits,
+                    tgt_endian,
+                    false,
+                );
+            }
+            let struct_swap = st.endian.is_some_and(|e| e != tgt_endian);
             let mut items: Vec<String> = fields
                 .iter()
                 .zip(st.fields.iter())
@@ -2443,7 +2578,7 @@ fn emit_mir_const(c: &MirConst, ty: &Ty, program: &MirProgram, ptr_bits: u8) -> 
                     format!(
                         "{} {}",
                         llvm_ty(ft, program, ptr_bits),
-                        emit_mir_const(fc, ft, program, ptr_bits)
+                        emit_mir_const(fc, ft, program, ptr_bits, tgt_endian, struct_swap)
                     )
                 })
                 .collect();
@@ -2460,7 +2595,12 @@ fn emit_mir_const(c: &MirConst, ty: &Ty, program: &MirProgram, ptr_bits: u8) -> 
             let elt = llvm_ty(elem_ty, program, ptr_bits);
             let items: Vec<String> = elems
                 .iter()
-                .map(|e| format!("{elt} {}", emit_mir_const(e, elem_ty, program, ptr_bits)))
+                .map(|e| {
+                    format!(
+                        "{elt} {}",
+                        emit_mir_const(e, elem_ty, program, ptr_bits, tgt_endian, swap_endian)
+                    )
+                })
                 .collect();
             format!("[{}]", items.join(", "))
         }
@@ -2472,7 +2612,7 @@ fn emit_mir_const(c: &MirConst, ty: &Ty, program: &MirProgram, ptr_bits: u8) -> 
             let elt = llvm_ty(elem_ty, program, ptr_bits);
             let one = format!(
                 "{elt} {}",
-                emit_mir_const(value, elem_ty, program, ptr_bits)
+                emit_mir_const(value, elem_ty, program, ptr_bits, tgt_endian, swap_endian)
             );
             let items: Vec<&str> = std::iter::repeat_n(one.as_str(), *len as usize).collect();
             format!("[{}]", items.join(", "))
@@ -2594,7 +2734,14 @@ fn llvm_ty(ty: &Ty, program: &MirProgram, ptr_bits: u8) -> Cow<'static, str> {
             Cow::Owned(format!("[{len} x {}]", llvm_ty(elem, program, ptr_bits)))
         }
         Ty::Ptr { .. } => Cow::Borrowed("ptr"),
-        Ty::Struct(idx) => Cow::Owned(format!("%struct.{}", program.structs[*idx].name)),
+        Ty::Struct(idx) => {
+            let st = &program.structs[*idx];
+            if st.transparent {
+                llvm_ty(&st.fields[0], program, ptr_bits)
+            } else {
+                Cow::Owned(format!("%struct.{}", st.name))
+            }
+        }
         Ty::Enum(idx) => {
             let en = &program.enums[*idx];
             if en.is_tagged {

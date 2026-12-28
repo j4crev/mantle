@@ -1293,14 +1293,12 @@ mmio Power @ 0x0010_0000 {
     finisher: wo u32 @ 0x00,
 }
 
-@repr(C)
 struct DmaDesc {
     addr: u64,
     len: u32,
     flags: u32,
 }
 
-@repr(C)
 struct Packet {
     hdr: u64,
     payload: [u8; 512],

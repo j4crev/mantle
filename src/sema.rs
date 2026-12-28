@@ -329,6 +329,8 @@ pub enum BarrierIntrinsicOp {
 pub struct ResolvedStruct {
     pub name: SymbolId,
     pub packed: bool,
+    pub transparent: bool,
+    pub endian: Option<Endianness>,
     pub align: Option<u64>,
     pub tail_pad: u64,
     pub bitfield_width: Option<RegWidth>,
@@ -1158,12 +1160,18 @@ impl<'a> Checker<'a> {
                         );
                     } else {
                         let idx = self.structs.len();
-                        let packed = s.attrs.iter().any(|a| matches!(a.kind, AttrKind::Packed));
+                        let mut packed = false;
+                        let mut transparent = false;
+                        let mut has_big_endian = false;
+                        let mut has_little_endian = false;
                         let mut forced_align: Option<u64> = None;
                         let mut bitfield_width: Option<RegWidth> = None;
                         for a in &s.attrs {
                             match a.kind {
-                                AttrKind::Packed | AttrKind::ReprC => {}
+                                AttrKind::Packed => packed = true,
+                                AttrKind::Transparent => transparent = true,
+                                AttrKind::BigEndian => has_big_endian = true,
+                                AttrKind::LittleEndian => has_little_endian = true,
                                 AttrKind::Align(al) => {
                                     forced_align =
                                         Some(forced_align.map_or(al, |prev| prev.max(al)));
@@ -1175,11 +1183,25 @@ impl<'a> Checker<'a> {
                                     self.diags.error(
                                         "E0014",
                                         a.span,
-                                        "only '@packed', '@repr(C)', '@align(N)', and '@bitfield(T)' are supported on 'struct' declarations",
+                                        "only '@packed', '@transparent', '@big_endian', '@little_endian', '@align(N)', and '@bitfield(T)' are supported on 'struct' declarations",
                                     );
                                 }
                             }
                         }
+                        if has_big_endian && has_little_endian {
+                            self.diags.error(
+                                "E0014",
+                                s.name_span,
+                                "'@big_endian' and '@little_endian' cannot be combined on the same struct",
+                            );
+                        }
+                        let endian = if has_big_endian {
+                            Some(Endianness::Big)
+                        } else if has_little_endian {
+                            Some(Endianness::Little)
+                        } else {
+                            None
+                        };
                         if packed && forced_align.is_some_and(|a| a > 1) {
                             self.diags.error(
                                 "E0014",
@@ -1187,10 +1209,24 @@ impl<'a> Checker<'a> {
                                 "'@packed' cannot be combined with '@align(N)' where N > 1",
                             );
                         }
+                        if transparent
+                            && (packed
+                                || forced_align.is_some()
+                                || bitfield_width.is_some()
+                                || endian.is_some())
+                        {
+                            self.diags.error(
+                                "E0014",
+                                s.name_span,
+                                "'@transparent' cannot be combined with '@packed', '@align(N)', '@bitfield(T)', '@big_endian', or '@little_endian'",
+                            );
+                        }
                         self.struct_by_mod.insert((m, s.name), idx);
                         self.structs.push(ResolvedStruct {
                             name: s.name,
                             packed,
+                            transparent,
+                            endian,
                             align: forced_align,
                             tail_pad: 0,
                             bitfield_width,
@@ -1324,6 +1360,15 @@ impl<'a> Checker<'a> {
                 let final_align = nat_align.max(forced);
                 let final_size = align_up(offset, final_align);
                 self.structs[idx].tail_pad = final_size.saturating_sub(nat_size);
+            }
+        }
+
+        // Validate `@transparent`, `@big_endian`, and `@little_endian` field invariants
+        // now that all struct fields and enum layouts are resolved.
+        for (item_idx, item) in self.ast.items.iter().enumerate() {
+            let m = self.item_mod(item_idx);
+            if let Item::Struct(s) = item {
+                self.validate_struct_layout_attrs(m, s);
             }
         }
 
@@ -1474,6 +1519,198 @@ impl<'a> Checker<'a> {
         }
         self.structs[idx].fields = fields;
         self.structs[idx].field_index = field_index;
+    }
+
+    fn validate_struct_layout_attrs(&mut self, m: ModuleId, s: &StructDecl) {
+        let Some(&idx) = self.struct_by_mod.get(&(m, s.name)) else {
+            return;
+        };
+        let transparent = self.structs[idx].transparent;
+        let endian = self.structs[idx].endian;
+        let is_bitfield = self.structs[idx].bitfield_width.is_some();
+
+        if transparent {
+            let fields: Vec<Ty> = self.structs[idx]
+                .fields
+                .iter()
+                .map(|(_, t)| t.clone())
+                .collect();
+            if fields.len() != 1 {
+                self.diags.error(
+                    "E0014",
+                    s.name_span,
+                    format!(
+                        "'@transparent' struct '{}' must have exactly 1 field",
+                        self.interner.resolve(s.name)
+                    ),
+                );
+            } else if fields[0] != Ty::Error {
+                let f_span = s.fields.first().map(|f| f.span).unwrap_or(s.name_span);
+                let (sz, _) = self.layout_of(&fields[0], f_span);
+                if sz == 0 {
+                    self.diags.error(
+                        "E0014",
+                        f_span,
+                        format!(
+                            "'@transparent' struct '{}' must wrap a non-zero-sized field",
+                            self.interner.resolve(s.name)
+                        ),
+                    );
+                }
+            }
+        }
+
+        if let Some(endian) = endian
+            && !is_bitfield
+        {
+            let fields: Vec<(SymbolId, Ty)> = self.structs[idx].fields.clone();
+            for (fi, (f_sym, f_ty)) in fields.iter().enumerate() {
+                let f_span = s.fields.get(fi).map(|f| f.span).unwrap_or(s.name_span);
+                self.validate_endian_field_ty(s.name, endian, *f_sym, f_ty, f_span);
+            }
+        }
+    }
+
+    fn validate_endian_field_ty(
+        &mut self,
+        struct_name: SymbolId,
+        endian: Endianness,
+        field_name: SymbolId,
+        ty: &Ty,
+        span: Span,
+    ) {
+        match ty {
+            Ty::U8
+            | Ty::I8
+            | Ty::Bool
+            | Ty::U16
+            | Ty::I16
+            | Ty::U32
+            | Ty::I32
+            | Ty::U64
+            | Ty::I64
+            | Ty::Error => {}
+            Ty::Enum(eidx) => {
+                let en = &self.enums[*eidx];
+                if en.is_tagged
+                    || !matches!(
+                        en.backing_ty,
+                        Ty::U8 | Ty::I8 | Ty::U16 | Ty::I16 | Ty::U32 | Ty::I32 | Ty::U64 | Ty::I64
+                    )
+                {
+                    self.diags.error(
+                        "E0014",
+                        span,
+                        format!(
+                            "field '{}' in '{}' struct '{}' has unsupported enum type '{}' (only fixed-width unit enums are allowed)",
+                            self.interner.resolve(field_name),
+                            endian.attr_name(),
+                            self.interner.resolve(struct_name),
+                            self.interner.resolve(en.name)
+                        ),
+                    );
+                }
+            }
+            Ty::Array { elem, .. } => {
+                self.validate_endian_field_ty(struct_name, endian, field_name, elem, span);
+            }
+            Ty::Struct(sidx) => {
+                if self.structs[*sidx].endian.is_some() {
+                    return;
+                }
+                let mut visiting = HashSet::new();
+                if self.struct_has_unannotated_endian_sensitive_fields(*sidx, &mut visiting) {
+                    let nested_name = self.interner.resolve(self.structs[*sidx].name).to_owned();
+                    self.diags.error(
+                        "E0014",
+                        span,
+                        format!(
+                            "field '{}' in '{}' struct '{}' has unannotated struct type '{}' with multi-byte or non-byte fields (annotate '{}' with '@big_endian' or '@little_endian')",
+                            self.interner.resolve(field_name),
+                            endian.attr_name(),
+                            self.interner.resolve(struct_name),
+                            nested_name,
+                            nested_name
+                        ),
+                    );
+                }
+            }
+            _ => {
+                self.diags.error(
+                    "E0014",
+                    span,
+                    format!(
+                        "field '{}' in '{}' struct '{}' has unsupported type '{}' (only fixed-width integers, 'bool', fixed-width unit enums, arrays, and endian-annotated structs are allowed)",
+                        self.interner.resolve(field_name),
+                        endian.attr_name(),
+                        self.interner.resolve(struct_name),
+                        ty.display()
+                    ),
+                );
+            }
+        }
+    }
+
+    fn struct_has_unannotated_endian_sensitive_fields(
+        &self,
+        sidx: usize,
+        visiting: &mut HashSet<usize>,
+    ) -> bool {
+        if !visiting.insert(sidx) {
+            return false;
+        }
+        let st = &self.structs[sidx];
+        if st.endian.is_some() {
+            return false;
+        }
+        for (_, ft) in &st.fields {
+            if self.ty_is_unannotated_endian_sensitive(ft, visiting) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn ty_is_unannotated_endian_sensitive(&self, ty: &Ty, visiting: &mut HashSet<usize>) -> bool {
+        match ty {
+            Ty::U8 | Ty::I8 | Ty::Bool | Ty::Error => false,
+            Ty::Enum(eidx) => {
+                let en = &self.enums[*eidx];
+                en.is_tagged || !matches!(en.backing_ty, Ty::U8 | Ty::I8)
+            }
+            Ty::Array { elem, .. } => self.ty_is_unannotated_endian_sensitive(elem, visiting),
+            Ty::Struct(sidx) => {
+                self.struct_has_unannotated_endian_sensitive_fields(*sidx, visiting)
+            }
+            _ => true,
+        }
+    }
+
+    fn ty_has_endian_sensitive_bytes(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::U16 | Ty::I16 | Ty::U32 | Ty::I32 | Ty::U64 | Ty::I64 => true,
+            Ty::Enum(eidx) => {
+                let en = &self.enums[*eidx];
+                !en.is_tagged && self.ty_has_endian_sensitive_bytes(&en.backing_ty)
+            }
+            Ty::Array { elem, .. } => self.ty_has_endian_sensitive_bytes(elem),
+            _ => false,
+        }
+    }
+
+    fn place_strips_endian(&self, place: &ResolvedPlace) -> Option<(Endianness, SymbolId)> {
+        for proj in place.projs.iter().rev() {
+            if let PlaceProj::Field { struct_idx, .. } = proj {
+                let st = &self.structs[*struct_idx];
+                if let Some(endian) = st.endian
+                    && self.ty_has_endian_sensitive_bytes(&place.ty)
+                {
+                    return Some((endian, st.name));
+                }
+                return None;
+            }
+        }
+        None
     }
 
     fn collect_enum(&mut self, m: ModuleId, e: &EnumDecl) {
@@ -3002,11 +3239,16 @@ impl<'a> Checker<'a> {
                         meta.section = Some(s.clone());
                     }
                 }
-                AttrKind::Packed | AttrKind::ReprC | AttrKind::Align(_) | AttrKind::Bitfield(_) => {
+                AttrKind::Packed
+                | AttrKind::Transparent
+                | AttrKind::BigEndian
+                | AttrKind::LittleEndian
+                | AttrKind::Align(_)
+                | AttrKind::Bitfield(_) => {
                     self.diags.error(
                         "E0014",
                         attr.span,
-                        "'@packed', '@repr(C)', '@align(N)', and '@bitfield(T)' are not valid on 'fn' declarations",
+                        "'@packed', '@transparent', '@big_endian', '@little_endian', '@align(N)', and '@bitfield(T)' are not valid on 'fn' declarations",
                     );
                 }
             }
@@ -5901,6 +6143,19 @@ impl<'a> Checker<'a> {
                         {
                             self.record_static_write(sid, span);
                         }
+                        if let Some(ref p) = base_place
+                            && let Some((endian, sname)) = self.place_strips_endian(p)
+                        {
+                            self.diags.error(
+                                "E0014",
+                                span,
+                                format!(
+                                    "cannot slice multi-byte array field in '{}' struct '{}'",
+                                    endian.attr_name(),
+                                    self.interner.resolve(sname)
+                                ),
+                            );
+                        }
                         self.expr_res[id.0 as usize] = ExprResolution::Slice {
                             base_place,
                             elem_ty: (*elem).clone(),
@@ -6415,19 +6670,32 @@ impl<'a> Checker<'a> {
                             );
                             Ty::Error
                         } else if let Some(place) = self.resolve_place(*expr, req_mut) {
-                            if let PlaceBase::Static(sid) = place.base {
-                                self.record_static_read(sid, span);
-                                if req_mut {
-                                    self.record_static_write(sid, span);
+                            if let Some((endian, sname)) = self.place_strips_endian(&place) {
+                                self.diags.error(
+                                    "E0014",
+                                    span,
+                                    format!(
+                                        "cannot take pointer to multi-byte field in '{}' struct '{}' (read or write the field by value instead)",
+                                        endian.attr_name(),
+                                        self.interner.resolve(sname)
+                                    ),
+                                );
+                                Ty::Error
+                            } else {
+                                if let PlaceBase::Static(sid) = place.base {
+                                    self.record_static_read(sid, span);
+                                    if req_mut {
+                                        self.record_static_write(sid, span);
+                                    }
                                 }
-                            }
-                            let elem_ty = place.ty.clone();
-                            let volatile = place.volatile;
-                            self.expr_res[id.0 as usize] = ExprResolution::AddrOf(place);
-                            Ty::Ptr {
-                                mutable: req_mut,
-                                volatile,
-                                elem: Box::new(elem_ty),
+                                let elem_ty = place.ty.clone();
+                                let volatile = place.volatile;
+                                self.expr_res[id.0 as usize] = ExprResolution::AddrOf(place);
+                                Ty::Ptr {
+                                    mutable: req_mut,
+                                    volatile,
+                                    elem: Box::new(elem_ty),
+                                }
                             }
                         } else {
                             Ty::Error
