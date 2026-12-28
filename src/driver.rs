@@ -15,6 +15,7 @@ use crate::lexer::{lex, lex_with_offset};
 use crate::mir::{MirProgram, lower};
 use crate::objfmt::{OutputFormat, elf_to_bin, elf_to_ihex};
 use crate::parser::{parse, parse_into};
+use crate::project::resolve_import_path;
 use crate::qemu;
 use crate::sema::check_with_full_options;
 use crate::stack_audit::{ElfAuditReport, audit_elf64};
@@ -57,6 +58,7 @@ pub struct CompileOptions {
     pub build_dir: PathBuf,
     pub linker_script: Option<PathBuf>,
     pub extra_objects: Vec<PathBuf>,
+    pub package_roots: HashMap<String, PathBuf>,
 }
 
 impl Default for CompileOptions {
@@ -72,6 +74,7 @@ impl Default for CompileOptions {
             build_dir: PathBuf::from(".mantle/build"),
             linker_script: None,
             extra_objects: Vec::new(),
+            package_roots: HashMap::new(),
         }
     }
 }
@@ -145,7 +148,8 @@ pub fn check_source(
 }
 
 pub fn check_file(path: &Path, board: &BoardProfile) -> Result<CheckOutput, String> {
-    check_file_inner(path, board, false, false, true)
+    let empty = HashMap::new();
+    check_file_inner(path, board, false, false, true, &empty)
 }
 
 pub fn check_file_with_options(path: &Path, opts: &CompileOptions) -> Result<CheckOutput, String> {
@@ -156,6 +160,7 @@ pub fn check_file_with_options(path: &Path, opts: &CompileOptions) -> Result<Che
         opts.opt == OptLevel::Oz,
         opts.debug_info,
         validate_builtin,
+        &opts.package_roots,
     )
 }
 
@@ -164,7 +169,8 @@ pub fn check_file_with_debug(
     board: &BoardProfile,
     debug_info: bool,
 ) -> Result<CheckOutput, String> {
-    check_file_inner(path, board, false, debug_info, true)
+    let empty = HashMap::new();
+    check_file_inner(path, board, false, debug_info, true, &empty)
 }
 
 /// Runs lex -> parse -> semantic & bare-metal safety checks without lowering MIR or emitting LLVM IR.
@@ -180,6 +186,7 @@ pub fn check_file_frontend_only(path: &Path, opts: &CompileOptions) -> Result<Di
     load_module_recursive(
         path,
         true,
+        &opts.package_roots,
         &mut files,
         &mut interner,
         &mut ast,
@@ -216,6 +223,7 @@ fn check_file_inner(
     opt_for_size: bool,
     debug_info: bool,
     validate_builtin_linker_symbols: bool,
+    package_roots: &HashMap<String, PathBuf>,
 ) -> Result<CheckOutput, String> {
     let mut files = FileMap::new();
     let mut diags = Diagnostics::new();
@@ -226,6 +234,7 @@ fn check_file_inner(
     load_module_recursive(
         path,
         true,
+        package_roots,
         &mut files,
         &mut interner,
         &mut ast,
@@ -274,9 +283,11 @@ fn check_file_inner(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_module_recursive(
     path: &Path,
     is_root: bool,
+    package_roots: &HashMap<String, PathBuf>,
     files: &mut FileMap,
     interner: &mut Interner,
     ast: &mut Ast,
@@ -322,10 +333,18 @@ fn load_module_recursive(
         .collect();
 
     for (alias, rel_path, imp_span) in imports {
-        let target = dir.join(&rel_path);
+        let target = resolve_import_path(dir, &rel_path, package_roots);
         if target.is_file() {
-            let target_id =
-                load_module_recursive(&target, false, files, interner, ast, diags, loaded)?;
+            let target_id = load_module_recursive(
+                &target,
+                false,
+                package_roots,
+                files,
+                interner,
+                ast,
+                diags,
+                loaded,
+            )?;
             ast.module_imports[mod_id.0 as usize].push(ModuleImport {
                 alias: alias.map(|(s, _)| s),
                 alias_span: alias.map(|(_, sp)| sp),
@@ -583,6 +602,7 @@ pub fn test_file_filtered(
     load_module_recursive(
         path,
         true,
+        &opts.package_roots,
         &mut files,
         &mut interner,
         &mut ast,

@@ -89,7 +89,7 @@ Deliver a millisecond-booting `x86_64` unikernel target (QEMU + Firecracker) and
   - Auto-generate 256-entry IDT + `iretq` context-save trampolines for `@irq(vector = ...)` with accurate `irq_hw_frame_bytes` accounting in `.stack_sizes`.
   - Support headless `mantle run` and `mantle test` on `x86_64-pvh` (COM1 serial output, `isa-debug-exit` clean shutdown, fault recovery for `@test(should_trap)`).
   - Add reference `examples/hello_unikernel.mantle` demonstrating verified millisecond boot.
-- [ ] **Lightweight packages in `mantle.toml`**
+- [x] **Lightweight packages in `mantle.toml`**
   - Add minimal `[dependencies]` support for local `path` and pinned `git` packages with deterministic resolution and a simple lockfile (preserving Mantle's zero-external-crate pure-Rust compiler).
   - Support package-scoped imports honoring `export` visibility boundaries across `mantle check`, `mantle build`, `mantle test`, `mantle fmt`, and `mantle lsp`.
 - [ ] **Zero-bloat `core` & reference driver library**

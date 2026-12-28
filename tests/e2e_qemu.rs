@@ -4653,3 +4653,133 @@ fn test_overflow_traps() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_phase4_packages_path_git_lockfile_and_export_visibility() {
+    use std::process::Command;
+
+    let dir = temp_build_dir("phase4_packages");
+    let pkg_math = dir.join("mathpkg");
+    fs::create_dir_all(pkg_math.join("src")).unwrap();
+    fs::write(
+        pkg_math.join("src/ops.mantle"),
+        r#"fn secret() -> u32 { return 7; }
+export fn add_secret(x: u32) -> u32 { return x +% secret(); }
+"#,
+    )
+    .unwrap();
+
+    // Create a local pinned git repository dependency
+    let git_repo = dir.join("gitpkg");
+    fs::create_dir_all(&git_repo).unwrap();
+    fs::write(
+        git_repo.join("util.mantle"),
+        "export fn triple(x: u32) -> u32 { return x *% 3; }\n",
+    )
+    .unwrap();
+    assert!(
+        Command::new("git")
+            .current_dir(&git_repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&git_repo)
+            .args(["config", "user.email", "test@example.com"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&git_repo)
+            .args(["config", "user.name", "Test"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&git_repo)
+            .args(["add", "."])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&git_repo)
+            .args(["commit", "-q", "-m", "init"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let rev_out = Command::new("git")
+        .current_dir(&git_repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let rev = String::from_utf8_lossy(&rev_out.stdout).trim().to_owned();
+
+    let app = dir.join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("mantle.toml"),
+        format!(
+            r#"[package]
+name = "pkg_app"
+entry = "src/main.mantle"
+
+[target]
+board = "riscv64-qemu-virt"
+
+[dependencies]
+math = {{ path = "../mathpkg" }}
+util = {{ git = "{}", rev = "{rev}" }}
+"#,
+            git_repo.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/main.mantle"),
+        r#"import ops from "math/ops.mantle";
+import util from "util/util.mantle";
+
+@test
+fn test_package_imports() {
+    let v: u32 = ops.add_secret(5);
+    assert_eq(v, 12);
+    assert_eq(util.triple(v), 36);
+}
+"#,
+    )
+    .unwrap();
+
+    let manifest = mantle::project::load_manifest(&app.join("mantle.toml"))
+        .expect("manifest with path + pinned git deps should load");
+    let lock_txt = fs::read_to_string(app.join("mantle.lock")).expect("mantle.lock generated");
+    assert!(lock_txt.contains("name = \"math\"") && lock_txt.contains(&rev));
+
+    let opts = manifest.to_compile_options();
+    let report =
+        mantle::driver::test_file(&manifest.entry, &opts).expect("package import QEMU test failed");
+    assert_eq!(report.passed, 1, "stdout:\n{}", report.raw_stdout);
+    assert_eq!(report.failed, 0, "stdout:\n{}", report.raw_stdout);
+
+    // Private item in package must remain inaccessible (`E0085`)
+    let bad_src = app.join("src/bad.mantle");
+    fs::write(
+        &bad_src,
+        "import ops from \"math/ops.mantle\";\nfn bad() -> u32 { return ops.secret(); }\n",
+    )
+    .unwrap();
+    let err = mantle::driver::check_file_with_options(&bad_src, &opts)
+        .expect_err("private package fn must fail with E0085");
+    assert!(err.contains("E0085"), "expected E0085, got:\n{err}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

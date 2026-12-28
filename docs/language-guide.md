@@ -454,6 +454,12 @@ format = "elf"              # "elf" | "bin" | "hex"
 # extra_objects = ["vendor/startup.o"]
 # libs = ["vendor/libdsp.a"]
 
+[dependencies]
+# Local path or pinned-rev git packages (writes deterministic `mantle.lock`):
+# core = { path = "../core" }
+# drv = { git = "https://example.com/drv.git", rev = "0123456789abcdef" }
+# Import with package prefix (honoring `export` visibility): `import ring from "core/ring.mantle";`
+
 [memory]
 # flash = { origin = 0x0800_0000, length = "512K" }
 ram = { origin = 0x8000_0000, length = "128M" }

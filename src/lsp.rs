@@ -9,7 +9,7 @@ use crate::intern::Interner;
 use crate::layout::BoardProfile;
 use crate::lexer::{TokenKind, lex_with_offset};
 use crate::parser::parse_into;
-use crate::project::load_manifest;
+use crate::project::{load_manifest, resolve_import_path};
 use crate::sema::{CheckedProgram, Ty, check_with_full_options};
 use crate::stack_audit::read_elf_frame_sizes;
 
@@ -535,8 +535,16 @@ impl LspServer {
         None
     }
 
-    /// Walks up ancestor directories from `path` looking for `mantle.toml` to auto-detect board & project root.
-    fn detect_project_board(&self, path: &Path) -> (BoardProfile, Option<PathBuf>, bool) {
+    /// Walks up ancestor directories from `path` looking for `mantle.toml` to auto-detect board, project root, & package roots.
+    fn detect_project_board(
+        &self,
+        path: &Path,
+    ) -> (
+        BoardProfile,
+        Option<PathBuf>,
+        bool,
+        HashMap<String, PathBuf>,
+    ) {
         let mut cur = path.parent();
         while let Some(dir) = cur {
             let candidate = dir.join("mantle.toml");
@@ -544,11 +552,11 @@ impl LspServer {
                 && let Ok(m) = load_manifest(&candidate)
             {
                 let custom_ld = m.linker_script.is_some() || !m.extra_objects.is_empty();
-                return (m.board, Some(m.root_dir), custom_ld);
+                return (m.board, Some(m.root_dir), custom_ld, m.package_roots);
             }
             cur = dir.parent();
         }
-        (self.board.clone(), None, false)
+        (self.board.clone(), None, false, HashMap::new())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -557,6 +565,7 @@ impl LspServer {
         cur_path: &Path,
         cur_mod: ModuleId,
         prev_items: usize,
+        package_roots: &HashMap<String, PathBuf>,
         files: &mut FileMap,
         interner: &mut Interner,
         ast: &mut Ast,
@@ -575,7 +584,7 @@ impl LspServer {
             })
             .collect();
         for (alias, rel_path) in imports {
-            let target = dir.join(&rel_path);
+            let target = resolve_import_path(dir, &rel_path, package_roots);
             let Some((target_uri, mod_src)) = self.read_doc_or_disk(&target) else {
                 continue;
             };
@@ -595,7 +604,15 @@ impl LspServer {
                 let child_prev = ast.items.len();
                 parse_into(&mod_src, base, mid, &mtoks, interner, ast, diags);
                 self.load_imports_recursive(
-                    &target, mid, child_prev, files, interner, ast, diags, loaded,
+                    &target,
+                    mid,
+                    child_prev,
+                    package_roots,
+                    files,
+                    interner,
+                    ast,
+                    diags,
+                    loaded,
                 );
                 mid
             };
@@ -616,9 +633,9 @@ impl LspServer {
         let mut loaded: HashMap<PathBuf, ModuleId> = HashMap::new();
 
         let path = uri_to_path(uri);
-        let (active_board, project_root, uses_custom_ld) = match &path {
+        let (active_board, project_root, uses_custom_ld, package_roots) = match &path {
             Some(p) => self.detect_project_board(p),
-            None => (self.board.clone(), None, false),
+            None => (self.board.clone(), None, false, HashMap::new()),
         };
 
         let root_base = files.add_file(uri.to_owned(), src.clone());
@@ -641,6 +658,7 @@ impl LspServer {
                 p,
                 ModuleId(0),
                 0,
+                &package_roots,
                 &mut files,
                 &mut interner,
                 &mut ast,

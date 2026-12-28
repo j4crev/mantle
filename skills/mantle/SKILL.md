@@ -72,6 +72,10 @@ opt = "2"
 [memory]
 ram = { origin = 0x8000_0000, length = "128M" }
 stack = "64K"
+
+[dependencies]
+# core = { path = "../core" }                                # local path package
+# drv  = { git = "https://example.com/drv.git", rev = ".." } # pinned git commit (generates mantle.lock)
 ```
 
 ```rust
