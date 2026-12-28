@@ -4232,3 +4232,56 @@ fn test_try_result_option_and_defer_cleanup() {
     assert_eq!(report.failed, 0, "stdout:\n{}", report.raw_stdout);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_phase2_atomic_orderings_cpu_relax_and_cache_in_qemu() {
+    let dir = temp_build_dir("phase2_atomics_cache");
+    let src = dir.join("sync_test.mantle");
+    fs::write(
+        &src,
+        r#"static LOCK: AtomicBool = false;
+static COUNTER: AtomicU32 = 0;
+static mut DMA_BUF: [u8; 128] = [0; 128];
+
+fn acquire() {
+    while !LOCK.cas(false, true, Order::Acquire, Order::Relaxed) {
+        cpu_relax();
+    }
+}
+
+fn release() {
+    LOCK.store(false, Order::Release);
+}
+
+@test
+fn test_spinlock_orderings_and_cache_intrinsics() {
+    acquire();
+    let prev: u32 = COUNTER.add(5, Order::Relaxed);
+    assert_eq(prev, 0);
+    assert_eq(COUNTER.load(Order::SeqCst), 5);
+    release();
+
+    let addr: usize = (&DMA_BUF[0] as *const u8) as usize;
+    DMA_BUF[0] = 0xAB;
+    dcache_clean(addr, 128);
+    dcache_invalidate(addr, 128);
+    dcache_clean_invalidate(addr, 128);
+    icache_invalidate(addr, 64);
+    assert_eq(DMA_BUF[0], 0xAB);
+}
+"#,
+    )
+    .unwrap();
+
+    let opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("build"),
+        ..CompileOptions::default()
+    };
+    let report =
+        mantle::driver::test_file(&src, &opts).expect("Phase 2 atomics/cache QEMU tests failed");
+    assert_eq!(report.passed, 1, "stdout:\n{}", report.raw_stdout);
+    assert_eq!(report.failed, 0, "stdout:\n{}", report.raw_stdout);
+    let _ = fs::remove_dir_all(&dir);
+}

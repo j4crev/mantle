@@ -4980,3 +4980,61 @@ fn outer() -> Option<u32> {
         "E0057",
     );
 }
+
+#[test]
+fn phase2_atomic_orderings_cpu_relax_and_cache_intrinsics() {
+    let src = r#"
+static CNT: AtomicU32 = 0;
+
+fn spin_and_sync(addr: usize, len: usize) -> u32 {
+    let v: u32 = CNT.load(Order::Relaxed);
+    CNT.store(v +% 1, Order::SeqCst);
+    let _ = CNT.add(1, Order::Relaxed);
+    let _ = CNT.swap(2, Order::AcqRel);
+    let _ = CNT.cas(2, 3, Order::SeqCst, Order::Relaxed);
+    cpu_relax();
+    dcache_clean(addr, len);
+    dcache_invalidate(addr, len);
+    dcache_clean_invalidate(addr, len);
+    icache_invalidate(addr, len);
+    return CNT.load(Order::Acquire);
+}
+"#;
+    let rv_ir = check_ok(src);
+    assert!(rv_ir.contains("load atomic i32, ptr @CNT monotonic"));
+    assert!(rv_ir.contains("store atomic i32") && rv_ir.contains("seq_cst"));
+    assert!(rv_ir.contains("atomicrmw add ptr @CNT, i32 1 monotonic"));
+    assert!(rv_ir.contains("atomicrmw xchg ptr @CNT, i32 2 acq_rel"));
+    assert!(rv_ir.contains("cmpxchg ptr @CNT, i32 2, i32 3 seq_cst monotonic"));
+    assert!(rv_ir.contains(".insn i 0x0f, 0, x0, x0, 0x010"));
+    assert!(rv_ir.contains("fence.i"));
+
+    let a64_ir = check_source("test.mantle", src, &BoardProfile::aarch64_qemu_virt())
+        .expect("aarch64 cache/relax check failed")
+        .llvm_ir;
+    assert!(a64_ir.contains("yield"));
+    assert!(a64_ir.contains("dc cvac"));
+    assert!(a64_ir.contains("dc ivac"));
+    assert!(a64_ir.contains("dc civac"));
+    assert!(a64_ir.contains("ic ivau"));
+
+    let x64_ir = check_source("test.mantle", src, &BoardProfile::x86_64_freestanding())
+        .expect("x86_64 cache/relax check failed")
+        .llvm_ir;
+    assert!(x64_ir.contains("pause"));
+    assert!(x64_ir.contains("clflush"));
+
+    // Invalid atomic orderings rejected with E0607
+    check_err_code(
+        "static A: AtomicU32 = 0;\nfn f() -> u32 { return A.load(Order::Release); }\n",
+        "E0607",
+    );
+    check_err_code(
+        "static A: AtomicU32 = 0;\nfn f() { A.store(1, Order::Acquire); }\n",
+        "E0607",
+    );
+    check_err_code(
+        "static A: AtomicU32 = 0;\nfn f() -> bool { return A.cas(0, 1, Order::AcqRel, Order::Release); }\n",
+        "E0607",
+    );
+}

@@ -4,10 +4,10 @@ use crate::ast::*;
 use crate::diag::Span;
 use crate::intern::{Interner, SymbolId};
 use crate::sema::{
-    AssignTarget, AtomicKind, AtomicMethod, BarrierIntrinsicOp, BitIntrinsicOp, CheckedProgram,
-    ConstValue, ExprResolution, FnEffects, MaybeUninitMethod, MmioBase, MmioLocation, PlaceBase,
-    PlaceProj, ResolvedAsmOperand, ResolvedMatch, ResolvedPattern, ResolvedPlace, RotIntrinsicOp,
-    Ty,
+    AssignTarget, AtomicKind, AtomicMethod, AtomicOrder, BarrierIntrinsicOp, BitIntrinsicOp,
+    CacheIntrinsicOp, CheckedProgram, ConstValue, ExprResolution, FnEffects, MaybeUninitMethod,
+    MmioBase, MmioLocation, PlaceBase, PlaceProj, ResolvedAsmOperand, ResolvedMatch,
+    ResolvedPattern, ResolvedPlace, RotIntrinsicOp, Ty,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -317,18 +317,22 @@ pub enum Rvalue {
     AtomicLoad {
         place: MirPlace,
         kind: AtomicKind,
+        order: AtomicOrder,
     },
     AtomicRmw {
         place: MirPlace,
         kind: AtomicKind,
         op: AtomicMethod,
         value: Operand,
+        order: AtomicOrder,
     },
     AtomicCas {
         place: MirPlace,
         kind: AtomicKind,
         expected: Operand,
         new: Operand,
+        order: AtomicOrder,
+        fail_order: AtomicOrder,
     },
     Call {
         callee: String,
@@ -384,10 +388,16 @@ pub enum MirStmt {
         saved: LocalId,
     },
     Barrier(BarrierIntrinsicOp),
+    CacheOp {
+        op: CacheIntrinsicOp,
+        addr: Operand,
+        len: Operand,
+    },
     AtomicStore {
         place: MirPlace,
         kind: AtomicKind,
         value: Operand,
+        order: AtomicOrder,
     },
     Asm(MirAsm),
     CallVoid {
@@ -1428,6 +1438,7 @@ impl<'a> FnBuilder<'a> {
                         | ExprResolution::BitIntrinsic(_)
                         | ExprResolution::RotIntrinsic(_)
                         | ExprResolution::Barrier(_)
+                        | ExprResolution::CacheOp(_)
                         | ExprResolution::ImplMethodCall { .. }
                         | ExprResolution::TaggedEnumInit { .. }
                         | ExprResolution::MaybeUninitMethod { .. }
@@ -2281,6 +2292,7 @@ impl<'a> FnBuilder<'a> {
             | ExprResolution::BitIntrinsic(_)
             | ExprResolution::RotIntrinsic(_)
             | ExprResolution::Barrier(_)
+            | ExprResolution::CacheOp(_)
             | ExprResolution::ImplMethodCall { .. }
             | ExprResolution::MaybeUninitUninit(_)
             | ExprResolution::MaybeUninitZeroed(_)
@@ -3727,6 +3739,16 @@ impl<'a> FnBuilder<'a> {
                 self.push_stmt(MirStmt::Barrier(op));
                 return Operand::IntConst(0, Ty::Unit);
             }
+            ExprResolution::CacheOp(op) => {
+                let args: Vec<ExprId> = match &self.ast.expr(id).kind {
+                    ExprKind::Call { args, .. } => args.clone(),
+                    _ => Vec::new(),
+                };
+                let addr = self.lower_expr(args[0]);
+                let len = self.lower_expr(args[1]);
+                self.push_stmt(MirStmt::CacheOp { op, addr, len });
+                return Operand::IntConst(0, Ty::Unit);
+            }
             ExprResolution::Assert => {
                 let span = self.ast.expr(id).span;
                 if let ExprKind::Call { args, .. } = &self.ast.expr(id).kind {
@@ -3781,6 +3803,8 @@ impl<'a> FnBuilder<'a> {
                 place,
                 kind,
                 method,
+                order,
+                fail_order,
             } => {
                 let args: Vec<ExprId> = match &self.ast.expr(id).kind {
                     ExprKind::NsCall { args, .. } | ExprKind::MethodCall { args, .. } => {
@@ -3794,7 +3818,11 @@ impl<'a> FnBuilder<'a> {
                         let lid = self.alloc_local(ty.clone());
                         self.push_stmt(MirStmt::Assign(
                             lid,
-                            Rvalue::AtomicLoad { place: mp, kind },
+                            Rvalue::AtomicLoad {
+                                place: mp,
+                                kind,
+                                order,
+                            },
                         ));
                         return Operand::Local(lid, ty);
                     }
@@ -3804,6 +3832,7 @@ impl<'a> FnBuilder<'a> {
                             place: mp,
                             kind,
                             value: v,
+                            order,
                         });
                         return Operand::IntConst(0, Ty::Unit);
                     }
@@ -3821,6 +3850,7 @@ impl<'a> FnBuilder<'a> {
                                 kind,
                                 op: method,
                                 value: v,
+                                order,
                             },
                         ));
                         return Operand::Local(lid, ty);
@@ -3836,6 +3866,8 @@ impl<'a> FnBuilder<'a> {
                                 kind,
                                 expected: exp,
                                 new: new_v,
+                                order,
+                                fail_order,
                             },
                         ));
                         return Operand::Local(lid, Ty::Bool);

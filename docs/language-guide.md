@@ -154,12 +154,12 @@ static TICKS: AtomicU64 = 0;
 static RX_READY: AtomicBool = false;
 ```
 
-Methods:
-- `.load() -> T` (`acquire` load; automatically counts as volatile for `wait`)
-- `.store(val: T)` (`release` store)
-- `.swap(val: T) -> T` (`acq_rel` atomic exchange, returns previous value)
-- `.cas(expected: T, new: T) -> bool` (`acq_rel`/`acquire` compare-and-swap, returns `true` on swap)
-- `.add(val: T) -> T`, `.sub(val: T) -> T`, `.or(val: T) -> T`, `.and(val: T) -> T` (`acq_rel` atomic RMW on integer atomics, returns previous value)
+Methods (all accept optional trailing `Order::Relaxed` / `Order::Acquire` / `Order::Release` / `Order::AcqRel` / `Order::SeqCst` arguments; invalid orderings fail at compile time with `E0607`):
+- `.load([order]) -> T` (default `Order::Acquire`; automatically counts as volatile for `wait`)
+- `.store(val: T[, order])` (default `Order::Release`)
+- `.swap(val: T[, order]) -> T` (default `Order::AcqRel`; atomic exchange, returns previous value)
+- `.cas(expected: T, new: T[, success[, failure]]) -> bool` (default `Order::AcqRel`/`Order::Acquire`; compare-and-swap, returns `true` on swap)
+- `.add(val: T[, order]) -> T`, `.sub(val: T[, order]) -> T`, `.or(val: T[, order]) -> T`, `.and(val: T[, order]) -> T` (default `Order::AcqRel`; atomic RMW on integer atomics, returns previous value)
 
 `AtomicU64` is rejected at compile time on 32-bit targets (`arm-cortex-m4`, `E0605`) to guarantee zero hidden runtime libcalls.
 
@@ -266,7 +266,7 @@ fn tx_packet(u: Uart, data: []const u8) {
 ### Hardware Bit & Barrier Intrinsics
 Built-in zero-overhead intrinsics emit single target instructions / LLVM intrinsics (never runtime libcalls):
 - **Bit manipulation (any integer width; `bswap` requires >= 16 bits):** `clz(x)`, `ctz(x)`, `popcnt(x)`, `bswap(x)`, `bitrev(x)`, `rotl(x, k)`, `rotr(x, k)`.
-- **Memory & instruction barriers:** `fence()`, `dmb()`, `dsb()`, `isb()`.
+- **Memory, spin-wait, & cache-maintenance intrinsics:** `fence()`, `dmb()`, `dsb()`, `isb()`, `cpu_relax()` (target spin-wait hint: `pause` on x86_64/RISC-V, `yield` on ARM/AArch64), and DMA/JIT cache maintenance `dcache_clean(addr: usize, len: usize)`, `dcache_invalidate(addr, len)`, `dcache_clean_invalidate(addr, len)`, `icache_invalidate(addr, len)`.
 
 ### C / Assembly FFI (`extern fn`)
 Declare external freestanding C or assembly routines with `extern fn` or `extern "C" fn` (always unmangled):

@@ -1583,6 +1583,11 @@ fn compute_completions(doc: &AnalyzedDoc, src: &str, byte_off: usize) -> Vec<Jso
         "dmb",
         "dsb",
         "isb",
+        "cpu_relax",
+        "dcache_clean",
+        "dcache_invalidate",
+        "dcache_clean_invalidate",
+        "icache_invalidate",
         "assert",
         "assert_eq",
     ] {

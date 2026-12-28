@@ -35,7 +35,7 @@ Unlock zero-cost reusable data structures, safe encapsulated wrappers (`Ring<T, 
 
 Bridge from single-core MCUs to multi-core SoCs, DPUs, and non-coherent DMA hardware with explicit memory orderings, pragmatic SMP semantics, real `@no_alloc` enforcement, and declarative multi-region memory maps.
 
-- [ ] **Explicit atomic memory orderings & `cpu_relax()` intrinsic**
+- [x] **Explicit atomic memory orderings & `cpu_relax()` intrinsic**
   - Support explicit memory orderings (`Relaxed`, `Acquire`, `Release`, `AcqRel`, `SeqCst`) on `Atomic*` operations while preserving safe defaults (`Acquire` load, `Release` store, `AcqRel` RMW/CAS).
   - Reject invalid orderings at compile time (e.g. `Release`/`AcqRel` on loads, `Acquire`/`AcqRel` on stores) and lower directly to exact LLVM atomic orderings with zero runtime libcalls.
   - Add portable `cpu_relax()` intrinsic lowering to target spin-wait hints (`pause` on x86_64 and RISC-V `zihintpause`, `yield` on ARM/AArch64) for spinlocks and polling loops.
@@ -50,7 +50,7 @@ Bridge from single-core MCUs to multi-core SoCs, DPUs, and non-coherent DMA hard
   - Extend `[memory]` in `mantle.toml` (`src/project.rs`, `src/layout.rs`) beyond fixed `flash`/`ram` to support arbitrary named regions (e.g. `tcm`, `dma`, `sram`, `bar`) with `origin`, `length`, permissions, and optional `noload` / section routing.
   - Auto-generate `MEMORY {}` / `SECTIONS {}` rules and `__<region>_start` / `__<region>_end` linker symbols (validated against `extern symbol` `W0003`).
   - Report per-region usage and linker overflow checks in `mantle size` (human-readable and `--json`).
-- [ ] **Hardware cache-maintenance intrinsics**
+- [x] **Hardware cache-maintenance intrinsics**
   - Add built-in DMA/JIT cache intrinsics (`dcache_clean`, `dcache_invalidate`, `dcache_clean_invalidate`, `icache_invalidate`).
   - Lower cleanly per target (`dc cvac`/`ivac`/`civac` + `ic ivau` on AArch64, `cbo.clean`/`inval`/`flush` + `fence.i` on RISC-V, `clflush`/`clflushopt` on x86_64, explicit no-op on hardware-coherent targets) with zero hidden runtime calls.
 

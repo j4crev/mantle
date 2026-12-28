@@ -54,6 +54,27 @@ pub enum AtomicMethod {
     And,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtomicOrder {
+    Relaxed,
+    Acquire,
+    Release,
+    AcqRel,
+    SeqCst,
+}
+
+impl AtomicOrder {
+    pub fn llvm_str(self) -> &'static str {
+        match self {
+            AtomicOrder::Relaxed => "monotonic",
+            AtomicOrder::Acquire => "acquire",
+            AtomicOrder::Release => "release",
+            AtomicOrder::AcqRel => "acq_rel",
+            AtomicOrder::SeqCst => "seq_cst",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Ty {
     U8,
@@ -331,6 +352,15 @@ pub enum BarrierIntrinsicOp {
     Dmb,
     Dsb,
     Isb,
+    CpuRelax,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheIntrinsicOp {
+    DcacheClean,
+    DcacheInvalidate,
+    DcacheCleanInvalidate,
+    IcacheInvalidate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -631,6 +661,7 @@ pub enum ExprResolution {
     BitIntrinsic(BitIntrinsicOp),
     RotIntrinsic(RotIntrinsicOp),
     Barrier(BarrierIntrinsicOp),
+    CacheOp(CacheIntrinsicOp),
     AddrOf(ResolvedPlace),
     Slice {
         base_place: Option<ResolvedPlace>,
@@ -643,6 +674,8 @@ pub enum ExprResolution {
         place: ResolvedPlace,
         kind: AtomicKind,
         method: AtomicMethod,
+        order: AtomicOrder,
+        fail_order: AtomicOrder,
     },
     Assert,
     AssertEq,
@@ -9381,12 +9414,13 @@ impl<'a> Checker<'a> {
                         self.expr_types[id.0 as usize] = resolved.clone();
                         return resolved;
                     }
-                    // Built-in memory barriers (`fence`, `dmb`, `dsb`, `isb`)
+                    // Built-in memory barriers & CPU relax (`fence`, `dmb`, `dsb`, `isb`, `cpu_relax`)
                     let barrier_op = match cname {
                         "fence" => Some(BarrierIntrinsicOp::Fence),
                         "dmb" => Some(BarrierIntrinsicOp::Dmb),
                         "dsb" => Some(BarrierIntrinsicOp::Dsb),
                         "isb" => Some(BarrierIntrinsicOp::Isb),
+                        "cpu_relax" => Some(BarrierIntrinsicOp::CpuRelax),
                         _ => None,
                     };
                     if let Some(bar) = barrier_op {
@@ -9402,6 +9436,37 @@ impl<'a> Checker<'a> {
                             return Ty::Error;
                         }
                         self.expr_res[id.0 as usize] = ExprResolution::Barrier(bar);
+                        self.expr_types[id.0 as usize] = Ty::Unit;
+                        return Ty::Unit;
+                    }
+                    // Built-in hardware cache-maintenance intrinsics (`dcache_*`, `icache_invalidate`)
+                    let cache_op = match cname {
+                        "dcache_clean" => Some(CacheIntrinsicOp::DcacheClean),
+                        "dcache_invalidate" => Some(CacheIntrinsicOp::DcacheInvalidate),
+                        "dcache_clean_invalidate" => Some(CacheIntrinsicOp::DcacheCleanInvalidate),
+                        "icache_invalidate" => Some(CacheIntrinsicOp::IcacheInvalidate),
+                        _ => None,
+                    };
+                    if let Some(cop) = cache_op {
+                        if args.len() != 2 {
+                            self.diags.error(
+                                "E0066",
+                                span,
+                                format!(
+                                    "'{cname}' expects 2 arguments (addr: usize, len: usize), found {}",
+                                    args.len()
+                                ),
+                            );
+                            for a in args {
+                                self.check_expr(*a, None);
+                            }
+                            return Ty::Error;
+                        }
+                        let a0 = self.check_expr(args[0], Some(&Ty::Usize));
+                        let a1 = self.check_expr(args[1], Some(&Ty::Usize));
+                        self.expect_assignable(&Ty::Usize, &a0, self.ast.expr(args[0]).span);
+                        self.expect_assignable(&Ty::Usize, &a1, self.ast.expr(args[1]).span);
+                        self.expr_res[id.0 as usize] = ExprResolution::CacheOp(cop);
                         self.expr_types[id.0 as usize] = Ty::Unit;
                         return Ty::Unit;
                     }
@@ -12104,31 +12169,148 @@ impl<'a> Checker<'a> {
         }
 
         let inner = kind.inner_ty();
-        let expected_argc = match method {
-            AtomicMethod::Load => 0,
+        let (val_argc, max_argc) = match method {
+            AtomicMethod::Load => (0usize, 1usize),
             AtomicMethod::Store
             | AtomicMethod::Swap
             | AtomicMethod::Add
             | AtomicMethod::Sub
             | AtomicMethod::Or
-            | AtomicMethod::And => 1,
-            AtomicMethod::Cas => 2,
+            | AtomicMethod::And => (1usize, 2usize),
+            AtomicMethod::Cas => (2usize, 4usize),
         };
-        if args.len() != expected_argc {
+        if args.len() < val_argc || args.len() > max_argc {
             self.diags.error(
                 "E0066",
                 span,
                 format!(
-                    "atomic method '{}.{mname}' expects {expected_argc} argument(s), found {}",
+                    "atomic method '{}.{mname}' expects {val_argc}..={max_argc} argument(s), found {}",
                     kind.display(),
                     args.len()
                 ),
             );
         }
-        for &a in args {
+        for &a in args.iter().take(val_argc) {
             let aty = self.check_expr(a, Some(&inner));
             self.expect_assignable(&inner, &aty, self.ast.expr(a).span);
         }
+
+        // Parse optional explicit memory ordering argument(s): `Order::Relaxed | Acquire | Release | AcqRel | SeqCst`
+        let parse_order = |this: &mut Self, expr_id: ExprId| -> Option<AtomicOrder> {
+            let node = this.ast.expr(expr_id);
+            if let ExprKind::Path {
+                ns: None,
+                base,
+                base_generic_args,
+                member,
+                ..
+            } = &node.kind
+                && base_generic_args.is_empty()
+                && this.interner.resolve(*base) == "Order"
+            {
+                return match this.interner.resolve(*member) {
+                    "Relaxed" => Some(AtomicOrder::Relaxed),
+                    "Acquire" => Some(AtomicOrder::Acquire),
+                    "Release" => Some(AtomicOrder::Release),
+                    "AcqRel" => Some(AtomicOrder::AcqRel),
+                    "SeqCst" => Some(AtomicOrder::SeqCst),
+                    other => {
+                        this.diags.error(
+                            "E0607",
+                            node.span,
+                            format!(
+                                "unknown atomic memory ordering 'Order::{other}' (expected Relaxed, Acquire, Release, AcqRel, or SeqCst)"
+                            ),
+                        );
+                        None
+                    }
+                };
+            }
+            this.diags.error(
+                "E0607",
+                node.span,
+                "expected atomic memory ordering ('Order::Relaxed', 'Order::Acquire', 'Order::Release', 'Order::AcqRel', or 'Order::SeqCst')",
+            );
+            None
+        };
+
+        let (order, fail_order) = match method {
+            AtomicMethod::Load => {
+                let ord = if let Some(&a) = args.get(val_argc) {
+                    let o = parse_order(self, a).unwrap_or(AtomicOrder::Acquire);
+                    if matches!(o, AtomicOrder::Release | AtomicOrder::AcqRel) {
+                        self.diags.error(
+                            "E0607",
+                            self.ast.expr(a).span,
+                            "atomic load ordering cannot be 'Order::Release' or 'Order::AcqRel'",
+                        );
+                        AtomicOrder::Acquire
+                    } else {
+                        o
+                    }
+                } else {
+                    AtomicOrder::Acquire
+                };
+                (ord, ord)
+            }
+            AtomicMethod::Store => {
+                let ord = if let Some(&a) = args.get(val_argc) {
+                    let o = parse_order(self, a).unwrap_or(AtomicOrder::Release);
+                    if matches!(o, AtomicOrder::Acquire | AtomicOrder::AcqRel) {
+                        self.diags.error(
+                            "E0607",
+                            self.ast.expr(a).span,
+                            "atomic store ordering cannot be 'Order::Acquire' or 'Order::AcqRel'",
+                        );
+                        AtomicOrder::Release
+                    } else {
+                        o
+                    }
+                } else {
+                    AtomicOrder::Release
+                };
+                (ord, ord)
+            }
+            AtomicMethod::Swap
+            | AtomicMethod::Add
+            | AtomicMethod::Sub
+            | AtomicMethod::Or
+            | AtomicMethod::And => {
+                let ord = if let Some(&a) = args.get(val_argc) {
+                    parse_order(self, a).unwrap_or(AtomicOrder::AcqRel)
+                } else {
+                    AtomicOrder::AcqRel
+                };
+                (ord, ord)
+            }
+            AtomicMethod::Cas => {
+                let succ = if let Some(&a) = args.get(val_argc) {
+                    parse_order(self, a).unwrap_or(AtomicOrder::AcqRel)
+                } else {
+                    AtomicOrder::AcqRel
+                };
+                let fail = if let Some(&a) = args.get(val_argc + 1) {
+                    let f = parse_order(self, a).unwrap_or(AtomicOrder::Acquire);
+                    if matches!(f, AtomicOrder::Release | AtomicOrder::AcqRel) {
+                        self.diags.error(
+                            "E0607",
+                            self.ast.expr(a).span,
+                            "atomic CAS failure ordering cannot be 'Order::Release' or 'Order::AcqRel'",
+                        );
+                        AtomicOrder::Acquire
+                    } else {
+                        f
+                    }
+                } else {
+                    match succ {
+                        AtomicOrder::AcqRel => AtomicOrder::Acquire,
+                        AtomicOrder::Release => AtomicOrder::Relaxed,
+                        other => other,
+                    }
+                };
+                (succ, fail)
+            }
+        };
 
         // Atomic reads/RMWs count as volatile for `wait` polling!
         if !matches!(method, AtomicMethod::Store) {
@@ -12142,6 +12324,8 @@ impl<'a> Checker<'a> {
             place,
             kind,
             method,
+            order,
+            fail_order,
         };
 
         match method {

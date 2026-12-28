@@ -7,7 +7,8 @@ use crate::ast::{BinaryOp, Endianness, RegWidth, UnaryOp};
 use crate::diag::{FileMap, Span};
 use crate::mir::*;
 use crate::sema::{
-    AtomicKind, AtomicMethod, BarrierIntrinsicOp, BitIntrinsicOp, RotIntrinsicOp, Ty,
+    AtomicKind, AtomicMethod, BarrierIntrinsicOp, BitIntrinsicOp, CacheIntrinsicOp, RotIntrinsicOp,
+    Ty,
 };
 
 struct DebugMetadata<'a> {
@@ -1643,8 +1644,86 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                     )
                     .unwrap();
                 }
+                BarrierIntrinsicOp::CpuRelax => {
+                    let inst = if self.target_triple.starts_with("x86_64") {
+                        "pause"
+                    } else if self.target_triple.starts_with("riscv") {
+                        // Standard RISC-V PAUSE HINT encoding (legal NOP without zihintpause)
+                        ".insn i 0x0f, 0, x0, x0, 0x010"
+                    } else {
+                        "yield"
+                    };
+                    writeln!(
+                        self.out,
+                        "  call void asm sideeffect \"{inst}\", \"~{{memory}}\"() #3"
+                    )
+                    .unwrap();
+                }
             },
-            MirStmt::AtomicStore { place, kind, value } => {
+            MirStmt::CacheOp { op, addr, len } => {
+                let a_val = self.emit_operand(addr);
+                let l_val = self.emit_operand(len);
+                let p_int = if self.ptr_bits == 32 { "i32" } else { "i64" };
+                if self.target_triple.starts_with("aarch64") {
+                    let (inst, need_isb) = match op {
+                        CacheIntrinsicOp::DcacheClean => ("dc cvac", false),
+                        CacheIntrinsicOp::DcacheInvalidate => ("dc ivac", false),
+                        CacheIntrinsicOp::DcacheCleanInvalidate => ("dc civac", false),
+                        CacheIntrinsicOp::IcacheInvalidate => ("ic ivau", true),
+                    };
+                    let tail = if need_isb { "dsb sy\\0Aisb" } else { "dsb sy" };
+                    writeln!(
+                        self.out,
+                        "  call void asm sideeffect \"add $1, $0, $1\\0Aand $0, $0, #-64\\0A1: cmp $0, $1\\0Ab.hs 2f\\0A{inst}, $0\\0Aadd $0, $0, #64\\0Ab 1b\\0A2: {tail}\", \"=&r,=&r,0,1,~{{memory}},~{{cc}}\"({p_int} {a_val}, {p_int} {l_val}) #3"
+                    )
+                    .unwrap();
+                } else if self.target_triple.starts_with("x86_64") {
+                    match op {
+                        CacheIntrinsicOp::IcacheInvalidate => {
+                            writeln!(
+                                self.out,
+                                "  call void asm sideeffect \"\", \"~{{memory}}\"() #3"
+                            )
+                            .unwrap();
+                        }
+                        CacheIntrinsicOp::DcacheClean
+                        | CacheIntrinsicOp::DcacheInvalidate
+                        | CacheIntrinsicOp::DcacheCleanInvalidate => {
+                            writeln!(
+                                self.out,
+                                "  call void asm sideeffect \"add $0, $1\\0Aand $$-64, $0\\0A1: cmp $1, $0\\0Ajae 2f\\0Aclflush ($0)\\0Aadd $$64, $0\\0Ajmp 1b\\0A2: mfence\", \"=&r,=&r,0,1,~{{memory}},~{{cc}}\"({p_int} {a_val}, {p_int} {l_val}) #3"
+                            )
+                            .unwrap();
+                        }
+                    }
+                } else if self.target_triple.starts_with("riscv") {
+                    let inst = match op {
+                        CacheIntrinsicOp::IcacheInvalidate => "fence.i",
+                        _ => "fence rw, rw",
+                    };
+                    writeln!(
+                        self.out,
+                        "  call void asm sideeffect \"{inst}\", \"r,r,~{{memory}}\"({p_int} {a_val}, {p_int} {l_val}) #3"
+                    )
+                    .unwrap();
+                } else {
+                    let inst = match op {
+                        CacheIntrinsicOp::IcacheInvalidate => "dsb sy\\0Aisb",
+                        _ => "dsb sy",
+                    };
+                    writeln!(
+                        self.out,
+                        "  call void asm sideeffect \"{inst}\", \"r,r,~{{memory}}\"({p_int} {a_val}, {p_int} {l_val}) #3"
+                    )
+                    .unwrap();
+                }
+            }
+            MirStmt::AtomicStore {
+                place,
+                kind,
+                value,
+                order,
+            } => {
                 let ptr = self.emit_place_ptr(place);
                 let raw = self.emit_operand(value);
                 let mem_ty = atomic_llvm_ty(*kind, self.ptr_bits);
@@ -1656,9 +1735,10 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                 } else {
                     raw
                 };
+                let ord = order.llvm_str();
                 writeln!(
                     self.out,
-                    "  store atomic {mem_ty} {v}, ptr {ptr} release, align {align}"
+                    "  store atomic {mem_ty} {v}, ptr {ptr} {ord}, align {align}"
                 )
                 .unwrap();
             }
@@ -2272,7 +2352,7 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                 }
             }
             Rvalue::AddrOf(place) => self.emit_place_ptr(place),
-            Rvalue::AtomicLoad { place, kind } => {
+            Rvalue::AtomicLoad { place, kind, order } => {
                 let ptr = self.emit_place_ptr(place);
                 let mem_ty = atomic_llvm_ty(*kind, self.ptr_bits);
                 let align = atomic_align(*kind, self.ptr_bits);
@@ -2286,9 +2366,10 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                 } else {
                     String::new()
                 };
+                let ord = order.llvm_str();
                 writeln!(
                     self.out,
-                    "  {raw} = load atomic {mem_ty}, ptr {ptr} acquire, align {align}{range_md}"
+                    "  {raw} = load atomic {mem_ty}, ptr {ptr} {ord}, align {align}{range_md}"
                 )
                 .unwrap();
                 if *kind == AtomicKind::Bool {
@@ -2304,6 +2385,7 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                 kind,
                 op,
                 value,
+                order,
             } => {
                 let ptr = self.emit_place_ptr(place);
                 let raw = self.emit_operand(value);
@@ -2325,9 +2407,10 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                     _ => unreachable!(),
                 };
                 let prev = self.next_tmp();
+                let ord = order.llvm_str();
                 writeln!(
                     self.out,
-                    "  {prev} = atomicrmw {rmw_op} ptr {ptr}, {mem_ty} {v} acq_rel, align {align}"
+                    "  {prev} = atomicrmw {rmw_op} ptr {ptr}, {mem_ty} {v} {ord}, align {align}"
                 )
                 .unwrap();
                 if *kind == AtomicKind::Bool {
@@ -2343,6 +2426,8 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                 kind,
                 expected,
                 new,
+                order,
+                fail_order,
             } => {
                 let ptr = self.emit_place_ptr(place);
                 let raw_exp = self.emit_operand(expected);
@@ -2360,9 +2445,11 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                 };
                 let pair = self.next_tmp();
                 let ok = self.next_tmp();
+                let succ_ord = order.llvm_str();
+                let fail_ord = fail_order.llvm_str();
                 writeln!(
                     self.out,
-                    "  {pair} = cmpxchg ptr {ptr}, {mem_ty} {e_v}, {mem_ty} {n_v} acq_rel acquire, align {align}"
+                    "  {pair} = cmpxchg ptr {ptr}, {mem_ty} {e_v}, {mem_ty} {n_v} {succ_ord} {fail_ord}, align {align}"
                 )
                 .unwrap();
                 writeln!(
@@ -4262,6 +4349,10 @@ fn compute_ssa_locals(func: &MirFunction, program: &MirProgram) -> Vec<bool> {
                     }
                 }
                 MirStmt::Trap | MirStmt::AssertFail { .. } | MirStmt::Barrier(_) => {}
+                MirStmt::CacheOp { addr, len, .. } => {
+                    check_op(addr, bb_idx, stmt_idx, &def_loc, &mut eligible);
+                    check_op(len, bb_idx, stmt_idx, &def_loc, &mut eligible);
+                }
             }
         }
 
@@ -4372,6 +4463,7 @@ fn compute_fn_local_upper_bounds(func: &MirFunction, ptr_bits: u8) -> Vec<Option
                 | MirStmt::AssertFail { .. }
                 | MirStmt::CriticalExit { .. }
                 | MirStmt::Barrier(_)
+                | MirStmt::CacheOp { .. }
                 | MirStmt::CallVoid { .. } => {}
             }
             if let MirStmt::Assign(
