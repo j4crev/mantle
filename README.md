@@ -135,10 +135,7 @@ cargo test
 
 ### 4. Editor Support (VS Code / Cursor / Neovim / Helix)
 
-> [!IMPORTANT]
-> The VS Code Marketplace / Open VSX extension (`mantle-lang.mantle`) is not published yet. In the meantime, install the `.vsix` from [GitHub Releases](https://github.com/j4crev/mantle/releases) or build/symlink it locally from [editors/vscode/](editors/vscode/).
-
-See [editors/README.md](editors/README.md) for VS Code, Neovim, Helix, `bat`, and Shiki setup.
+Install [**Mantle Language Support**](https://marketplace.visualstudio.com/items?itemName=mantle-lang.mantle) (`mantle-lang.mantle`) from the VS Code Marketplace (or grab the `.vsix` from [GitHub Releases](https://github.com/j4crev/mantle/releases) for Open VSX editors), and see [editors/README.md](editors/README.md) for Neovim, Helix, `bat`, and Shiki setup.
 
 ## CLI Usage
 
