@@ -235,6 +235,7 @@ Mantle ships with built-in target/board profiles so single-file programs work ou
 - **`aarch64-qemu-virt`** (`cortex-a53`, hardware FP, full `VBAR_EL1` + `eret` `@irq` vector table)
 - **`arm-cortex-m0+`**, **`arm-cortex-m4`**, **`arm-cortex-m4f`**, **`arm-cortex-m4-qemu`**, **`arm-cortex-m33`** (declarative `.vectors`, Flash `.data` copy)
 - **`x86_64-freestanding`** (`-mno-red-zone -mno-sse -mno-sse2 -mno-mmx`, freestanding ELF64)
+- **`x86_64-pvh`** (Firecracker / QEMU PVH cloud unikernel: auto-generated `XEN_ELFNOTE_PHYS32_ENTRY`, 32→64-bit long-mode trampoline, 256-entry IDT + 160-byte `iretq` trampolines, COM1 + `isa-debug-exit` `mantle test`)
 
 ### Project Configuration (`mantle.toml`, optional)
 For projects needing custom memory regions:
@@ -264,7 +265,8 @@ From the active board/memory config, Mantle generates `.mantle/build/link.ld`:
   - `__text_start`, `__text_end`
   - `__rodata_start`, `__rodata_end`
   - `__data_start`, `__data_end`, `__data_load` (on Flash targets)
-  - `__bss_start`, `__bss_end`
+  - `__bss_start`, `__bss_end`, `__percpu_start`, `__percpu_end`
+  - `__<region>_start`, `__<region>_end` (for every custom `[memory.<region>]` table)
   - `__stack_bottom`, `__stack_top` (16-byte aligned)
 
 ---

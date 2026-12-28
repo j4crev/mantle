@@ -3026,9 +3026,6 @@ impl<'a> FnBuilder<'a> {
             _ => {}
         }
         match &self.ast.expr(id).kind {
-            ExprKind::SizeOf(_) | ExprKind::AlignOf(_) | ExprKind::OffsetOf { .. } => {
-                unreachable!("layout queries handled via ExprResolution::ConstInt")
-            }
             ExprKind::StructLit { .. } | ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat { .. } => {
                 self.lower_aggregate_into_place(dst, id);
             }

@@ -1,0 +1,49 @@
+// Bounded bump-pointer arena over a caller-supplied backing slice.
+// Allocation is explicitly marked `@alloc` so `@no_alloc` / `@irq` code cannot call it.
+
+import "option.mantle";
+
+export struct Arena {
+    base: *u8,
+    cap: usize,
+    offset: usize,
+}
+
+impl Arena {
+    export fn from_slice(buf: []u8) -> Self {
+        return Arena {
+            base: &mut buf[0],
+            cap: buf.len,
+            offset: 0,
+        };
+    }
+
+    export fn used(&self) -> usize {
+        return self.offset;
+    }
+
+    export fn remaining(&self) -> usize {
+        return self.cap - self.offset;
+    }
+
+    export fn reset(&mut self) {
+        self.offset = 0;
+    }
+
+    @alloc
+    export fn alloc(&mut self, size: usize, align: usize) -> Option<*u8> {
+        if align == 0 || (align & (align - 1)) != 0 {
+            return Option::None;
+        }
+        let base_addr: usize = self.base as usize;
+        let cur: usize = base_addr +% self.offset;
+        let mask: usize = align - 1;
+        let aligned: usize = (cur +% mask) & (~mask);
+        let new_off: usize = (aligned -% base_addr) +% size;
+        if new_off > self.cap || new_off < self.offset {
+            return Option::None;
+        }
+        self.offset = new_off;
+        return Option::Some(aligned as *u8);
+    }
+}

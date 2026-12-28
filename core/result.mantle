@@ -1,0 +1,26 @@
+// Zero-overhead Result<T, E> compatible with Mantle's postfix `?` operator.
+
+export enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+
+impl<T, E> Result<T, E> {
+    export fn is_ok(&self) -> bool {
+        return match *self {
+            Result::Ok(_) => true,
+            Result::Err(_) => false,
+        };
+    }
+
+    export fn is_err(&self) -> bool {
+        return !self.is_ok();
+    }
+
+    export fn unwrap_or(self, fallback: T) -> T {
+        return match self {
+            Result::Ok(v) => v,
+            Result::Err(_) => fallback,
+        };
+    }
+}

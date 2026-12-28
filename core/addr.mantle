@@ -1,0 +1,97 @@
+// Compile-time address-space separation wrappers (zero runtime overhead):
+// PhysAddr, VirtAddr, and encapsulated UserPtr<T> (cannot be dereferenced directly).
+
+import "result.mantle";
+
+export enum AddrErr: u8 {
+    Null = 1,
+    Misaligned = 2,
+    OutOfBounds = 3,
+}
+
+@transparent
+export struct PhysAddr {
+    raw: usize,
+}
+
+impl PhysAddr {
+    export fn new(addr: usize) -> Self {
+        return PhysAddr { raw: addr };
+    }
+
+    export fn as_usize(self) -> usize {
+        return self.raw;
+    }
+
+    export fn offset(self, delta: usize) -> Self {
+        return PhysAddr { raw: self.raw +% delta };
+    }
+
+    export fn is_aligned(self, align: usize) -> bool {
+        return align > 0 && (self.raw & (align - 1)) == 0;
+    }
+}
+
+@transparent
+export struct VirtAddr {
+    raw: usize,
+}
+
+impl VirtAddr {
+    export fn new(addr: usize) -> Self {
+        return VirtAddr { raw: addr };
+    }
+
+    export fn as_usize(self) -> usize {
+        return self.raw;
+    }
+
+    export fn offset(self, delta: usize) -> Self {
+        return VirtAddr { raw: self.raw +% delta };
+    }
+}
+
+// Encapsulated untrusted user-space pointer: raw address is private (`export` omitted),
+// forcing callers through explicit alignment and user-limit validation before access.
+export struct UserPtr<T> {
+    addr: usize,
+}
+
+impl<T> UserPtr<T> {
+    export fn from_raw(addr: usize) -> Self {
+        return UserPtr { addr: addr };
+    }
+
+    export fn raw_addr(self) -> usize {
+        return self.addr;
+    }
+
+    export fn validate(self, user_limit: usize) -> Result<usize, AddrErr> {
+        if self.addr == 0 {
+            return Result::Err(AddrErr::Null);
+        }
+        let al: usize = align_of(T);
+        if al > 1 && (self.addr & (al - 1)) != 0 {
+            return Result::Err(AddrErr::Misaligned);
+        }
+        let sz: usize = size_of(T);
+        let end: usize = self.addr +% sz;
+        if end < self.addr || end > user_limit {
+            return Result::Err(AddrErr::OutOfBounds);
+        }
+        return Result::Ok(self.addr);
+    }
+
+    export fn read_checked(self, user_limit: usize) -> Result<T, AddrErr> {
+        let valid_addr: usize = self.validate(user_limit)?;
+        let p: *const T = valid_addr as *const T;
+        return Result::Ok(*p);
+    }
+
+    export fn write_checked(self, user_limit: usize, val: T) -> Result<bool, AddrErr> {
+        let valid_addr: usize = self.validate(user_limit)?;
+        let p: *T = valid_addr as *T;
+        *p = val;
+        return Result::Ok(true);
+    }
+}

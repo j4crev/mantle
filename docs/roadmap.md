@@ -92,7 +92,7 @@ Deliver a millisecond-booting `x86_64` unikernel target (QEMU + Firecracker) and
 - [x] **Lightweight packages in `mantle.toml`**
   - Add minimal `[dependencies]` support for local `path` and pinned `git` packages with deterministic resolution and a simple lockfile (preserving Mantle's zero-external-crate pure-Rust compiler).
   - Support package-scoped imports honoring `export` visibility boundaries across `mantle check`, `mantle build`, `mantle test`, `mantle fmt`, and `mantle lsp`.
-- [ ] **Zero-bloat `core` & reference driver library**
+- [x] **Zero-bloat `core` & reference driver library**
   - Provide a tiny, auditable, zero-hidden-runtime-call `core` library built with Phases 1–3 primitives:
     - `Option<T>`, `Result<T, E>`, `Ring<T, const N>`, `Slab<T, const N>`, `Arena`, `SpinLock<T>`, `IrqSpinLock<T>`, `PhysAddr` / `VirtAddr` / `UserPtr<T>`.
     - Stack-bounded, allocation-free formatting/logging helpers (zero hidden libc/runtime calls).

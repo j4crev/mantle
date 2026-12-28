@@ -4783,3 +4783,53 @@ fn test_package_imports() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_phase4_core_library_suite_in_qemu_and_no_alloc_guard() {
+    let core_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("core");
+    let manifest = mantle::project::load_manifest(&core_dir.join("mantle.toml"))
+        .expect("core/mantle.toml should load");
+    let dir = temp_build_dir("phase4_core_suite");
+    let mut opts = manifest.to_compile_options();
+    opts.build_dir = dir.join("build");
+    let report =
+        mantle::driver::test_file(&manifest.entry, &opts).expect("core library QEMU tests failed");
+    assert_eq!(report.passed, 2, "stdout:\n{}", report.raw_stdout);
+    assert_eq!(report.failed, 0, "stdout:\n{}", report.raw_stdout);
+
+    // Verify `@no_alloc` caller cannot invoke `core/slab.mantle`'s `@alloc` `Slab::alloc` (`E0303`)
+    let app = dir.join("no_alloc_check");
+    fs::create_dir_all(&app).unwrap();
+    fs::write(
+        app.join("mantle.toml"),
+        format!(
+            r#"[package]
+name = "check_no_alloc"
+entry = "main.mantle"
+
+[dependencies]
+core = {{ path = "{}" }}
+"#,
+            core_dir.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        app.join("main.mantle"),
+        r#"import slab from "core/slab.mantle";
+
+@no_alloc
+fn bad_path(s: *slab.Slab<u32, 4>) {
+    let _ = s.alloc(1);
+}
+"#,
+    )
+    .unwrap();
+    let app_manifest = mantle::project::load_manifest(&app.join("mantle.toml")).unwrap();
+    let app_opts = app_manifest.to_compile_options();
+    let err = mantle::driver::check_file_with_options(&app_manifest.entry, &app_opts)
+        .expect_err("@no_alloc calling core Slab::alloc must fail with E0303");
+    assert!(err.contains("E0303"), "expected E0303, got:\n{err}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

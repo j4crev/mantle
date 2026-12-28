@@ -1436,6 +1436,11 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
             MirStmt::PlaceAssign { place, value } => {
                 if !is_zst(&place.ty) {
                     let mut val = self.emit_operand(value);
+                    if place.ty == Ty::Atomic(AtomicKind::Bool) && value.ty() == Ty::Bool {
+                        let ext = self.next_tmp();
+                        writeln!(self.out, "  {ext} = zext i1 {val} to i8").unwrap();
+                        val = ext;
+                    }
                     let tgt_endian = target_endian(self.target_triple);
                     if let Some(bswap_ty) =
                         place_bswap_llvm_ty(place, self.program, self.ptr_bits, tgt_endian)

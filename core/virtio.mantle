@@ -1,0 +1,135 @@
+// Reference VirtIO MMIO v2 register layout and split virtqueue building blocks.
+// Uses Mantle's reusable `mmio` handles, DMA cache maintenance, and explicit `fence()`.
+
+import "option.mantle";
+
+export const VIRTIO_MAGIC: u32 = 0x7472_6976; // "virt"
+export const VIRTQ_DESC_F_NEXT: u16 = 1;
+export const VIRTQ_DESC_F_WRITE: u16 = 2;
+
+export mmio VirtioMmio {
+    magic_value: ro u32 @ 0x000,
+    version: ro u32 @ 0x004,
+    device_id: ro u32 @ 0x008,
+    vendor_id: ro u32 @ 0x00C,
+    device_features: ro u32 @ 0x010,
+    device_features_sel: wo u32 @ 0x014,
+    driver_features: wo u32 @ 0x020,
+    driver_features_sel: wo u32 @ 0x024,
+    queue_sel: wo u32 @ 0x030,
+    queue_num_max: ro u32 @ 0x034,
+    queue_num: wo u32 @ 0x038,
+    queue_ready: rw u32 @ 0x044,
+    queue_notify: wo u32 @ 0x050,
+    interrupt_status: ro u32 @ 0x060,
+    interrupt_ack: wo u32 @ 0x064,
+    status: rw u32 @ 0x070,
+    queue_desc_low: wo u32 @ 0x080,
+    queue_desc_high: wo u32 @ 0x084,
+    queue_driver_low: wo u32 @ 0x090,
+    queue_driver_high: wo u32 @ 0x094,
+    queue_device_low: wo u32 @ 0x0A0,
+    queue_device_high: wo u32 @ 0x0A4,
+}
+
+@align(16)
+export struct VirtqDesc {
+    export addr: u64,
+    export len: u32,
+    export flags: u16,
+    export next: u16,
+}
+
+static_assert(size_of(VirtqDesc) == 16, "VirtqDesc must be 16 bytes");
+
+export struct VirtqAvail<const N: usize> {
+    export flags: u16,
+    export idx: u16,
+    export ring: [u16; N],
+}
+
+export struct VirtqUsedElem {
+    export id: u32,
+    export len: u32,
+}
+
+export struct VirtqUsed<const N: usize> {
+    export flags: u16,
+    export idx: u16,
+    export ring: [VirtqUsedElem; N],
+}
+
+export struct VirtQueue<const N: usize> {
+    export desc: [VirtqDesc; N],
+    export avail: VirtqAvail<N>,
+    export used: VirtqUsed<N>,
+    next_desc: u16,
+    last_used: u16,
+}
+
+impl<const N: usize> VirtQueue<N> {
+    export fn new() -> Self {
+        static_assert(N > 0 && (N & (N - 1)) == 0, "VirtQueue size N must be a power of two");
+        let empty_desc: VirtqDesc = VirtqDesc {
+            addr: 0,
+            len: 0,
+            flags: 0,
+            next: 0,
+        };
+        let empty_used: VirtqUsedElem = VirtqUsedElem { id: 0, len: 0 };
+        return VirtQueue {
+            desc: [empty_desc; N],
+            avail: VirtqAvail {
+                flags: 0,
+                idx: 0,
+                ring: [0; N],
+            },
+            used: VirtqUsed {
+                flags: 0,
+                idx: 0,
+                ring: [empty_used; N],
+            },
+            next_desc: 0,
+            last_used: 0,
+        };
+    }
+
+    export fn push_buf(&mut self, phys_addr: u64, len: u32, device_writable: bool) -> u16 {
+        let mask: u16 = (N - 1) as u16;
+        let id: u16 = self.next_desc & mask;
+        self.next_desc +%= 1;
+
+        self.desc[id as usize] = VirtqDesc {
+            addr: phys_addr,
+            len: len,
+            flags: if device_writable { VIRTQ_DESC_F_WRITE } else { 0 },
+            next: 0,
+        };
+
+        let avail_slot: usize = (self.avail.idx & mask) as usize;
+        self.avail.ring[avail_slot] = id;
+        dcache_clean((&self.desc[id as usize] as *const VirtqDesc) as usize, size_of(VirtqDesc));
+        fence();
+        self.avail.idx +%= 1;
+        dcache_clean((&self.avail as *const VirtqAvail<N>) as usize, size_of(VirtqAvail<N>));
+        return id;
+    }
+
+    export fn pop_used(&mut self) -> Option<VirtqUsedElem> {
+        dcache_invalidate((&self.used as *const VirtqUsed<N>) as usize, size_of(VirtqUsed<N>));
+        fence();
+        if self.last_used == self.used.idx {
+            return Option::None;
+        }
+        let mask: u16 = (N - 1) as u16;
+        let slot: usize = (self.last_used & mask) as usize;
+        let elem: VirtqUsedElem = self.used.ring[slot];
+        self.last_used +%= 1;
+        return Option::Some(elem);
+    }
+
+    export fn notify(dev: VirtioMmio, queue_idx: u32) {
+        fence();
+        dev.queue_notify = queue_idx;
+    }
+}

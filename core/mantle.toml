@@ -1,0 +1,11 @@
+[package]
+name = "core"
+entry = "tests.mantle"
+
+[target]
+board = "riscv64-qemu-virt"
+opt = "2"
+
+[memory]
+ram = { origin = 0x8000_0000, length = "128M" }
+stack = "64K"

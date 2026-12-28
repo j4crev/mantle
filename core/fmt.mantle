@@ -1,0 +1,121 @@
+// Stack-bounded, zero-allocation, zero-hidden-runtime-call formatting helpers.
+
+export struct BufWriter<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> BufWriter<N> {
+    export fn new() -> Self {
+        static_assert(N > 0, "BufWriter capacity must be > 0");
+        return BufWriter {
+            buf: [0; N],
+            len: 0,
+        };
+    }
+
+    export fn len(&self) -> usize {
+        return self.len;
+    }
+
+    export fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    export fn as_slice(&self) -> []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    export fn write_byte(&mut self, b: u8) -> bool {
+        if self.len >= N {
+            return false;
+        }
+        self.buf[self.len] = b;
+        self.len += 1;
+        return true;
+    }
+
+    export fn write_str(&mut self, s: []const u8) -> usize {
+        let mut written: usize = 0;
+        for b in s {
+            if !self.write_byte(b) {
+                break;
+            }
+            written += 1;
+        }
+        return written;
+    }
+
+    export fn write_u64(&mut self, val: u64) -> usize {
+        let mut digits: [u8; 20] = [0; 20];
+        let mut count: usize = 0;
+        let mut n: u64 = val;
+        if n == 0 {
+            if self.write_byte('0') {
+                return 1;
+            }
+            return 0;
+        }
+        while n > 0 {
+            let d: u8 = (n % 10) as u8;
+            digits[count] = '0' +% d;
+            count += 1;
+            n = n / 10;
+        }
+        let mut written: usize = 0;
+        let mut i: usize = count;
+        while i > 0 {
+            i -= 1;
+            if !self.write_byte(digits[i]) {
+                break;
+            }
+            written += 1;
+        }
+        return written;
+    }
+
+    export fn write_hex(&mut self, val: u64) -> usize {
+        let mut written: usize = self.write_str("0x");
+        let mut started: bool = false;
+        let mut shift: u64 = 60;
+        loop {
+            let nib: u8 = ((val >> shift) & 0xF) as u8;
+            if nib != 0 || started || shift == 0 {
+                started = true;
+                let ch: u8 = if nib < 10 {
+                    '0' +% nib
+                } else {
+                    'a' +% (nib - 10)
+                };
+                if !self.write_byte(ch) {
+                    break;
+                }
+                written += 1;
+            }
+            if shift == 0 {
+                break;
+            }
+            shift -= 4;
+        }
+        return written;
+    }
+}
+
+export fn write_u64_with(putc: @no_alloc fn(u8), val: u64) {
+    let mut digits: [u8; 20] = [0; 20];
+    let mut count: usize = 0;
+    let mut n: u64 = val;
+    if n == 0 {
+        putc('0');
+        return;
+    }
+    while n > 0 {
+        digits[count] = '0' +% ((n % 10) as u8);
+        count += 1;
+        n = n / 10;
+    }
+    while count > 0 {
+        count -= 1;
+        putc(digits[count]);
+    }
+}

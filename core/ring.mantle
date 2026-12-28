@@ -1,0 +1,57 @@
+// Fixed-capacity power-of-two ring buffer with uninitialized backing storage.
+// Works for any opaque T without requiring a Default trait or zeroing unused slots.
+
+import "option.mantle";
+
+export struct Ring<T, const N: usize> {
+    buf: [MaybeUninit<T>; N],
+    head: usize,
+    tail: usize,
+}
+
+impl<T, const N: usize> Ring<T, N> {
+    export fn new() -> Self {
+        static_assert(N > 0 && (N & (N - 1)) == 0, "Ring capacity N must be a power of two");
+        return Ring {
+            buf: [MaybeUninit::uninit(); N],
+            head: 0,
+            tail: 0,
+        };
+    }
+
+    export fn capacity(&self) -> usize {
+        return N;
+    }
+
+    export fn len(&self) -> usize {
+        return self.head -% self.tail;
+    }
+
+    export fn is_empty(&self) -> bool {
+        return self.head == self.tail;
+    }
+
+    export fn is_full(&self) -> bool {
+        return self.len() == N;
+    }
+
+    export fn push(&mut self, item: T) -> bool {
+        if self.len() >= N {
+            return false;
+        }
+        let idx: usize = self.head & (N - 1);
+        self.buf[idx].write(item);
+        self.head +%= 1;
+        return true;
+    }
+
+    export fn pop(&mut self) -> Option<T> {
+        if self.head == self.tail {
+            return Option::None;
+        }
+        let idx: usize = self.tail & (N - 1);
+        let val: T = self.buf[idx].assume_init();
+        self.tail +%= 1;
+        return Option::Some(val);
+    }
+}

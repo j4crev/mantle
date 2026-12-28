@@ -11069,8 +11069,12 @@ impl<'a> Checker<'a> {
                     }
                     seen[fi] = true;
                     let exp_ty = &st_fields[fi].1;
-                    let actual = self.check_expr(f_expr, Some(exp_ty));
-                    self.expect_assignable(exp_ty, &actual, self.ast.expr(f_expr).span);
+                    let init_exp = match exp_ty {
+                        Ty::Atomic(ak) => ak.inner_ty(),
+                        other => other.clone(),
+                    };
+                    let actual = self.check_expr(f_expr, Some(&init_exp));
+                    self.expect_assignable(&init_exp, &actual, self.ast.expr(f_expr).span);
                     any_vol |= self.expr_volatile[f_expr.0 as usize];
                 }
                 for (i, was_seen) in seen.iter().enumerate() {

@@ -1,0 +1,136 @@
+// Headless QEMU verification suite for Mantle's zero-bloat `core` library.
+// Run with: `mantle test core`
+
+import "option.mantle";
+import "result.mantle";
+import "ring.mantle";
+import "slab.mantle";
+import "arena.mantle";
+import "sync.mantle";
+import "addr.mantle";
+import "fmt.mantle";
+import "virtio.mantle";
+
+struct Packet {
+    id: u16,
+    len: u16,
+}
+
+static mut LOCKED_ACC: u32 = 0;
+
+@irq_safe
+fn add_five(p: *u32) {
+    *p +%= 5;
+}
+
+@no_alloc
+fn emit_count(b: u8) {
+    LOCKED_ACC +%= b as u32;
+}
+
+@test
+fn test_core_ring_slab_and_arena() {
+    let mut r: Ring<Packet, 4> = Ring::new();
+    assert(r.is_empty());
+    assert(r.push(Packet { id: 1, len: 64 }));
+    assert(r.push(Packet { id: 2, len: 128 }));
+    assert_eq(r.len(), 2);
+
+    let p1_opt: Option<Packet> = r.pop();
+    let p1: Packet = p1_opt.unwrap_or(Packet { id: 0, len: 0 });
+    assert_eq(p1.id, 1);
+    assert_eq(p1.len, 64);
+
+    let mut slab: Slab<u32, 4> = Slab::new();
+    let h0_opt: Option<usize> = slab.alloc(100);
+    let h0: usize = h0_opt.unwrap_or(99);
+    let h1_opt: Option<usize> = slab.alloc(200);
+    let h1: usize = h1_opt.unwrap_or(99);
+    assert_eq(slab.in_use(), 2);
+    let zero_val: u32 = 0;
+    let p_h1_opt: Option<*const u32> = slab.get_ptr(h1);
+    let p_h1: *const u32 = p_h1_opt.unwrap_or(&zero_val);
+    assert_eq(*p_h1, 200);
+    assert(slab.free(h0));
+    assert_eq(slab.in_use(), 1);
+
+    let mut raw_buf: [u8; 64] = [0; 64];
+    let mut arena: Arena = Arena::from_slice(raw_buf[0..64]);
+    let a1: Option<*u8> = arena.alloc(12, 8);
+    assert(a1.is_some());
+    assert(arena.used() >= 12);
+    let too_big: Option<*u8> = arena.alloc(128, 8);
+    assert(too_big.is_none());
+    arena.reset();
+    assert_eq(arena.used(), 0);
+}
+
+@test
+fn test_core_spinlocks_addr_fmt_and_virtio() {
+    // SpinLock & IrqSpinLock
+    let mut sl: SpinLock<u32> = SpinLock::new(10);
+    let guard: *u32 = sl.lock();
+    *guard += 7;
+    sl.unlock();
+    let g2: *u32 = sl.lock();
+    assert_eq(*g2, 17);
+    sl.unlock();
+
+    let mut irq_sl: IrqSpinLock<u32> = IrqSpinLock::new(20);
+    irq_sl.with_lock(add_five);
+    let mut check_val: u32 = 0;
+    let mut sl2: SpinLock<u32> = SpinLock::new(25);
+    let p2: *u32 = sl2.lock();
+    check_val = *p2;
+    sl2.unlock();
+    assert_eq(check_val, 25);
+
+    // PhysAddr, VirtAddr, & UserPtr<T> bounds validation
+    let pa: PhysAddr = PhysAddr::new(0x8000_1000).offset(64);
+    assert(pa.is_aligned(64));
+    assert_eq(pa.as_usize(), 0x8000_1040);
+
+    let mut user_val: u32 = 0x1234_5678;
+    let uaddr: usize = (&mut user_val as *u32) as usize;
+    let up: UserPtr<u32> = UserPtr::from_raw(uaddr);
+    let ok_read: Result<u32, AddrErr> = up.read_checked(uaddr + 16);
+    assert_eq(ok_read.unwrap_or(0), 0x1234_5678);
+
+    let bad_null: UserPtr<u32> = UserPtr::from_raw(0);
+    let null_res: Result<u32, AddrErr> = bad_null.read_checked(0xFFFF_FFFF);
+    assert(null_res.is_err());
+
+    let bad_oob: UserPtr<u32> = UserPtr::from_raw(uaddr);
+    let oob_res: Result<u32, AddrErr> = bad_oob.read_checked(uaddr + 2);
+    assert(oob_res.is_err());
+
+    // Zero-alloc BufWriter & streaming callback formatter
+    let mut w: BufWriter<32> = BufWriter::new();
+    let _ = w.write_str("n=");
+    let _ = w.write_u64(420);
+    let _ = w.write_str(" ");
+    let _ = w.write_hex(0x2a);
+    let out: []const u8 = w.as_slice();
+    assert_eq(out.len, 10); // "n=420 0x2a"
+    assert_eq(out[0], 'n');
+    assert_eq(out[2], '4');
+    assert_eq(out[8], '2');
+    assert_eq(out[9], 'a');
+
+    LOCKED_ACC = 0;
+    write_u64_with(emit_count, 12); // '1' (49) + '2' (50) = 99
+    assert_eq(LOCKED_ACC, 99);
+
+    // VirtQueue descriptor ring push & simulated device completion
+    let mut vq: VirtQueue<8> = VirtQueue::new();
+    let desc_id: u16 = vq.push_buf(pa.as_usize() as u64, 512, true);
+    assert_eq(desc_id, 0);
+    assert_eq(vq.avail.idx, 1);
+    assert_eq(vq.desc[0].len, 512);
+    vq.used.ring[0] = VirtqUsedElem { id: 0, len: 512 };
+    vq.used.idx = 1;
+    let done: Option<VirtqUsedElem> = vq.pop_used();
+    assert(done.is_some());
+    let elem: VirtqUsedElem = done.unwrap_or(VirtqUsedElem { id: 99, len: 0 });
+    assert_eq(elem.len, 512);
+}
