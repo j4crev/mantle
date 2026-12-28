@@ -387,7 +387,7 @@ impl BoardProfile {
             stack_size: 64 * 1024,         // 64 KiB
             irq_hw_frame_bytes: 160,       // 40 B x86_64 hw frame + 120 B 15-GPR iretq trampoline
             qemu_bin: "qemu-system-x86_64".into(),
-            qemu_machine: "q35".into(),
+            qemu_machine: "microvm,isa-serial=on,rtc=off".into(),
             qemu_cpu: None,
             qemu_bios_none: false,
             extra_regions: Vec::new(),

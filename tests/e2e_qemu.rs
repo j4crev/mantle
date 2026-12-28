@@ -4651,6 +4651,89 @@ fn test_overflow_traps() {
     .expect("x86_64-pvh test ELF audit failed");
     assert!(audit.text_bytes > 0);
 
+    // 3. When `qemu-system-x86_64` is installed, live-boot hello_unikernel, verify live IDT
+    //    `@irq(vector = 32)` + `iretq`, and run `mantle test --board x86_64-pvh` (incl. should_trap)!
+    if Command::new(&board.qemu_bin)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let boot_res =
+            mantle::qemu::run_captured(&board, &built.elf_path, std::time::Duration::from_secs(5))
+                .expect("live x86_64-pvh hello_unikernel QEMU boot failed");
+        assert_eq!(boot_res.exit_code, 0, "stderr:\n{}", boot_res.stderr);
+        assert!(
+            boot_res
+                .stdout
+                .contains("hello from mantle x86_64-pvh unikernel"),
+            "unexpected x86_64-pvh stdout:\n{}",
+            boot_res.stdout
+        );
+
+        let pvh_test_path = dir.join("live_pvh_suite.mantle");
+        fs::write(&pvh_test_path, test_src).unwrap();
+        let test_opts = CompileOptions {
+            board: board.clone(),
+            opt: OptLevel::O2,
+            build_dir: dir.join("build_pvh_suite"),
+            ..CompileOptions::default()
+        };
+        let report = mantle::driver::test_file(&pvh_test_path, &test_opts)
+            .expect("live x86_64-pvh mantle test failed");
+        assert_eq!(report.passed, 2, "stdout:\n{}", report.raw_stdout);
+        assert_eq!(report.failed, 0, "stdout:\n{}", report.raw_stdout);
+
+        // Live 256-entry IDT + 15-GPR iretq trampoline test via software `int $32`
+        let irq_path = dir.join("live_pvh_irq.mantle");
+        fs::write(
+            &irq_path,
+            r#"static IRQ_COUNT: AtomicU32 = 0;
+
+fn outb(port: u16, val: u8) {
+    asm("movw {p}, %dx; movb {v}, %al; outb %al, %dx", p = in(reg) port, v = in(reg) val, clobber("rax", "rdx"), options(nomem));
+}
+
+@irq(vector = 32)
+fn vec32() {
+    let _ = IRQ_COUNT.add(1, Order::SeqCst);
+}
+
+@entry
+fn kmain() -> ! {
+    asm("int $32");
+    asm("int $32");
+    asm("int $32");
+    let n: u32 = IRQ_COUNT.load(Order::Acquire);
+    outb(0x3F8, '0' +% (n as u8));
+    outb(0x3F8, '\n');
+    outb(0xF4, if n == 3 { 0 } else { 1 });
+    loop { asm("hlt"); }
+}
+"#,
+        )
+        .unwrap();
+        let irq_opts = CompileOptions {
+            board: board.clone(),
+            opt: OptLevel::O2,
+            build_dir: dir.join("build_pvh_irq"),
+            ..CompileOptions::default()
+        };
+        let irq_built =
+            mantle::driver::build_file(&irq_path, &irq_opts).expect("x86_64-pvh IRQ build failed");
+        let irq_res = mantle::qemu::run_captured(
+            &board,
+            &irq_built.elf_path,
+            std::time::Duration::from_secs(5),
+        )
+        .expect("live x86_64-pvh IDT boot failed");
+        assert_eq!(irq_res.exit_code, 0, "stdout:\n{}", irq_res.stdout);
+        assert!(
+            irq_res.stdout.contains('3'),
+            "expected '3' from 3x int $32 IDT handler:\n{}",
+            irq_res.stdout
+        );
+    }
+
     let _ = fs::remove_dir_all(&dir);
 }
 

@@ -94,7 +94,17 @@ pub fn run_interactive_gdb(board: &BoardProfile, elf: &Path, gdb: bool) -> Resul
             )
         })?;
 
-    Ok(status.code().unwrap_or(1))
+    Ok(normalize_qemu_exit_code(board, status.code().unwrap_or(1)))
+}
+
+/// Normalizes QEMU's `isa-debug-exit` status code on `x86_64-pvh` targets.
+/// Writing `val` to port `0xF4` makes QEMU exit with `(val << 1) | 1` (`0` -> `1`, `1` -> `3`).
+fn normalize_qemu_exit_code(board: &BoardProfile, raw: i32) -> i32 {
+    if board.pvh_boot && raw > 0 && (raw & 1) == 1 {
+        raw >> 1
+    } else {
+        raw
+    }
 }
 
 /// Builds QEMU arguments for `mantle test`, enabling ARM semihosting on Cortex-M so `SYS_EXIT`
@@ -175,7 +185,7 @@ fn run_captured_with_args(
     }
 
     Ok(QemuResult {
-        exit_code: status.code().unwrap_or(1),
+        exit_code: normalize_qemu_exit_code(board, status.code().unwrap_or(1)),
         stdout,
         stderr,
     })
