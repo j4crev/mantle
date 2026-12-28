@@ -1,81 +1,99 @@
 # Mantle Roadmap & Gap Tracker
 
-This document tracks known gaps in existing Mantle v1 features alongside planned language, target, and tooling expansions. All items stay aligned with Mantle's core thesis: **static bare-metal safety without a borrow checker, zero hidden runtime calls, hardware-first ergonomics, and a fast zero-dependency pure-Rust compiler**.
+This document tracks Mantle's post-v1 phases for scaling from single-core MCU firmware to multi-core SoCs, microkernels, cloud unikernels, DPDK-style I/O engines, and hardware control planes. Every item must earn its keep under Mantle's core thesis: **static bare-metal safety without a borrow checker, zero hidden runtime calls, hardware-first ergonomics, purpose-driven minimalism, and a fast zero-dependency pure-Rust compiler**.
 
 ---
 
-## Tier 1 — Close Core Safety & Correctness Gaps (Completed)
+## Phase 1 — The Abstraction Core
 
-High-leverage soundness and completeness fixes for existing v1 features:
+Unlock zero-cost reusable data structures, safe encapsulated wrappers (`Ring<T, N>`, `Slab<T, N>`, `SpinLock<T>`, `UserPtr<T>`, `Option<T>`, `Result<T, E>`), and clean error propagation—without a trait solver and while preserving 100% exact `.stack_sizes`, effect, and IRQ-race audits.
 
-- [x] **Bounds-checked array & slice element indexing (`arr[i]`, `slice[i]`)**
-  - Compile-time bounds check (`E0502`) when indexing `[T; N]` with a compile-time constant index `>= N`.
-  - Runtime `@llvm.trap()` bounds check for dynamic indices on arrays (`[T; N]`) and slices (`[]T`, `[]const T`, `[]volatile T`, `[]const volatile T`) across reads, writes, compound assignments, and address-of places—eliminating LLVM `getelementptr inbounds` UB on out-of-bounds access.
-  - Raw pointer indexing (`ptr[i]`) intentionally remains unchecked (raw pointers carry no length).
-- [x] **Checked bit shifts (`<<`, `>>`)**
-  - Trap via `@llvm.trap()` when the shift amount is `>= bitwidth` (or negative for signed shift operands), eliminating LLVM `shl`/`lshr`/`ashr` poison/UB and matching Mantle's checked-by-default integer arithmetic model.
-  - Compile-time check (`E0503`) when shifting by a compile-time constant out of range.
-- [x] **Linker `.stack` RAM-overflow enforcement & `mantle size` custom-section accounting**
-  - Place the reserved stack inside `.stack (NOLOAD) : ALIGN(16) { ... } > RAM` in generated `link.ld` so `ld.lld` statically rejects `.data + .bss + stack > RAM`.
-  - Account for custom `SHF_ALLOC` sections (e.g., `@section(".dma")`) in `mantle size` Flash/RAM totals without double-counting `.stack`.
-  - Expand `BANNED_RUNTIME_SYMBOLS` in `src/stack_audit.rs` to cover ARM EABI (`__aeabi_*`) and `__atomic_*` runtime helpers.
-- [x] **32-bit target & signed constant evaluation fixes**
-  - Use `int_bits_for(ptr_bits)` (instead of hardcoded 64-bit `int_bits()`) in `eval_const_int`, `sema`, and `mir` match/enum lowering so `usize`/`isize` compile-time math is accurate on 32-bit targets (`arm-cortex-m4`).
-  - Fix signed constant evaluation for `/`, `%`, `>>`, saturating arithmetic, and overflow/div-by-zero checks.
-- [x] **Multi-arch `mantle test` recovery & clean QEMU exit**
-  - RISC-V (`riscv64-qemu-virt`): recover from traps via `mret` to a clean trampoline (restoring M-mode trap state cleanly between tests) instead of raw `jr` out of trap context.
-  - AArch64 (`aarch64-qemu-virt`): add AArch64 `setjmp`/`longjmp` test runner, `VBAR_EL1` synchronous trap vector, and clean QEMU shutdown (PSCI `SYSTEM_OFF` via `hvc #0`).
-  - ARM Cortex-M4 (`arm-cortex-m4-qemu`): add Thumb-2 `setjmp`/`longjmp` test runner, HardFault/UsageFault/BusFault/MemManage exception-return trap recovery, and ARM semihosting `SYS_EXIT` shutdown (`-semihosting-config enable=on,target=native`).
-
----
-
-## Tier 2 — Bare-Metal Language & Firmware Ergonomics (Completed)
-
-Everyday systems-programming capabilities that stay zero-cost and statically auditable:
-
-- [x] **`const` expressions in array lengths, repeat counts, and MMIO offsets**
-  - On-demand memoized constant evaluation with cycle detection (`E0042`) supporting named `const` and constant arithmetic expressions in `[T; N]`, `[val; N]`, and MMIO base addresses, register offsets, array lengths, and strides.
-- [x] **Compile-time layout tools: `@align(N)`, `size_of(T)`, `align_of(T)`, `offset_of(S, field)`, and `static_assert(...)`**
-  - Pure-Rust target-aware layout calculation in `sema` matching LLVM `target datalayout`.
-  - `@align(N)` (power-of-two, `E0027`) on `static` and `struct` (with trailing padding for over-aligned structs and `, align N` on globals/allocas).
-  - Top-level and function-body `static_assert(cond[, "msg"])` (`E0504`).
-- [x] **Numeric range `for` loops, `if` expressions, `type` aliases, and `defer`**
-  - `for i in lo..hi` and overflow-safe `for i in lo..=hi` counted loops (including full-width `0..=255` on `u8`).
-  - `if cond { a } else if cond2 { b } else { c }` expressions.
-  - `type PhysAddr = usize;` type aliases (including across import namespaces and cycle detection `E0038`).
-  - Zig-style lexical `defer { ... }` / `defer stmt;` running in LIFO order across fallthrough, `return` (after return-expression evaluation), `break`, `continue`, and `critical` scopes (`E0057` forbids `return` inside `defer`).
-- [x] **Lightweight tagged enums**
-  - Data-carrying `enum` variants (e.g., `enum Event { Empty, Byte(u8), Pair(Point) }`) lowered to `{ tag, [count x chunk_ty] }` with zero-`memcpy` explicit copy loops and exhaustive `match` destructuring.
-- [x] **Struct methods (`impl` blocks), hardware intrinsics, & `@bitfield(T)` structs**
-  - Non-generic inherent methods (`impl Foo { fn new(...) -> Self; fn get(&self); fn inc(&mut self); fn finish(self); }`) with auto-ref and full call-graph/effect/IRQ-race/`.stack_sizes` integration.
-  - Single-instruction intrinsics: `clz`, `ctz`, `popcnt`, `bswap`, `bitrev`, `rotl`, `rotr`, and portable memory barriers (`fence`, `dmb`, `dsb`, `isb`).
-  - In-memory `@bitfield(u8|u16|u32|u64)` structs with `.raw` and named bitfield reads/writes preserving `*volatile` semantics for DMA descriptors.
-- [x] **C / Assembly FFI (`extern fn`), safe linker symbols (`extern symbol`), & external object/archive linking**
-  - `extern ["C"] fn ...;` unmangled declarations alongside `extra_objects` / `libs` in `mantle.toml` (`[build]` / `[target]`) and repeatable `--link-obj <path>` CLI flags.
-  - `extern symbol __bss_start;` evaluates directly to its link-time `usize` address (lowering to `external global [0 x i8]` + `ptrtoint`), forbidding accidental dereference/mutation (`E0119`) and warning (`W0003`) when a symbol does not match Mantle's auto-generated `link.ld` symbols.
-- [x] **`@test(should_trap)` & test filtering**
-  - `@test(should_trap)` positively verifies checked overflow, shift, bounds, and assertion traps (`[mantle-test] NO_TRAP` failure if execution completes without trapping), plus `mantle test --filter <substr>`.
-- [x] **Optional hardware floating point (`f32`/`f64`) & warning diagnostics**
-  - Gated on hardware-FPU board profiles (`riscv64-qemu-virt-fp`, `aarch64-qemu-virt`, `arm-cortex-m4f` for `f32` only) with automatic FPU enable preludes in `__mantle_reset` and `E0304` enforcement on non-FPU targets and inside `@no_fp` / `@irq` / `@irq_safe` functions.
-  - Non-fatal `Severity::Warning` diagnostics (`W0001` unused local variable, `W0002` read-modify-write on `w1c` register) printed to stderr and surfaced as LSP severity `2`.
-- [x] **32-bit 64-bit-div compile-time diagnostic (`E0608`)**
-  - Rejects `u64`/`i64` division and remainder on 32-bit targets (`arm-cortex-m4`, `arm-cortex-m4f`) at compile time before hidden `__aeabi_uldivmod` / `__udivdi3` libcalls could be emitted.
+- [ ] **Module & field visibility (`export`)**
+  - Add `export` modifier on top-level declarations (`export fn`, `export struct`, `export enum`, `export type`, `export const`, `export static`, `export mmio`), inherent `impl` methods (`export fn`), and struct fields (`export field: T`), symmetric with `import`.
+  - Default cross-module visibility: items and fields without `export` are private to their defining module when accessed across imports; all items and fields remain directly accessible inside the defining module.
+  - Enables invariant-enforcing zero-cost wrappers (`Ring<T, N>`, `SpinLock<T>`, `UserPtr<T>`, `PhysAddr`) in library code without redundant compiler magic.
+  - Update `mantle fmt` and `mantle lsp` (completions, hover, diagnostics) to preserve and enforce `export`.
+- [ ] **Minimal monomorphized generics (`struct`, `enum`, `impl`, `fn` with type & `const N: usize` params)**
+  - Parametric (opaque `T`, no trait solver) generic parameters on `struct`, `enum`, `impl`, and `fn` (e.g. `struct Ring<T, const N: usize>`, `enum Option<T>`, `enum Result<T, E>`, `fn dma_sync<T>(buf: []volatile T)`).
+  - Full compile-time `const` expression support for `const N: usize` in array lengths (`[T; N]`), `static_assert(...)` invariants (e.g. power-of-two ring checks), and `size_of(T)` / `align_of(T)`.
+  - Split generic template declarations from instantiated concrete `StructId`/`EnumId`/`FnId` in `src/sema.rs` with on-demand monomorphization, deterministic mangled MIR/LLVM symbols, and a monomorphization recursion-depth limit against infinite type expansion.
+  - Support argument-inferred generic calls plus unambiguous explicit instantiation syntax in expressions (e.g. `foo::<T>(...)`).
+  - Conditional/inferred effect compatibility on monomorphized generic methods so generic containers (e.g. `Ring<u8, 64>` vs `Ring<f32, 16>`) work seamlessly inside `@irq_safe` / `@no_fp` code without duplicating methods or violating `E0304`.
+  - Preserve zero hidden runtime calls, zero-`memset` repeat loops, and exact `.stack_sizes` / `E0401` / `E0601` precision for every instantiation.
+- [ ] **Uninitialized & zeroed generic storage (`MaybeUninit<T>`)**
+  - Built-in zero-overhead `MaybeUninit<T>` wrapper matching `T`'s size and alignment with `uninit()`, `zeroed()`, `write(val: T)`, `assume_init()`, and `as_ptr()` / `as_mut_ptr()`.
+  - Enables constructing `Ring<T, const N>`, `Slab<T, const N>`, and DMA descriptor queues for opaque `T` without needing a `Default` trait or wasting cycles zeroing large uninitialized backing buffers.
+  - Support constant `MaybeUninit::uninit()` / `zeroed()` in `static mut` initializers (lowering to LLVM `zeroinitializer` in `.bss` with 0 image bytes).
+- [ ] **Lightweight error propagation (`?`)**
+  - Postfix `?` operator on `Result<T, E>` / `Option<T>` (zero exceptions, zero unwinding, no `From` trait solver): propagates `Err(e)` / `None` via early return and unwraps `Ok(v)` / `Some(v)`.
+  - Composes cleanly with lexical `defer` (LIFO cleanup on early error return) and `critical { ... }` (restoring interrupt state before returning).
+  - Compile-time diagnostic when `?` is used in a function with an incompatible return type or mismatched error type.
 
 ---
 
-## Tier 3 — Targets, Tooling & Ecosystem (Completed)
+## Phase 2 — Systems, SMP & DMA Foundations
 
-- [x] **Custom `[target]` definitions in `mantle.toml` & additional MCU board profiles**
-  - Custom `triple`, `ptr_bits`, `has_fpu`, `march`, `mcpu`, `mabi`, `mcmodel`, `output_arch`, `clang_flags`, `irq_hw_frame_bytes`, and custom `runner` command (e.g., `probe-rs`, `openocd`, custom QEMU flags) in `mantle.toml`.
-  - Built-in profiles for `riscv32-esp32c3` (`rv32imac`), `arm-cortex-m0+` (`thumbv6m`, RP2040-style), `arm-cortex-m33` (`thumbv8m.main`), and `x86_64-freestanding`.
-  - Full AArch64 `@irq` vector table (`VBAR_EL1`, 2048-byte aligned `.text.vectors`) + caller-saved context-save (`208 B`) + `eret` trampoline support (`@irq(vector = "sync" | "irq" | "fiq" | "serror")`).
-- [x] **LSP upgrades (`src/lsp.rs`)**
-  - `textDocument/completion` with hardware-aware dot-completion for `mmio` registers/bitfields, struct/`@bitfield` fields, `impl` methods, atomics, and `Enum::` / `Struct::` completions.
-  - Transitive cross-file import loading honoring unsaved in-memory buffers (`self.docs`) and auto-detecting the active board from `mantle.toml`.
-  - `textDocument/documentSymbol`, cross-file `textDocument/references`, `textDocument/inlayHint` (inferred `let` types, MMIO absolute addresses, and `.stack_sizes` frame bytes from built ELFs), and `textDocument/semanticTokens/full` (plus standalone TextMate grammar in `editors/syntaxes/mantle.tmLanguage.json`).
-- [x] **CMSIS-SVD generator upgrades (`src/svd.rs`)**
-  - Supports XML comment stripping (`<!-- ... -->`), nested `<cluster>` register groups (including strided cluster arrays), `<enumeratedValues>` → Mantle `enum`s, and `<interrupt>` → Cortex-M vector constants (`const IRQ_*: u32 = N;`).
-- [x] **Formatter indentation for `(...)` and `[...]` (`src/fmt.rs`)**
-  - Tracks parenthesis and bracket nesting alongside `{ ... }` braces so multi-line `asm(...)` calls, parameter lists, and array literals indent cleanly and idempotently.
-- [x] **CLI ergonomics**
-  - `mantle init` / `mantle new <name>` project scaffolding, `mantle clean`, `mantle disasm` (via `llvm-objdump`/`objdump`), and `mantle size --json` for CI tracking.
+Bridge from single-core MCUs to multi-core SoCs, DPUs, and non-coherent DMA hardware with explicit memory orderings, pragmatic SMP semantics, real `@no_alloc` enforcement, and declarative multi-region memory maps.
+
+- [ ] **Explicit atomic memory orderings & `cpu_relax()` intrinsic**
+  - Support explicit memory orderings (`Relaxed`, `Acquire`, `Release`, `AcqRel`, `SeqCst`) on `Atomic*` operations while preserving safe defaults (`Acquire` load, `Release` store, `AcqRel` RMW/CAS).
+  - Reject invalid orderings at compile time (e.g. `Release`/`AcqRel` on loads, `Acquire`/`AcqRel` on stores) and lower directly to exact LLVM atomic orderings with zero runtime libcalls.
+  - Add portable `cpu_relax()` intrinsic lowering to target spin-wait hints (`pause` on x86_64 and RISC-V `zihintpause`, `yield` on ARM/AArch64) for spinlocks and polling loops.
+- [ ] **SMP awareness (`[target] smp = true`) & `@per_core` statics**
+  - Add optional `smp = true` setting in `[target]` (`mantle.toml`) so the compiler knows code may execute concurrently across multiple cores/harts.
+  - Under `smp = true`, stop treating bare `critical { ... }` (local-core IRQ masking) as sufficient synchronization for global shared `static mut`s—guiding callers to atomics, `SpinLock<T>` / `IrqSpinLock<T>`, or `@per_core`.
+  - Add `@per_core` attribute for core-local `static mut` storage (dedicated `.percpu` section indexed via target core pointer / hart ID), preserving local-core `critical { ... }` and Policy 2 `E0601` race checking per core.
+- [ ] **Enforce `@no_alloc` across the call graph**
+  - Activate compile-time `E0303` propagation for Mantle's existing `@no_alloc` effect (alongside `@irq` / `@irq_safe`, which imply `@no_alloc`).
+  - Support an explicit `@alloc` boundary on opt-in pool/arena allocation methods so higher-level subsystems can use bounded `Arena` / `Slab<T, N>` handles while real-time and IRQ paths stay statically allocation-free.
+- [ ] **Multi-region declarative `[memory]` layouts & `mantle size` accounting**
+  - Extend `[memory]` in `mantle.toml` (`src/project.rs`, `src/layout.rs`) beyond fixed `flash`/`ram` to support arbitrary named regions (e.g. `tcm`, `dma`, `sram`, `bar`) with `origin`, `length`, permissions, and optional `noload` / section routing.
+  - Auto-generate `MEMORY {}` / `SECTIONS {}` rules and `__<region>_start` / `__<region>_end` linker symbols (validated against `extern symbol` `W0003`).
+  - Report per-region usage and linker overflow checks in `mantle size` (human-readable and `--json`).
+- [ ] **Hardware cache-maintenance intrinsics**
+  - Add built-in DMA/JIT cache intrinsics (`dcache_clean`, `dcache_invalidate`, `dcache_clean_invalidate`, `icache_invalidate`).
+  - Lower cleanly per target (`dc cvac`/`ivac`/`civac` + `ic ivau` on AArch64, `cbo.clean`/`inval`/`flush` + `fence.i` on RISC-V, `clflush`/`clflushopt` on x86_64, explicit no-op on hardware-coherent targets) with zero hidden runtime calls.
+
+---
+
+## Phase 3 — Dynamic Dispatch & Multi-Stack Kernels
+
+Enable heterogeneous runtime driver tables, C FFI callbacks, and preemptive multi-task schedulers while keeping Mantle's whole-program static safety guarantees intact.
+
+- [ ] **Effect-typed function pointers (`fn(...) -> R`)**
+  - Add first-class function pointer types carrying Mantle effects (`fn(u32) -> bool`, `@no_fp fn(u32)`, `@irq_safe fn(u32)`) plus C-ABI function pointers for `extern "C"` callbacks.
+  - Enforce sound effect subtyping/widening (`@irq_safe fn(...)` → `@no_fp fn(...)` → `fn(...)`) and `E0303` checking at indirect call sites.
+  - Support function pointers in structs (driver vtables), arrays (dispatch tables), parameters, and `static` tables (emitted cleanly into `.rodata`).
+- [ ] **Sound whole-program static analysis for indirect calls**
+  - Default to **closed address-taken target sets**: track all address-taken functions in MIR and link each indirect call site to matching concrete targets (filtered by signature, effects, and nominal/vtable group where applicable).
+  - Keep all four Mantle static analyses sound across indirect calls with zero annotation noise:
+    - Exact `.stack_sizes` worst-case stack budgeting (`src/stack_audit.rs`)
+    - Compile-time cycle/recursion detection including indirect recursion (`E0401`)
+    - Policy 2 cross-context IRQ race detection (`E0601`)
+    - `wait` volatile-dependency (`E0201`) and `critical` unbounded-`wait` (`E0603`) checks
+  - Optional `@stack(N)` cap on function pointer types (verified post-link against `.stack_sizes` at address-taken conversion sites) strictly as an opt-in contract for `extern "C"` callbacks or breaking overly conservative merged sets—never required by default across `-O0`/`-O2`/multi-arch builds.
+- [ ] **Multi-root / per-task stack auditing**
+  - Extend `src/stack_audit.rs` beyond a single global `@entry` budget to audit multiple independent stack roots (e.g. `@task(stack = "8K")` or per-task / per-core stack budgets).
+  - Prevent task spawners (`spawn(entry: fn() -> !, ...)`) from falsely charging a spawned task's stack onto the caller's stack; audit each task root (and shared vs dedicated IRQ stacks) against its own declared budget.
+  - Surface per-task stack trees and budgets in `mantle size` and `mantle lsp` inlay hints.
+
+---
+
+## Phase 4 — Flagship Cloud-Unikernel Target & Ecosystem
+
+Deliver a millisecond-booting `x86_64` unikernel target (QEMU + Firecracker) and a minimal, auditable package & `core` library story written once in final idiomatic Mantle.
+
+- [ ] **First-class `x86_64` PVH / Firecracker unikernel target (`x86_64-pvh`)** *(orthogonal to Phases 1–3; can be pulled forward anytime)*
+  - Add `x86_64-pvh` board profile emitting `XEN_ELFNOTE_PHYS32_ENTRY` so the linked ELF boots directly under both `qemu-system-x86_64 -kernel` and Firecracker / Cloud Hypervisor with zero BIOS/GRUB/ISO.
+  - Implement turnkey non-naked `@entry` `__mantle_reset` startup (32-bit protected mode → identity-mapped 2 MiB paging → 64-bit long mode, minimal GDT, `.bss` zeroing, 16-byte-aligned `__stack_top`, jump to entry).
+  - Auto-generate 256-entry IDT + `iretq` context-save trampolines for `@irq(vector = ...)` with accurate `irq_hw_frame_bytes` accounting in `.stack_sizes`.
+  - Support headless `mantle run` and `mantle test` on `x86_64-pvh` (COM1 serial output, `isa-debug-exit` clean shutdown, fault recovery for `@test(should_trap)`).
+  - Add reference `examples/hello_unikernel.mantle` demonstrating verified millisecond boot.
+- [ ] **Lightweight packages in `mantle.toml`**
+  - Add minimal `[dependencies]` support for local `path` and pinned `git` packages with deterministic resolution and a simple lockfile (preserving Mantle's zero-external-crate pure-Rust compiler).
+  - Support package-scoped imports honoring `export` visibility boundaries across `mantle check`, `mantle build`, `mantle test`, `mantle fmt`, and `mantle lsp`.
+- [ ] **Zero-bloat `core` & reference driver library**
+  - Provide a tiny, auditable, zero-hidden-runtime-call `core` library built with Phases 1–3 primitives:
+    - `Option<T>`, `Result<T, E>`, `Ring<T, const N>`, `Slab<T, const N>`, `Arena`, `SpinLock<T>`, `IrqSpinLock<T>`, `PhysAddr` / `VirtAddr` / `UserPtr<T>`.
+    - Stack-bounded, allocation-free formatting/logging helpers (zero hidden libc/runtime calls).
+    - Reference hardware/virtual drivers (VirtIO queues, PCIe ECAM enumeration, virtio-net/virtio-blk/NVMe building blocks) verified under `mantle test`.

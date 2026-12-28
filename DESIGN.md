@@ -1,12 +1,12 @@
 # Mantle Language Design (`DESIGN.md`)
 
-**Mantle** is a bare-metal systems programming language built from scratch in Rust. It targets freestanding hardware (starting with `riscv64`) where C is too footgun-prone and full borrow-checked/runtime-heavy toolchains add unnecessary friction.
+**Mantle** is a bare-metal systems programming language built from scratch in Rust. It targets direct-to-hardware software—from single-core MCU firmware to multi-core SoCs, microkernels, cloud unikernels, DPDK-style I/O engines, and hardware control planes—where C is too footgun-prone and full borrow-checked or runtime-heavy toolchains add unnecessary friction.
 
 ---
 
 ## 1. Core Thesis & Non-Goals
 
-Mantle is designed around three pillars:
+Mantle is designed around four pillars:
 
 1. **Static bare-metal safety (without a borrow checker)**
    - **Compile-time effect tracking:** `@no_fp`, `@irq_safe`, `@no_alloc`, `@naked` checked across the call graph.
@@ -24,11 +24,15 @@ Mantle is designed around three pillars:
    - Single tool: `mantle check`, `mantle build`, `mantle run` (boots directly in QEMU with UART streamed to the terminal and clean exit).
    - Fast pure-Rust compiler: zero-copy lexer, arena-indexed AST/HIR/MIR, textual LLVM IR (`.ll`) → `clang` + `ld.lld` (zero C++ `libLLVM` bindings), `-O2`/`-Oz` optimization, sub-second iteration.
 
-### Deliberate Non-Goals (v1)
+4. **Purpose-driven minimalism**
+   - Every feature added to Mantle must have a distinct, concrete purpose that moves the language toward its target domains (firmware, microkernels, unikernels, I/O engines, and hardware control planes) while preserving static auditability, zero hidden runtime calls, and a fast zero-dependency compiler.
+   - Prefer small, composable, zero-cost building blocks (e.g. monomorphized containers, `@transparent` wrappers, `export` encapsulation) over redundant compiler magic or overlapping syntax.
+
+### Deliberate Non-Goals
 - No borrow checker, lifetime annotations, or async/await runtime.
 - No implicit heap allocator, standard C library, or runtime startup bloat.
 - No C++ `libLLVM` FFI dependency in the compiler.
-- No generics, trait solver, or macro system in v1 (keep the core tiny and solid first).
+- No trait solver or macro system (keep type-checking, monomorphization, and diagnostics simple, fast, and predictable; v1 also kept generics out while solidifying the core).
 
 ---
 
@@ -368,3 +372,5 @@ All planned milestones for Mantle v1 are implemented:
 - **Bare-Metal Testing & Diagnostics:** `@test` + `assert`/`assert_eq` + headless QEMU `mantle test` with hardware-trap recovery, DWARF `-g`/`--debug` + `mantle run --gdb`, and `mantle size` section + call-graph stack tree.
 - **DMA & Linker Symbol Access:** `extern static` unmangled linker symbols and type-enforced `*volatile`/`[]volatile` pointers/slices with `wait` integration and pointer slicing (`ptr[lo..hi]`).
 - **Editor Tooling & Reference Examples:** Comment-preserving `mantle fmt`, zero-dependency `mantle lsp` (inline diagnostics, hardware-aware MMIO/bitfield hover, go-to-definition, formatting), and multi-arch reference firmware in `examples/`.
+
+Post-v1 phases expanding Mantle from single-core MCU firmware to multi-core kernels, cloud unikernels, DPDK-style I/O engines, and hardware control planes are tracked in [`docs/roadmap.md`](docs/roadmap.md).
