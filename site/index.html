@@ -1,0 +1,780 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Mantle — Bare-Metal Systems Programming Language</title>
+  <meta name="description" content="A bare-metal systems programming language with static MMIO, interrupt, and stack-budget safety, no borrow checker, and a sub-100ms edit-to-QEMU loop." />
+  <meta property="og:title" content="Mantle — Bare-Metal Systems Programming Language" />
+  <meta property="og:description" content="Bare-metal systems programming from MCUs and drivers to microkernels and cloud unikernels—static hardware safety, zero hidden runtime calls, sub-100ms QEMU loop." />
+  <meta property="og:type" content="website" />
+  <meta property="og:image" content="icon-128.png" />
+  <meta name="theme-color" content="#0B0E14" />
+  <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+  <link rel="apple-touch-icon" href="icon-128.png" />
+  <style>
+    :root {
+      --bg: #0B0E14;
+      --bg-elev: #121620;
+      --bg-code: #0E1119;
+      --border: #1F2636;
+      --border-strong: #2D374D;
+      --text: #F1F5F9;
+      --text-muted: #94A3B8;
+      --text-dim: #64748B;
+      --crimson: #E14938;
+      --crimson-soft: rgba(225, 73, 56, 0.14);
+      --ember: #FF7A33;
+      --ember-soft: rgba(255, 122, 51, 0.14);
+      --gold: #F59E0B;
+      --teal: #2DD4BF;
+      --radius: 12px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      --font-mono: ui-monospace, "JetBrains Mono", "Fira Code", "SFMono-Regular", Menlo, Consolas, monospace;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html {
+      scroll-behavior: smooth;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    body {
+      background:
+        radial-gradient(900px 420px at 50% -120px, rgba(225, 73, 56, 0.13), transparent 70%),
+        var(--bg);
+      line-height: 1.6;
+    }
+
+    a { color: inherit; text-decoration: none; }
+
+    .container {
+      width: 100%;
+      max-width: 1060px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Nav */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      background: rgba(11, 14, 20, 0.82);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .nav {
+      height: 60px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-family: var(--font-mono);
+      font-weight: 700;
+      font-size: 16px;
+      letter-spacing: 0.02em;
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 22px;
+      font-size: 14px;
+      color: var(--text-muted);
+    }
+
+    .nav-links a:hover { color: var(--text); }
+
+    .nav-gh {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-muted);
+      transition: color 0.15s ease;
+    }
+
+    .nav-gh:hover { color: var(--text); }
+
+    /* Hero */
+    .hero {
+      padding: 72px 0 56px;
+      text-align: center;
+    }
+
+    .hero-mark {
+      margin: 0 auto 20px;
+      display: block;
+      filter: drop-shadow(0 12px 32px rgba(225, 73, 56, 0.18));
+    }
+
+    .hero h1 {
+      font-size: clamp(32px, 5vw, 52px);
+      font-weight: 800;
+      letter-spacing: -0.03em;
+      line-height: 1.1;
+      max-width: 780px;
+      margin: 0 auto 18px;
+    }
+
+    .hero h1 .accent {
+      color: var(--crimson);
+    }
+
+    .hero-sub {
+      font-size: clamp(16px, 2vw, 19px);
+      color: var(--text-muted);
+      max-width: 680px;
+      margin: 0 auto 32px;
+    }
+
+    .install-box {
+      max-width: 780px;
+      margin: 0 auto 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: var(--bg-code);
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      padding: 10px 12px 10px 16px;
+      text-align: left;
+    }
+
+    .install-cmd {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      color: var(--text);
+      overflow-x: auto;
+      white-space: nowrap;
+      scrollbar-width: none;
+    }
+
+    .install-cmd::-webkit-scrollbar { display: none; }
+    .install-cmd .prompt { color: var(--crimson); user-select: none; margin-right: 8px; }
+
+    .copy-btn {
+      flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 34px;
+      height: 34px;
+      color: var(--text-muted);
+      background: var(--bg-elev);
+      border: 1px solid var(--border-strong);
+      border-radius: 7px;
+      cursor: pointer;
+      transition: border-color 0.15s ease, color 0.15s ease;
+    }
+
+    .copy-btn:hover { border-color: var(--ember); color: var(--text); }
+    .copy-btn.copied { border-color: var(--teal); color: var(--teal); }
+
+    .hero-actions {
+      display: flex;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 14px;
+      font-weight: 600;
+      padding: 10px 18px;
+      border-radius: 9px;
+      transition: transform 0.12s ease, border-color 0.15s ease, background 0.15s ease;
+    }
+
+    .btn-primary {
+      background: var(--crimson);
+      color: #fff;
+      border: 1px solid var(--crimson);
+    }
+
+    .btn-primary:hover { background: #cf3d2d; border-color: #cf3d2d; }
+
+    /* Sections */
+    section {
+      padding: 56px 0;
+      border-top: 1px solid var(--border);
+    }
+
+    .section-kicker {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--ember);
+      margin-bottom: 8px;
+    }
+
+    .section-title {
+      font-size: clamp(24px, 3vw, 32px);
+      font-weight: 750;
+      letter-spacing: -0.02em;
+      margin-bottom: 12px;
+    }
+
+    .section-lead {
+      font-size: 15.5px;
+      color: var(--text-muted);
+      max-width: 640px;
+      margin-bottom: 28px;
+    }
+
+    /* Code showcase */
+    .split {
+      display: grid;
+      grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr);
+      gap: 32px;
+      align-items: start;
+    }
+
+    .callout-list {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      margin-top: 20px;
+    }
+
+    .callout-list li {
+      padding-left: 14px;
+      border-left: 2px solid var(--border-strong);
+      font-size: 14.5px;
+      color: var(--text-muted);
+    }
+
+    .callout-list li strong {
+      color: var(--text);
+      display: block;
+      margin-bottom: 2px;
+    }
+
+    .code-card {
+      background: var(--bg-code);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius);
+      overflow: hidden;
+    }
+
+    .code-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 10px 16px;
+      background: var(--bg-elev);
+      border-bottom: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .code-badge {
+      color: var(--ember);
+      font-size: 11px;
+      white-space: nowrap;
+    }
+
+    p code, li code {
+      font-family: var(--font-mono);
+      font-size: 0.88em;
+      color: #CBD5E1;
+    }
+
+    pre.code {
+      padding: 18px 20px;
+      overflow-x: auto;
+      font-family: var(--font-mono);
+      font-size: 13px;
+      line-height: 1.6;
+      color: #E2E8F0;
+    }
+
+    .kw { color: #F97583; }
+    .ty { color: #56D4DD; }
+    .attr { color: #FF9E64; }
+    .num { color: #F5B841; }
+    .str { color: #9ECE6A; }
+    .cm { color: #64748B; }
+    .fn { color: #93C5FD; }
+
+    .term-foot {
+      padding: 12px 20px;
+      background: #080A0F;
+      border-top: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.55;
+      color: var(--text-muted);
+    }
+
+    .term-foot .cmd { color: var(--text); }
+    .term-foot .out { color: var(--teal); }
+
+    /* Pillars */
+    .pillars {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+
+    .pillar {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 22px;
+    }
+
+    .pillar h3 {
+      font-size: 16px;
+      font-weight: 700;
+      margin-bottom: 8px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .pillar-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 2px;
+      transform: rotate(45deg);
+      background: var(--ember);
+      flex-shrink: 0;
+    }
+
+    .pillar p {
+      font-size: 14px;
+      color: var(--text-muted);
+    }
+
+    /* Benchmarks */
+    .table-wrap {
+      overflow-x: auto;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13.5px;
+    }
+
+    th, td {
+      padding: 12px 16px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+
+    th {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+      background: rgba(255, 255, 255, 0.02);
+    }
+
+    tr:last-child td { border-bottom: none; }
+    td.num-col, th.num-col { text-align: right; font-family: var(--font-mono); }
+    .win { color: var(--teal); font-weight: 700; }
+
+    /* Targets & docs */
+    .chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 28px;
+    }
+
+    .chip {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text);
+      background: var(--bg-elev);
+      border: 1px solid var(--border-strong);
+      border-radius: 8px;
+      padding: 6px 11px;
+    }
+
+    .doc-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    .doc-card {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+      transition: border-color 0.15s ease;
+    }
+
+    .doc-card:hover { border-color: var(--crimson); }
+
+    .doc-card h4 {
+      font-size: 14.5px;
+      font-weight: 700;
+      margin-bottom: 5px;
+      color: var(--text);
+    }
+
+    .doc-card p {
+      font-size: 13px;
+      color: var(--text-muted);
+    }
+
+    /* Footer */
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 32px 0 44px;
+      color: var(--text-dim);
+      font-size: 13px;
+    }
+
+    .foot-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 16px;
+    }
+
+    .foot-links {
+      display: flex;
+      gap: 18px;
+      flex-wrap: wrap;
+    }
+
+    .foot-links a:hover { color: var(--text); }
+
+    @media (max-width: 820px) {
+      .split { grid-template-columns: 1fr; }
+      .pillars { grid-template-columns: 1fr; }
+      .doc-grid { grid-template-columns: 1fr; }
+      .nav-links a:not(.nav-gh) { display: none; }
+    }
+  </style>
+</head>
+<body>
+
+  <header>
+    <div class="container nav">
+      <a class="brand" href="#">
+        <svg width="26" height="26" viewBox="0 0 128 128" fill="none" aria-hidden="true">
+          <path d="M 29.35 102.65 A 49 49 0 1 1 98.65 102.65" stroke="#E14938" stroke-width="11" stroke-linecap="butt"/>
+          <path d="M 43 92 V 52 L 64 73 L 85 52 V 92" stroke="#F8FAFC" stroke-width="10" stroke-linejoin="miter" stroke-linecap="square"/>
+          <polygon points="64,90 73,99 64,108 55,99" fill="#FF7A33"/>
+        </svg>
+        <span>mantle</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#example">Example</a>
+        <a href="#features">Safety</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#docs">Docs</a>
+        <a class="nav-gh" href="https://github.com/j4crev/mantle" target="_blank" rel="noopener" aria-label="GitHub" title="GitHub">
+          <svg width="20" height="20" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/>
+          </svg>
+        </a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <!-- Hero -->
+    <div class="container hero">
+      <svg class="hero-mark" width="84" height="84" viewBox="0 0 128 128" fill="none" aria-label="Mantle logo">
+        <rect width="128" height="128" rx="26" fill="#13161F"/>
+        <path d="M 35.7 96.3 A 40 40 0 1 1 92.3 96.3" stroke="#E14938" stroke-width="9.5" stroke-linecap="butt"/>
+        <path d="M 46.5 87 V 54.5 L 64 72 L 81.5 54.5 V 87" stroke="#F8FAFC" stroke-width="8.5" stroke-linejoin="miter" stroke-linecap="square"/>
+        <polygon points="64,85.5 71.5,93 64,100.5 56.5,93" fill="#FF7A33"/>
+      </svg>
+
+      <h1><span class="accent">Bare-metal</span> systems programming.</h1>
+      <p class="hero-sub">
+        Built for MCUs, drivers, microkernels, and cloud unikernels—with static MMIO, interrupt, and stack-budget safety, no borrow checker, and a sub-100ms edit-to-QEMU loop.
+      </p>
+
+      <div class="install-box">
+        <code class="install-cmd" id="install-cmd"><span class="prompt">$</span>curl -fsSL https://raw.githubusercontent.com/j4crev/mantle/main/install.sh | sh</code>
+        <button class="copy-btn" type="button" id="copy-btn" aria-label="Copy install command" title="Copy install command">
+          <svg id="copy-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
+            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="hero-actions">
+        <a class="btn btn-primary" href="https://github.com/j4crev/mantle/blob/main/docs/language-guide.md" target="_blank" rel="noopener">Read the Language Guide</a>
+      </div>
+    </div>
+
+    <!-- Code Example -->
+    <section id="example">
+      <div class="container split">
+        <div>
+          <div class="section-kicker">Hardware-First Syntax</div>
+          <h2 class="section-title">Write hardware, not linker scripts.</h2>
+          <p class="section-lead">
+            Registers, access modes, and volatile polling are first-class language constructs checked by the compiler—not fragile pointer casts.
+          </p>
+          <ul class="callout-list">
+            <li>
+              <strong>Checked MMIO blocks</strong>
+              Declare exact register offsets, widths, bitfields, and ro/wo/rw/w1c modes. Reading a write-only register or writing a read-only field is a compile error.
+            </li>
+            <li>
+              <strong>Verified volatile polling</strong>
+              <code>wait Uart0.lsr.tx_empty;</code> guarantees the polled condition depends on a volatile hardware or atomic read—catching accidental infinite loops statically.
+            </li>
+            <li>
+              <strong>One command to QEMU</strong>
+              Built-in board profiles generate <code>link.ld</code>, audit the final ELF for hidden runtime calls and worst-case stack depth, and boot directly in QEMU.
+            </li>
+          </ul>
+        </div>
+
+        <div class="code-card">
+          <div class="code-head">
+            <span>examples/hello_uart.mantle</span>
+            <span class="code-badge">riscv64-qemu-virt</span>
+          </div>
+          <pre class="code"><span class="kw">mmio</span> <span class="ty">Uart0</span> @ <span class="num">0x1000_0000</span> {
+    thr: <span class="kw">wo</span> <span class="ty">u8</span> @ <span class="num">0x00</span>,
+    lsr: <span class="kw">ro</span> <span class="ty">u8</span> @ <span class="num">0x05</span> {
+        tx_empty: <span class="kw">bit</span> <span class="num">5</span>,
+    },
+}
+
+<span class="kw">mmio</span> <span class="ty">Power</span> @ <span class="num">0x0010_0000</span> {
+    finisher: <span class="kw">wo</span> <span class="ty">u32</span> @ <span class="num">0x00</span>,
+}
+
+<span class="kw">fn</span> <span class="fn">uart_putc</span>(c: <span class="ty">u8</span>) {
+    <span class="kw">wait</span> <span class="ty">Uart0</span>.lsr.tx_empty;
+    <span class="ty">Uart0</span>.thr = c;
+}
+
+<span class="kw">fn</span> <span class="fn">uart_puts</span>(s: []<span class="kw">const</span> <span class="ty">u8</span>) {
+    <span class="kw">for</span> b <span class="kw">in</span> s { <span class="fn">uart_putc</span>(b); }
+}
+
+<span class="attr">@entry</span>
+<span class="kw">fn</span> <span class="fn">kmain</span>() -> ! {
+    <span class="fn">uart_puts</span>(<span class="str">"hello from mantle\n"</span>);
+    <span class="ty">Power</span>.finisher = <span class="num">0x5555</span>;
+    <span class="kw">loop</span> { <span class="kw">asm</span>(<span class="str">"wfi"</span>); }
+}</pre>
+          <div class="term-foot">
+            <div><span class="cmd">$ mantle run examples/hello_uart.mantle</span></div>
+            <div class="out">hello from mantle</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Pillars -->
+    <section id="features">
+      <div class="container">
+        <div class="section-kicker">Core Guarantees</div>
+        <h2 class="section-title">Static bare-metal safety without ceremony.</h2>
+        <p class="section-lead">
+          Every feature earns its keep for firmware, kernel, and driver engineering—keeping the language small, predictable, and inspectable down to the emitted assembly.
+        </p>
+
+        <div class="pillars">
+          <div class="pillar">
+            <h3><span class="pillar-dot"></span>Static Safety, No Borrow Checker</h3>
+            <p>Enforces MMIO access modes, interrupt and SMP data-race rules, no-FP/no-alloc call-graph boundaries, sound indirect-call analysis, preemptive <code>.stack_sizes</code> budgets, and zero hidden runtime calls.</p>
+          </div>
+          <div class="pillar">
+            <h3><span class="pillar-dot"></span>Hardware-First Ergonomics</h3>
+            <p>Native register/bitfield blocks, volatile status polling, explicit atomic orderings, cache-maintenance intrinsics, predictable C-ordered layouts, and minimal monomorphized generics without trait-solver bloat.</p>
+          </div>
+          <div class="pillar">
+            <h3><span class="pillar-dot"></span>Zero-Boilerplate Workflow</h3>
+            <p>Built-in RISC-V, AArch64, ARM Cortex-M, and x86_64 PVH unikernel profiles auto-generate linker scripts, boot directly in QEMU, run headless <code>@test</code> suites, and generate register blocks from CMSIS-SVD.</p>
+          </div>
+          <div class="pillar">
+            <h3><span class="pillar-dot"></span>Pure-Rust, Zero-Dep Compiler</h3>
+            <p>Built from scratch with zero external crates and zero C++ <code>libLLVM</code> bindings. Emits clean textual LLVM IR compiled via <code>clang</code> and <code>ld.lld</code>, plus a built-in formatter and Language Server.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Benchmarks -->
+    <section id="benchmarks">
+      <div class="container">
+        <div class="section-kicker">Measured Performance</div>
+        <h2 class="section-title">C-parity codegen, millisecond builds.</h2>
+        <p class="section-lead">
+          Reproducible zero-dependency benchmarks (<code>cargo bench</code>) against freestanding C using the same <code>clang -O2/-Oz</code> + <code>ld.lld</code> backend and exact QEMU retired instruction counts (<code>minstret</code>).
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Benchmark</th>
+                <th class="num-col">Mantle</th>
+                <th class="num-col">Freestanding C</th>
+                <th class="num-col">Delta / Ratio</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>hello_uart .text (riscv64 -O2 / -Oz)</td>
+                <td class="num-col">72 B / 74 B</td>
+                <td class="num-col">72 B / 74 B</td>
+                <td class="num-col win">+0 B / +0 B</td>
+              </tr>
+              <tr>
+                <td>crc32 .text (Cortex-M4 -Oz)</td>
+                <td class="num-col">176 B (0 B stack)</td>
+                <td class="num-col">212 B (8 B stack)</td>
+                <td class="num-col win">-36 B</td>
+              </tr>
+              <tr>
+                <td>CRC32 4 KiB (checked math, minstret)</td>
+                <td class="num-col">180,228</td>
+                <td class="num-col">180,235</td>
+                <td class="num-col win">1.00×</td>
+              </tr>
+              <tr>
+                <td>Ring buffer 1k (AtomicUsize, minstret)</td>
+                <td class="num-col">19,466</td>
+                <td class="num-col">19,470</td>
+                <td class="num-col win">1.00×</td>
+              </tr>
+              <tr>
+                <td>Volatile DMA ring + 1 KiB slice (minstret)</td>
+                <td class="num-col">4,108</td>
+                <td class="num-col">4,112</td>
+                <td class="num-col win">1.00×</td>
+              </tr>
+              <tr>
+                <td>5,514-LOC HAL firmware (check / cold -O2)</td>
+                <td class="num-col">3.7 ms / 69.2 ms</td>
+                <td class="num-col">—</td>
+                <td class="num-col win">1.5 MLOC/s</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Targets & Docs -->
+    <section id="docs">
+      <div class="container">
+        <div class="section-kicker">Targets &amp; Documentation</div>
+        <h2 class="section-title">Built-in board profiles &amp; zero-bloat docs.</h2>
+        <p class="section-lead">
+          Target microcontrollers, SoCs, or Firecracker/QEMU cloud unikernels out of the box—or define custom memory regions in <code>mantle.toml</code>.
+        </p>
+
+        <div class="chips">
+          <span class="chip">riscv64-qemu-virt</span>
+          <span class="chip">riscv32-esp32c3</span>
+          <span class="chip">aarch64-qemu-virt</span>
+          <span class="chip">arm-cortex-m0+</span>
+          <span class="chip">arm-cortex-m4 / m4f</span>
+          <span class="chip">arm-cortex-m33</span>
+          <span class="chip">x86_64-freestanding</span>
+          <span class="chip">x86_64-pvh</span>
+        </div>
+
+        <div class="doc-grid">
+          <a class="doc-card" href="https://github.com/j4crev/mantle/blob/main/docs/language-guide.md" target="_blank" rel="noopener">
+            <h4>Language Guide →</h4>
+            <p>Types, MMIO blocks, generics, inline asm, imports, and multi-region mantle.toml manifests.</p>
+          </a>
+          <a class="doc-card" href="https://github.com/j4crev/mantle/blob/main/docs/bare-metal-safety.md" target="_blank" rel="noopener">
+            <h4>Bare-Metal Safety →</h4>
+            <p>Static MMIO rules, volatile polling, effect tracking, SMP checks, and .stack_sizes audits.</p>
+          </a>
+          <a class="doc-card" href="https://github.com/j4crev/mantle/blob/main/DESIGN.md" target="_blank" rel="noopener">
+            <h4>Architecture &amp; Design →</h4>
+            <p>Zero-dependency compiler pipeline, MIR/LLVM IR lowering, and linker layout generation.</p>
+          </a>
+          <a class="doc-card" href="https://github.com/j4crev/mantle/tree/main/examples" target="_blank" rel="noopener">
+            <h4>Examples →</h4>
+            <p>UART, timer scheduler, Cortex-M4 blinky, AArch64 boot, and live VirtIO-blk unikernel.</p>
+          </a>
+          <a class="doc-card" href="https://github.com/j4crev/mantle/blob/main/editors/README.md" target="_blank" rel="noopener">
+            <h4>Editor &amp; LSP Setup →</h4>
+            <p>Built-in Language Server (<code>mantle lsp</code>), VS Code extension, Neovim, Helix, and TextMate grammar.</p>
+          </a>
+          <a class="doc-card" href="https://github.com/j4crev/mantle/blob/main/llms.txt" target="_blank" rel="noopener">
+            <h4>AI Agent Docs (llms.txt) →</h4>
+            <p>Concise compiler map and Agent Skill (<code>SKILL.md</code>) for writing verified Mantle code with AI agents.</p>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container foot-inner">
+      <span>© 2026 Mantle · MIT License</span>
+      <div class="foot-links">
+        <a href="https://github.com/j4crev/mantle" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/j4crev/mantle/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="https://github.com/j4crev/mantle/issues" target="_blank" rel="noopener">Issues</a>
+        <a href="https://github.com/j4crev/mantle/blob/main/LICENSE" target="_blank" rel="noopener">License</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    const btn = document.getElementById("copy-btn");
+    const cmd = "curl -fsSL https://raw.githubusercontent.com/j4crev/mantle/main/install.sh | sh";
+    const copySvg = btn.innerHTML;
+    const checkSvg = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
+    btn.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(cmd);
+        btn.innerHTML = checkSvg;
+        btn.classList.add("copied");
+        btn.setAttribute("aria-label", "Copied");
+        setTimeout(() => {
+          btn.innerHTML = copySvg;
+          btn.classList.remove("copied");
+          btn.setAttribute("aria-label", "Copy install command");
+        }, 1800);
+      } catch {
+        // Ignore clipboard errors in restricted contexts.
+      }
+    });
+  </script>
+</body>
+</html>
