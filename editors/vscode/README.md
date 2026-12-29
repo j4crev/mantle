@@ -37,11 +37,11 @@ Syntax highlighting and full Language Server Protocol (LSP) integration for the 
 2. Install locally into VS Code (choose one):
    - **VS Code Remote-SSH (Linux host):**
      ```sh
-     ln -sfn "$(pwd)" ~/.vscode-server/extensions/mantle-lang.mantle-0.1.0
+     ln -sfn "$(pwd)" ~/.vscode-server/extensions/mantle-lang.mantle-0.2.0
      ```
    - **Local desktop VS Code:**
      ```sh
-     ln -sfn "$(pwd)" ~/.vscode/extensions/mantle-lang.mantle-0.1.0
+     ln -sfn "$(pwd)" ~/.vscode/extensions/mantle-lang.mantle-0.2.0
      ```
    - **Package as `.vsix` (works anywhere via `Extensions: Install from VSIX...`):**
      ```sh

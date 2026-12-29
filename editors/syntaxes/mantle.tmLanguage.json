@@ -121,7 +121,7 @@
       "patterns": [
         {
           "name": "support.function.builtin.mantle",
-          "match": "\\b(size_of|align_of|offset_of|clz|ctz|popcnt|bswap|bitrev|rotl|rotr|fence|dmb|dsb|isb|cpu_relax|dcache_clean|dcache_invalidate|dcache_clean_invalidate|icache_invalidate|assert|assert_eq)\\b(?=\\s*\\()"
+          "match": "\\b(size_of|align_of|offset_of|clz|ctz|popcnt|bswap|bitrev|rotl|rotr|fence|dmb|dsb|isb|cpu_relax|cpu_wait|tlb_invalidate|tlb_invalidate_addr|dcache_clean|dcache_invalidate|dcache_clean_invalidate|icache_invalidate|assert|assert_eq)\\b(?=\\s*\\()"
         }
       ]
     },

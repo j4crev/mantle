@@ -15,7 +15,7 @@ Install [**Mantle Language Support**](https://marketplace.visualstudio.com/items
 cd editors/vscode
 npm install
 # Symlink into your VS Code extensions dir (or ~/.vscode-server/extensions for Remote-SSH):
-ln -sfn "$(pwd)" ~/.vscode/extensions/mantle-lang.mantle-0.1.0
+ln -sfn "$(pwd)" ~/.vscode/extensions/mantle-lang.mantle-0.2.0
 ```
 
 Then run **Developer: Reload Window** in VS Code. See [editors/vscode/README.md](vscode/README.md) for settings, `.vsix` packaging, and Marketplace publishing steps.
