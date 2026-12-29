@@ -129,7 +129,7 @@ cargo test
 
 ### 4. Editor Support (VS Code / Cursor / Neovim / Helix)
 
-Install [**Mantle Language Support**](https://marketplace.visualstudio.com/items?itemName=mantle-lang.mantle) (`mantle-lang.mantle`) from the VS Code Marketplace (or grab the `.vsix` from [GitHub Releases](https://github.com/j4crev/mantle/releases) for Open VSX editors), and see [editors/README.md](editors/README.md) for Neovim, Helix, `bat`, and Shiki setup.
+Install **Mantle Language Support** (`mantle-lang.mantle`) from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=mantle-lang.mantle) or [Open VSX](https://open-vsx.org/extension/mantle-lang/mantle) (Cursor, Windsurf, VSCodium), or see [editors/README.md](editors/README.md) for Neovim, Helix, `bat`, and Shiki setup.
 
 ## CLI Usage
 
