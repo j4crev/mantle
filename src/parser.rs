@@ -2513,26 +2513,72 @@ impl<'a> Parser<'a> {
             };
 
             self.expect(TokenKind::LParen, "'('")?;
-            let class_tok = self.expect(TokenKind::Ident, "register class ('reg' or 'imm')")?;
-            let class_text = self.slice(class_tok);
-            self.expect(TokenKind::RParen, "')'")?;
-
-            let kind = match (dir_text, class_text) {
-                ("in", "reg") => AsmOperandKind::InReg,
-                ("in", "imm") => AsmOperandKind::InImm,
-                ("out", "reg") => AsmOperandKind::OutReg,
-                ("lateout", "reg") => AsmOperandKind::LateOutReg,
-                ("inout", "reg") => AsmOperandKind::InOutReg,
-                _ => {
+            let (kind, reg) = if self.at(TokenKind::StrLit) {
+                let reg_tok = self.bump();
+                let reg_name = match decode_string_literal(self.slice(reg_tok)) {
+                    Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                    Err(e) => {
+                        self.diags.error("E0023", reg_tok.span, e);
+                        return None;
+                    }
+                };
+                self.expect(TokenKind::RParen, "')'")?;
+                if reg_name.is_empty()
+                    || !reg_name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
                     self.diags.error(
-                        "E0010",
-                        dir_tok.span.merge(class_tok.span),
+                        "E0310",
+                        reg_tok.span,
                         format!(
-                            "unsupported asm operand '{dir_text}({class_text})' (expected 'in(reg)', 'in(imm)', 'out(reg)', 'lateout(reg)', or 'inout(reg)')"
+                            "invalid pinned asm register name '{reg_name}' (expected non-empty ASCII register name like \"a0\", \"x0\", or \"rax\")"
                         ),
                     );
                     return None;
                 }
+                let k = match dir_text {
+                    "in" => AsmOperandKind::InReg,
+                    "out" => AsmOperandKind::OutReg,
+                    "lateout" => AsmOperandKind::LateOutReg,
+                    "inout" => AsmOperandKind::InOutReg,
+                    _ => {
+                        self.diags.error(
+                            "E0010",
+                            dir_tok.span.merge(reg_tok.span),
+                            format!(
+                                "unsupported asm operand '{dir_text}(\"{reg_name}\")' (expected 'in', 'out', 'lateout', or 'inout')"
+                            ),
+                        );
+                        return None;
+                    }
+                };
+                (k, Some(reg_name))
+            } else {
+                let class_tok = self.expect(
+                    TokenKind::Ident,
+                    "register class ('reg', 'imm', or \"<reg>\")",
+                )?;
+                let class_text = self.slice(class_tok);
+                self.expect(TokenKind::RParen, "')'")?;
+                let k = match (dir_text, class_text) {
+                    ("in", "reg") => AsmOperandKind::InReg,
+                    ("in", "imm") => AsmOperandKind::InImm,
+                    ("out", "reg") => AsmOperandKind::OutReg,
+                    ("lateout", "reg") => AsmOperandKind::LateOutReg,
+                    ("inout", "reg") => AsmOperandKind::InOutReg,
+                    _ => {
+                        self.diags.error(
+                            "E0010",
+                            dir_tok.span.merge(class_tok.span),
+                            format!(
+                                "unsupported asm operand '{dir_text}({class_text})' (expected 'in(reg)', 'in(imm)', 'out(reg)', 'lateout(reg)', 'inout(reg)', or a pinned register like 'in(\"a0\")')"
+                            ),
+                        );
+                        return None;
+                    }
+                };
+                (k, None)
             };
 
             let expr = self.parse_expr()?;
@@ -2540,6 +2586,7 @@ impl<'a> Parser<'a> {
             operands.push(AsmOperand {
                 name,
                 kind,
+                reg,
                 expr,
                 span: op_span,
             });

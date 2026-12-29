@@ -9,7 +9,7 @@ This guide covers the Mantle syntax and semantics implemented in the current com
 ### Primitives & Hardware Floating Point
 - **Unsigned integers:** `u8`, `u16`, `u32`, `u64`, `usize` (64-bit on `riscv64`/`aarch64`, 32-bit on `arm-cortex-m4`)
 - **Signed integers:** `i8`, `i16`, `i32`, `i64`, `isize`
-- **Optional hardware floats:** `f32`, `f64` — enabled **only** on hardware-FPU board profiles (`riscv64-qemu-virt-fp`, `aarch64-qemu-virt`, and `arm-cortex-m4f` for single-precision `f32` only) and rejected on non-FPU targets or inside `@no_fp` / `@irq` / `@irq_safe` functions (`E0304`). Non-naked `@entry` automatically enables the hardware FPU (`mstatus.FS`, `CPACR_EL1`, or `SCB->CPACR`) in `__mantle_reset`.
+- **Optional hardware floats:** `f32`, `f64` — enabled **only** on hardware-FPU board profiles (`riscv64-qemu-virt-fp`, `aarch64-qemu-virt`, and `arm-cortex-m4f` for single-precision `f32` only) and rejected on non-FPU targets or inside `@no_fp` / `@irq` / `@irq_safe` functions (`E0304`). Non-naked `@entry` automatically enables the hardware FPU (`mstatus.FS`/`sstatus.FS`, `CPACR_EL1`/`CPTR_EL2`, or `SCB->CPACR`) in `__mantle_reset`.
 - **Core scalars:** `bool`, `()` (unit), `!` (never / diverging)
 - **Type aliases:** `type PhysAddr = usize;` (works across import namespaces; cycles rejected with `E0038`).
 
@@ -272,7 +272,7 @@ fn tx_packet(u: Uart, data: []const u8) {
 ### Hardware Bit & Barrier Intrinsics
 Built-in zero-overhead intrinsics emit single target instructions / LLVM intrinsics (never runtime libcalls):
 - **Bit manipulation (any integer width; `bswap` requires >= 16 bits):** `clz(x)`, `ctz(x)`, `popcnt(x)`, `bswap(x)`, `bitrev(x)`, `rotl(x, k)`, `rotr(x, k)`.
-- **Memory, spin-wait, & cache-maintenance intrinsics:** `fence()`, `dmb()`, `dsb()`, `isb()`, `cpu_relax()` (target spin-wait hint: `pause` on x86_64/RISC-V, `yield` on ARM/AArch64), and DMA/JIT cache maintenance `dcache_clean(addr: usize, len: usize)`, `dcache_invalidate(addr, len)`, `dcache_clean_invalidate(addr, len)`, `icache_invalidate(addr, len)`.
+- **Memory, wait/sleep, cache, & TLB intrinsics:** `fence()`, `dmb()`, `dsb()`, `isb()`, `cpu_relax()` (spin-wait hint: `pause` on x86_64/RISC-V, `yield` on ARM/AArch64), `cpu_wait()` (low-power core wait: `wfi` on RISC-V/ARM/AArch64, `hlt` on x86_64), TLB invalidation `tlb_invalidate()` / `tlb_invalidate_addr(vaddr: usize)` (`sfence.vma` on RISC-V, privilege- and SMP-aware `tlbi` + `dsb` + `isb` on AArch64, `cr3`/`invlpg` on x86_64, `dsb; isb` on Cortex-M), and DMA/JIT cache maintenance `dcache_clean(addr: usize, len: usize)`, `dcache_invalidate(addr, len)`, `dcache_clean_invalidate(addr, len)`, `icache_invalidate(addr, len)`.
 
 ### C / Assembly FFI (`extern fn`)
 Declare external freestanding C or assembly routines with `extern fn` or `extern "C" fn` (always unmangled):
@@ -362,9 +362,10 @@ fn atomic_add(x: u64) -> u64 {
 }
 ```
 
-- Named `{placeholder}` operands map cleanly to CPU registers and are validated at compile time (`E0313` for unknown placeholders, `E0312` for non-constant `in(imm)`):
+- Named `{placeholder}` and **pinned register** operands map cleanly to CPU registers and are validated at compile time (`E0310` for invalid/conflicting pinned registers, `E0313` for unknown placeholders, `E0312` for non-constant `in(imm)`):
   - `out(reg)` defaults to **early-clobber** (`=&r`) to prevent silent output/input register aliasing; use `lateout(reg)` for `"=r"`.
   - `inout(reg)` reads and writes the same register; `in(reg)` passes a register value; `in(imm)` passes a compile-time constant immediate.
+  - Pinned architectural registers (`in("a0")`, `out("a0")`, `lateout("a0")`, `inout("a0")`) bind directly to specific ABI registers for SBI/PSCI/SMC calls, syscalls, port I/O, and privilege-drop `mret`/`eret` handoffs without register-clobber hazards (e.g. `asm("mret", in("a0") hartid, in("a1") dtb, options(noreturn));`).
 - Use `clobber("memory", ...)` for memory/register clobbers and `options(noreturn, nomem, pure)` for control-flow/memory options (`sideeffect` is emitted by default unless `pure` is set).
 - `@naked` functions may only contain operand-free `asm(...)` statements (`E0301`).
 
@@ -374,10 +375,10 @@ fn atomic_add(x: u64) -> u64 {
 
 | Attribute | Purpose |
 | :--- | :--- |
-| `@entry` | Marks the program entry point (`() -> !`). Non-naked `@entry` automatically emits a target-native `__mantle_reset` startup trampoline (SP setup, `.data` copy from Flash, `.bss` zeroing, jump to entry); combine with `@naked` for a 100% manual assembly entry. |
+| `@entry` | Marks the program entry point (`() -> !`, or up to 4 single-register scalar/pointer/`@transparent` boot parameters such as `(hartid: usize, dtb: *const u8) -> !` on non-naked entries). Non-naked `@entry` automatically emits a target-native `__mantle_reset` startup trampoline (SP setup, `.data` copy from Flash, `.bss` zeroing, preserving incoming boot ABI registers `a0..a3` / `x0..x3` / PVH `%ebx->%rdi` / `rdi..rcx` / `r0..r3` when parameters are declared, then jumping to entry); combine with `@naked` (zero parameters) for a 100% manual assembly entry. |
 | `@task(stack = "8K")` | Marks an independent multi-task entry root (`(...) -> !`, emitted in `.text.task`). Audited independently in `.stack_sizes` against its own declared stack budget (plus preemptive `@irq` layers) without charging spawned task stacks onto callers that pass its function pointer to `spawn()`. |
 | `@naked` | Suppresses compiler prologue/epilogue; body may only contain `asm(...)` statements. |
-| `@irq` / `@irq(priority = N, vector = ...)` | Hardware interrupt handler: must be `() -> ()`, implies `@irq_safe` (`@no_fp` + `@no_alloc`), accounted for preemptively in `.stack_sizes` by priority group (default priority `0`), emits `"interrupt"="machine"` + `align 4` on RISC-V, installs into `.vectors` on Cortex-M (`vector = "systick" \| "nmi" \| "hard_fault" \| "svcall" \| "pendsv" \| "irqN" \| N`, `N >= 2`), and on AArch64 emits a 2048-byte aligned `VBAR_EL1` vector table + caller-saved context-save (`208 B`) + `eret` trampolines (`vector = "sync" \| "irq" \| "fiq" \| "serror"`). |
+| `@irq` / `@irq(priority = N, vector = ...)` | Hardware interrupt handler: must be `() -> ()`, implies `@irq_safe` (`@no_fp` + `@no_alloc`), accounted for preemptively in `.stack_sizes` by priority group (default priority `0`), emits `"interrupt"="machine"` (or `"supervisor"` under `privilege = "supervisor"`) + `align 4` on RISC-V, installs into `.vectors` on Cortex-M (`vector = "systick" \| "nmi" \| "hard_fault" \| "svcall" \| "pendsv" \| "irqN" \| N`, `N >= 2`), and on AArch64 emits a 2048-byte aligned `VBAR_EL1` (or `VBAR_EL2` under `privilege = "el2"`) vector table + caller-saved context-save (`208 B`) + `eret` trampolines (`vector = "sync" \| "irq" \| "fiq" \| "serror"`). |
 | `@test` / `@test(should_trap)` | Bare-metal unit test (`() -> ()`, cannot combine with `@entry`/`@irq`/`@naked`). Dead-stripped from normal builds; executed headlessly in QEMU via `mantle test [--filter <substr>]` alongside built-in `assert(cond)` and `assert_eq(a, b)`. `@test(should_trap)` expects a hardware trap and fails if the test completes normally. |
 | `@no_fp` | Statically forbids floating-point types/operations (`E0304`) and calls to non-`@no_fp` functions (`E0303`). |
 | `@irq_safe` | Implies `@no_fp` + `@no_alloc`; statically forbids calls to non-`@irq_safe` functions. |
@@ -437,6 +438,7 @@ board = "riscv64-qemu-virt" # Built-in: riscv64-qemu-virt, riscv64-qemu-virt-fp,
 opt = "2"                   # "0" | "2" | "z"
 format = "elf"              # "elf" | "bin" | "hex"
 # Optional custom target overrides (works with or without `board`):
+# privilege = "supervisor"  # Target privilege mode: "machine"|"supervisor" (RISC-V), "el1"|"el2" (AArch64)
 # smp = true                # Multi-core SMP mode: `critical` only guards `@per_core` statics
 # triple = "riscv32-unknown-none-elf"
 # ptr_bits = 32
@@ -475,4 +477,4 @@ stack = "64K"
 # sections = [".dma"]
 ```
 
-Memory sizes accept hex (`0x8000_0000`), plain bytes, or suffixes (`K`/`KiB`, `M`/`MiB`, `G`/`GiB`). Any CLI flag (`--board`, `--opt`, `--format`, `--linker-script`, `--link-obj`, `--filter`, `-o`) overrides or extends the manifest value.
+Memory sizes accept hex (`0x8000_0000`), plain bytes, or suffixes (`K`/`KiB`, `M`/`MiB`, `G`/`GiB`). Any CLI flag (`--board`, `--privilege`, `--opt`, `--format`, `--linker-script`, `--link-obj`, `--filter`, `-o`) overrides or extends the manifest value.

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::driver::{CompileOptions, OptLevel};
-use crate::layout::{BoardProfile, MemoryRegion};
+use crate::layout::{BoardProfile, MemoryRegion, PrivilegeMode};
 use crate::objfmt::OutputFormat;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +46,7 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
     let mut ptr_bits_override: Option<u8> = None;
     let mut has_fpu_override: Option<bool> = None;
     let mut smp_override: Option<bool> = None;
+    let mut privilege_override: Option<PrivilegeMode> = None;
     let mut march_override: Option<Option<String>> = None;
     let mut mcpu_override: Option<Option<String>> = None;
     let mut mabi_override: Option<Option<String>> = None;
@@ -165,6 +166,17 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
                         ));
                     }
                 });
+            }
+            ("target", "privilege") => {
+                let p = parse_toml_string(val, manifest_path, line_no)?;
+                let mode = PrivilegeMode::parse(&p).ok_or_else(|| {
+                    format!(
+                        "{}:{}: invalid target.privilege '{p}' (expected 'machine', 'supervisor', 'el1', 'el2', or 'default')",
+                        manifest_path.display(),
+                        line_no
+                    )
+                })?;
+                privilege_override = Some(mode);
             }
             ("target", "march") => {
                 let s = parse_toml_string(val, manifest_path, line_no)?;
@@ -374,6 +386,12 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
     if let Some(smp) = smp_override {
         board.smp = smp;
     }
+    if let Some(priv_mode) = privilege_override {
+        board.privilege = priv_mode;
+    }
+    board
+        .validate_privilege()
+        .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
     if let Some(m) = march_override {
         board.march = m;
     }

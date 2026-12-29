@@ -8,6 +8,52 @@ pub struct MemoryRegion {
     pub sections: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PrivilegeMode {
+    /// Board default: Machine mode on RISC-V, EL1 on AArch64, privileged on Cortex-M, ring 0 on x86_64.
+    #[default]
+    Default,
+    /// RISC-V Machine mode (`mstatus`, `"interrupt"="machine"`, `mret`).
+    Machine,
+    /// RISC-V Supervisor mode (`sstatus`, `"interrupt"="supervisor"`, `sret`).
+    Supervisor,
+    /// AArch64 Exception Level 1 (`CPACR_EL1`, `VBAR_EL1`, `tlbi vmalle1`).
+    El1,
+    /// AArch64 Exception Level 2 (`CPTR_EL2`, `VBAR_EL2`, `tlbi alle2`).
+    El2,
+}
+
+impl PrivilegeMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "default" => Some(Self::Default),
+            "machine" | "m" => Some(Self::Machine),
+            "supervisor" | "s" => Some(Self::Supervisor),
+            "el1" | "EL1" => Some(Self::El1),
+            "el2" | "EL2" => Some(Self::El2),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Machine => "machine",
+            Self::Supervisor => "supervisor",
+            Self::El1 => "el1",
+            Self::El2 => "el2",
+        }
+    }
+
+    pub fn is_riscv_supervisor(self) -> bool {
+        self == Self::Supervisor
+    }
+
+    pub fn is_aarch64_el2(self) -> bool {
+        self == Self::El2
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BoardProfile {
     pub name: String,
@@ -15,6 +61,7 @@ pub struct BoardProfile {
     pub ptr_bits: u8,
     pub has_fpu: bool,
     pub smp: bool,
+    pub privilege: PrivilegeMode,
     pub pvh_boot: bool,
     pub march: Option<String>,
     pub mcpu: Option<String>,
@@ -65,6 +112,34 @@ impl BoardProfile {
         "riscv64-qemu-virt, riscv64-qemu-virt-fp, riscv32-esp32c3, aarch64-qemu-virt, arm-cortex-m0+, arm-cortex-m4, arm-cortex-m4f, arm-cortex-m4-qemu, arm-cortex-m33, x86_64-freestanding, x86_64-pvh"
     }
 
+    pub fn validate_privilege(&self) -> Result<(), String> {
+        match self.privilege {
+            PrivilegeMode::Default => Ok(()),
+            PrivilegeMode::Machine | PrivilegeMode::Supervisor => {
+                if self.target_triple.starts_with("riscv") {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "privilege mode '{}' is only supported on RISC-V targets (current target: '{}')",
+                        self.privilege.as_str(),
+                        self.target_triple
+                    ))
+                }
+            }
+            PrivilegeMode::El1 | PrivilegeMode::El2 => {
+                if self.target_triple.starts_with("aarch64") {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "privilege mode '{}' is only supported on AArch64 targets (current target: '{}')",
+                        self.privilege.as_str(),
+                        self.target_triple
+                    ))
+                }
+            }
+        }
+    }
+
     pub fn riscv64_qemu_virt() -> Self {
         Self {
             name: "riscv64-qemu-virt".into(),
@@ -72,6 +147,7 @@ impl BoardProfile {
             ptr_bits: 64,
             has_fpu: false,
             smp: false,
+            privilege: PrivilegeMode::Default,
             pvh_boot: false,
             march: Some("rv64imac".into()),
             mcpu: None,
@@ -101,6 +177,7 @@ impl BoardProfile {
             ptr_bits: 64,
             has_fpu: true,
             smp: false,
+            privilege: PrivilegeMode::Default,
             pvh_boot: false,
             march: Some("rv64imafdc".into()),
             mcpu: None,
@@ -130,6 +207,7 @@ impl BoardProfile {
             ptr_bits: 32,
             has_fpu: false,
             smp: false,
+            privilege: PrivilegeMode::Default,
             pvh_boot: false,
             march: Some("rv32imac".into()),
             mcpu: None,
@@ -159,6 +237,7 @@ impl BoardProfile {
             ptr_bits: 64,
             has_fpu: true,
             smp: false,
+            privilege: PrivilegeMode::Default,
             pvh_boot: false,
             march: None,
             mcpu: Some("cortex-a53".into()),
@@ -188,6 +267,7 @@ impl BoardProfile {
             ptr_bits: 32,
             has_fpu: false,
             smp: false,
+            privilege: PrivilegeMode::Default,
             pvh_boot: false,
             march: None,
             mcpu: Some("cortex-m0plus".into()),
@@ -217,6 +297,7 @@ impl BoardProfile {
             ptr_bits: 32,
             has_fpu: false,
             smp: false,
+            privilege: PrivilegeMode::Default,
             pvh_boot: false,
             march: None,
             mcpu: Some("cortex-m4".into()),
@@ -246,6 +327,7 @@ impl BoardProfile {
             ptr_bits: 32,
             has_fpu: true,
             smp: false,
+            privilege: PrivilegeMode::Default,
             pvh_boot: false,
             march: None,
             mcpu: Some("cortex-m4".into()),
@@ -275,6 +357,7 @@ impl BoardProfile {
             ptr_bits: 32,
             has_fpu: false,
             smp: false,
+            privilege: PrivilegeMode::Default,
             pvh_boot: false,
             march: None,
             mcpu: Some("cortex-m4".into()),
@@ -304,6 +387,7 @@ impl BoardProfile {
             ptr_bits: 32,
             has_fpu: false,
             smp: false,
+            privilege: PrivilegeMode::Default,
             pvh_boot: false,
             march: None,
             mcpu: Some("cortex-m33".into()),
@@ -333,6 +417,7 @@ impl BoardProfile {
             ptr_bits: 64,
             has_fpu: false,
             smp: false,
+            privilege: PrivilegeMode::Default,
             pvh_boot: false,
             march: None,
             mcpu: None,
@@ -368,6 +453,7 @@ impl BoardProfile {
             ptr_bits: 64,
             has_fpu: false,
             smp: false,
+            privilege: PrivilegeMode::Default,
             pvh_boot: true,
             march: None,
             mcpu: None,

@@ -136,6 +136,8 @@ pub fn check_source(
             opt_for_size: false,
             elide_empty_reset_sections: false,
             pvh_boot: board.pvh_boot,
+            privilege: board.privilege,
+            smp: board.smp,
         },
         None,
     );
@@ -273,6 +275,8 @@ fn check_file_inner(
             opt_for_size,
             elide_empty_reset_sections: validate_builtin_linker_symbols,
             pvh_boot: board.pvh_boot,
+            privilege: board.privilege,
+            smp: board.smp,
         },
         debug_info.then_some(&files),
     );
@@ -661,6 +665,8 @@ pub fn test_file_filtered(
             opt_for_size: opts.opt == OptLevel::Oz,
             elide_empty_reset_sections: false,
             pvh_boot: opts.board.pvh_boot,
+            privilege: opts.board.privilege,
+            smp: opts.board.smp,
         },
         opts.debug_info.then_some(&files),
         &files,

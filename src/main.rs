@@ -8,7 +8,7 @@ use mantle::driver::{
     disasm_elf, test_file_filtered,
 };
 use mantle::fmt::format_source;
-use mantle::layout::BoardProfile;
+use mantle::layout::{BoardProfile, PrivilegeMode};
 use mantle::lsp;
 use mantle::objfmt::OutputFormat;
 use mantle::project::{clean_project, load_manifest, scaffold_project};
@@ -47,6 +47,7 @@ COMMANDS:
 
 OPTIONS:
     --board <name>      Target board profile ({boards})
+    --privilege <mode>  Target privilege mode (machine|supervisor on RISC-V, el1|el2 on AArch64)
     --opt <0|2|z>       Optimization level (default: 2)
     --format <elf|bin|hex> Output image format for 'build' (default: elf)
     --json              For 'size': emit machine-readable JSON for CI tracking
@@ -108,6 +109,7 @@ fn main() {
 
     let mut input: Option<PathBuf> = None;
     let mut cli_board: Option<BoardProfile> = None;
+    let mut cli_privilege: Option<PrivilegeMode> = None;
     let mut cli_opt: Option<OptLevel> = None;
     let mut cli_format: Option<OutputFormat> = None;
     let mut cli_emit_ll = false;
@@ -135,6 +137,24 @@ fn main() {
                         eprintln!(
                             "error: unknown board '{name}' (supported: {})",
                             BoardProfile::supported_names()
+                        );
+                        process::exit(2);
+                    }
+                }
+            }
+            "--privilege" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!(
+                        "error: --privilege requires a value (machine, supervisor, el1, el2)"
+                    );
+                    process::exit(2);
+                };
+                match PrivilegeMode::parse(val) {
+                    Some(p) => cli_privilege = Some(p),
+                    None => {
+                        eprintln!(
+                            "error: invalid --privilege '{val}' (expected machine, supervisor, el1, el2, or default)"
                         );
                         process::exit(2);
                     }
@@ -278,6 +298,13 @@ fn main() {
 
     if let Some(b) = cli_board {
         opts.board = b;
+    }
+    if let Some(p) = cli_privilege {
+        opts.board.privilege = p;
+    }
+    if let Err(e) = opts.board.validate_privilege() {
+        eprintln!("error: {e}");
+        process::exit(2);
     }
     if let Some(o) = cli_opt {
         opts.opt = o;

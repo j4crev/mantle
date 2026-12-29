@@ -5,6 +5,7 @@ use std::path::Path;
 
 use crate::ast::{BinaryOp, Endianness, RegWidth, UnaryOp};
 use crate::diag::{FileMap, Span};
+use crate::layout::PrivilegeMode;
 use crate::mir::*;
 use crate::sema::{
     AtomicKind, AtomicMethod, BarrierIntrinsicOp, BitIntrinsicOp, CacheIntrinsicOp, RotIntrinsicOp,
@@ -194,6 +195,8 @@ pub struct CodegenOptions {
     pub opt_for_size: bool,
     pub elide_empty_reset_sections: bool,
     pub pvh_boot: bool,
+    pub privilege: PrivilegeMode,
+    pub smp: bool,
 }
 
 pub fn emit_llvm_ir(
@@ -231,6 +234,8 @@ pub fn emit_llvm_ir_with_opt(
             opt_for_size,
             elide_empty_reset_sections: false,
             pvh_boot: false,
+            privilege: PrivilegeMode::Default,
+            smp: false,
         },
         debug_files,
         None,
@@ -337,6 +342,8 @@ pub fn emit_test_llvm_ir_with_opt(
             opt_for_size,
             elide_empty_reset_sections: false,
             pvh_boot: false,
+            privilege: PrivilegeMode::Default,
+            smp: false,
         },
         debug_files,
         Some((test_files, filter)),
@@ -835,9 +842,9 @@ fn emit_llvm_ir_inner(
         }
     }
 
-    // Compute which functions may transitively modify RISC-V `mstatus` (only if `critical` is used).
-    let fn_may_modify_mstatus = if is_riscv && any_emitted_critical {
-        compute_fn_may_modify_mstatus(program)
+    // Compute which functions may transitively modify RISC-V `mstatus`/`sstatus` (only if `critical` is used).
+    let fn_may_modify_status_csr = if is_riscv && any_emitted_critical {
+        compute_fn_may_modify_status_csr(program)
     } else {
         HashSet::new()
     };
@@ -861,7 +868,7 @@ fn emit_llvm_ir_inner(
             && !program.address_taken_fns.iter().any(|n| n == &func.name)
             && !asm_referenced_syms.contains(&func.name);
         let safe_csrw_saved = if is_riscv && any_emitted_critical && !func.meta.is_naked {
-            compute_safe_csrw_locals(program, func, &fn_may_modify_mstatus)
+            compute_safe_csrw_locals(program, func, &fn_may_modify_status_csr)
         } else {
             HashSet::new()
         };
@@ -872,6 +879,8 @@ fn emit_llvm_ir_inner(
             target_triple,
             ptr_bits,
             is_riscv,
+            cg_opts.privilege,
+            cg_opts.smp,
             test_mode,
             is_internal,
             &test_assert_msgs,
@@ -901,7 +910,14 @@ fn emit_llvm_ir_inner(
             emit_bss_zero: true,
             unroll_bss_zero: !opt_for_size,
         };
-        emit_test_harness(&mut out, program, target_triple, ptr_bits, test_filter);
+        emit_test_harness(
+            &mut out,
+            program,
+            target_triple,
+            ptr_bits,
+            cg_opts.privilege,
+            test_filter,
+        );
         writeln!(out).unwrap();
         emit_auto_reset(
             &mut out,
@@ -912,10 +928,17 @@ fn emit_llvm_ir_inner(
             false,
             false,
             cg_opts.pvh_boot,
+            cg_opts.privilege,
+            false,
             test_reset_plan,
         );
         writeln!(out).unwrap();
     } else if auto_reset && let Some(entry_name) = &program.entry_fn {
+        let preserve_boot_args = program
+            .functions
+            .iter()
+            .find(|f| f.meta.is_entry)
+            .is_some_and(|f| !f.params.is_empty());
         let reset_plan = compute_reset_section_plan(
             program,
             ptr_bits,
@@ -933,6 +956,8 @@ fn emit_llvm_ir_inner(
             has_aarch64_irq,
             has_x86_64_irq,
             cg_opts.pvh_boot,
+            cg_opts.privilege,
+            preserve_boot_args,
             reset_plan,
         );
         writeln!(out).unwrap();
@@ -975,9 +1000,14 @@ fn emit_llvm_ir_inner(
     writeln!(out, "attributes #2 = {{ noreturn nounwind }}").unwrap();
     writeln!(out, "attributes #3 = {{ nounwind }}").unwrap();
     if is_riscv {
+        let intr_mode = if cg_opts.privilege.is_riscv_supervisor() {
+            "supervisor"
+        } else {
+            "machine"
+        };
         writeln!(
             out,
-            "attributes #4 = {{ {size_attrs}nounwind nobuiltin \"no-builtins\" \"interrupt\"=\"machine\" }}"
+            "attributes #4 = {{ {size_attrs}nounwind nobuiltin \"no-builtins\" \"interrupt\"=\"{intr_mode}\" }}"
         )
         .unwrap();
     } else {
@@ -1022,6 +1052,8 @@ fn emit_function(
     target_triple: &str,
     ptr_bits: u8,
     is_riscv: bool,
+    privilege: PrivilegeMode,
+    smp: bool,
     test_mode: bool,
     is_internal: bool,
     test_assert_msgs: &HashMap<(u32, u32), (usize, usize)>,
@@ -1113,6 +1145,8 @@ fn emit_function(
         func,
         target_triple,
         ptr_bits,
+        privilege,
+        smp,
         tmp_counter: 0,
         test_mode,
         test_assert_msgs,
@@ -1135,6 +1169,8 @@ struct FnEmitter<'a, 'd> {
     func: &'a MirFunction,
     target_triple: &'a str,
     ptr_bits: u8,
+    privilege: PrivilegeMode,
+    smp: bool,
     tmp_counter: u32,
     test_mode: bool,
     test_assert_msgs: &'a HashMap<(u32, u32), (usize, usize)>,
@@ -1587,9 +1623,14 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                 let p_int = self.ptr_int();
                 let res = self.next_tmp();
                 if self.target_triple.starts_with("riscv") {
+                    let (csr, ie_bit) = if self.privilege.is_riscv_supervisor() {
+                        ("sstatus", 2u32)
+                    } else {
+                        ("mstatus", 8u32)
+                    };
                     writeln!(
                         self.out,
-                        "  {res} = call {p_int} asm sideeffect \"csrrci $0, mstatus, 8\", \"=&r,~{{memory}}\"() #3"
+                        "  {res} = call {p_int} asm sideeffect \"csrrci $0, {csr}, {ie_bit}\", \"=&r,~{{memory}}\"() #3"
                     )
                     .unwrap();
                 } else if self.target_triple.starts_with("aarch64") {
@@ -1628,20 +1669,25 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                     tmp
                 };
                 if self.target_triple.starts_with("riscv") {
+                    let (csr, ie_bit) = if self.privilege.is_riscv_supervisor() {
+                        ("sstatus", 2u32)
+                    } else {
+                        ("mstatus", 8u32)
+                    };
                     if self.safe_csrw_saved.contains(saved) {
                         // Provably no FPU, inline asm, or extern fn inside this critical region:
-                        // restoring full `mstatus` via `csrw` is bit-for-bit identical and saves `andi`.
+                        // restoring full `mstatus`/`sstatus` via `csrw` is bit-for-bit identical and saves `andi`.
                         writeln!(
                             self.out,
-                            "  call void asm sideeffect \"csrw mstatus, $0\", \"r,~{{memory}}\"({p_int} {s}) #3"
+                            "  call void asm sideeffect \"csrw {csr}, $0\", \"r,~{{memory}}\"({p_int} {s}) #3"
                         )
                         .unwrap();
                     } else {
-                        let mie = self.next_tmp();
-                        writeln!(self.out, "  {mie} = and {p_int} {s}, 8").unwrap();
+                        let ie = self.next_tmp();
+                        writeln!(self.out, "  {ie} = and {p_int} {s}, {ie_bit}").unwrap();
                         writeln!(
                             self.out,
-                            "  call void asm sideeffect \"csrs mstatus, $0\", \"r,~{{memory}}\"({p_int} {mie}) #3"
+                            "  call void asm sideeffect \"csrs {csr}, $0\", \"r,~{{memory}}\"({p_int} {ie}) #3"
                         )
                         .unwrap();
                     }
@@ -1726,7 +1772,90 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                     )
                     .unwrap();
                 }
+                BarrierIntrinsicOp::CpuWait => {
+                    let inst = if self.target_triple.starts_with("x86_64") {
+                        "hlt"
+                    } else {
+                        "wfi"
+                    };
+                    writeln!(
+                        self.out,
+                        "  call void asm sideeffect \"{inst}\", \"~{{memory}}\"() #3"
+                    )
+                    .unwrap();
+                }
+                BarrierIntrinsicOp::TlbInvalidate => {
+                    if self.target_triple.starts_with("riscv") {
+                        writeln!(
+                            self.out,
+                            "  call void asm sideeffect \"sfence.vma\", \"~{{memory}}\"() #3"
+                        )
+                        .unwrap();
+                    } else if self.target_triple.starts_with("aarch64") {
+                        let inst = match (self.privilege.is_aarch64_el2(), self.smp) {
+                            (true, true) => "tlbi alle2is\\0Adsb ish\\0Aisb",
+                            (true, false) => "tlbi alle2\\0Adsb sy\\0Aisb",
+                            (false, true) => "tlbi vmalle1is\\0Adsb ish\\0Aisb",
+                            (false, false) => "tlbi vmalle1\\0Adsb sy\\0Aisb",
+                        };
+                        writeln!(
+                            self.out,
+                            "  call void asm sideeffect \"{inst}\", \"~{{memory}}\"() #3"
+                        )
+                        .unwrap();
+                    } else if self.target_triple.starts_with("x86_64") {
+                        let tmp = self.next_tmp();
+                        writeln!(
+                            self.out,
+                            "  {tmp} = call i64 asm sideeffect \"movq %cr3, $0\\0Amovq $0, %cr3\", \"=&r,~{{memory}}\"() #3"
+                        )
+                        .unwrap();
+                    } else {
+                        writeln!(
+                            self.out,
+                            "  call void asm sideeffect \"dsb sy\\0Aisb\", \"~{{memory}}\"() #3"
+                        )
+                        .unwrap();
+                    }
+                }
             },
+            MirStmt::TlbInvalidateAddr(vaddr) => {
+                let v_val = self.emit_operand(vaddr);
+                let p_int = if self.ptr_bits == 32 { "i32" } else { "i64" };
+                if self.target_triple.starts_with("riscv") {
+                    writeln!(
+                        self.out,
+                        "  call void asm sideeffect \"sfence.vma $0, zero\", \"r,~{{memory}}\"({p_int} {v_val}) #3"
+                    )
+                    .unwrap();
+                } else if self.target_triple.starts_with("aarch64") {
+                    let page = self.next_tmp();
+                    writeln!(self.out, "  {page} = lshr i64 {v_val}, 12").unwrap();
+                    let inst = match (self.privilege.is_aarch64_el2(), self.smp) {
+                        (true, true) => "tlbi vae2is, $0\\0Adsb ish\\0Aisb",
+                        (true, false) => "tlbi vae2, $0\\0Adsb sy\\0Aisb",
+                        (false, true) => "tlbi vaae1is, $0\\0Adsb ish\\0Aisb",
+                        (false, false) => "tlbi vaae1, $0\\0Adsb sy\\0Aisb",
+                    };
+                    writeln!(
+                        self.out,
+                        "  call void asm sideeffect \"{inst}\", \"r,~{{memory}}\"(i64 {page}) #3"
+                    )
+                    .unwrap();
+                } else if self.target_triple.starts_with("x86_64") {
+                    writeln!(
+                        self.out,
+                        "  call void asm sideeffect \"invlpg ($0)\", \"r,~{{memory}}\"(i64 {v_val}) #3"
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        self.out,
+                        "  call void asm sideeffect \"dsb sy\\0Aisb\", \"r,~{{memory}}\"({p_int} {v_val}) #3"
+                    )
+                    .unwrap();
+                }
+            }
             MirStmt::CacheOp { op, addr, len } => {
                 let a_val = self.emit_operand(addr);
                 let l_val = self.emit_operand(len);
@@ -1815,16 +1944,21 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                 let mut arg_strs: Vec<String> = Vec::new();
 
                 for out in &asm.outputs {
-                    if out.early_clobber {
-                        constraints.push("=&r".into());
-                    } else {
-                        constraints.push("=r".into());
+                    match (&out.reg, out.early_clobber) {
+                        (Some(r), true) => constraints.push(format!("=&{{{r}}}")),
+                        (Some(r), false) => constraints.push(format!("={{{r}}}")),
+                        (None, true) => constraints.push("=&r".into()),
+                        (None, false) => constraints.push("=r".into()),
                     }
                 }
                 for inp in &asm.inputs {
                     match inp {
-                        MirAsmInput::Reg(op) => {
-                            constraints.push("r".into());
+                        MirAsmInput::Reg(op, reg) => {
+                            if let Some(r) = reg {
+                                constraints.push(format!("{{{r}}}"));
+                            } else {
+                                constraints.push("r".into());
+                            }
                             let v = self.emit_operand(op);
                             let lt = llvm_ty(&op.ty(), self.program, self.ptr_bits);
                             arg_strs.push(format!("{lt} {v}"));
@@ -1844,7 +1978,11 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                 }
                 for (out_idx, out) in asm.outputs.iter().enumerate() {
                     if let Some(tied_op) = &out.tied_input {
-                        constraints.push(out_idx.to_string());
+                        if let Some(r) = &out.reg {
+                            constraints.push(format!("{{{r}}}"));
+                        } else {
+                            constraints.push(out_idx.to_string());
+                        }
                         let v = self.emit_operand(tied_op);
                         let lt = llvm_ty(&tied_op.ty(), self.program, self.ptr_bits);
                         arg_strs.push(format!("{lt} {v}"));
@@ -2989,6 +3127,7 @@ fn emit_test_harness(
     program: &MirProgram,
     target_triple: &str,
     ptr_bits: u8,
+    privilege: PrivilegeMode,
     filter: Option<&str>,
 ) {
     let p_int = if ptr_bits == 32 { "i32" } else { "i64" };
@@ -3114,7 +3253,12 @@ fn emit_test_harness(
     if target_triple.starts_with("riscv") {
         // ABI-sound setjmp/longjmp wrapper + mret trap trampoline for RISC-V emitted via module asm
         // so LLVM treats `@__mantle_test_invoke` as a normal returning C-ABI function.
-        let invoke_asm = escape_llvm_asm(
+        let (epc_csr, ret_inst) = if privilege.is_riscv_supervisor() {
+            ("sepc", "sret")
+        } else {
+            ("mepc", "mret")
+        };
+        let invoke_asm = escape_llvm_asm(&format!(
             ".section .text.__mantle_test_invoke,\"ax\",@progbits\n\
              .globl __mantle_test_invoke\n\
              .type __mantle_test_invoke,@function\n\
@@ -3168,10 +3312,10 @@ fn emit_test_harness(
              la t0, __mantle_test_jmpbuf\n\
              ld sp, 0(t0)\n\
              la t0, __mantle_test_trap_resume\n\
-             csrw mepc, t0\n\
-             mret\n\
-             .size __mantle_test_trap, .-__mantle_test_trap",
-        );
+             csrw {epc_csr}, t0\n\
+             {ret_inst}\n\
+             .size __mantle_test_trap, .-__mantle_test_trap"
+        ));
         writeln!(out, "module asm \"{invoke_asm}\"").unwrap();
         writeln!(out, "declare dso_local i32 @__mantle_test_invoke(ptr) #0").unwrap();
 
@@ -3219,7 +3363,12 @@ fn emit_test_harness(
         writeln!(out, "}}").unwrap();
     } else if target_triple.starts_with("aarch64") {
         // ABI-sound setjmp/longjmp wrapper + VBAR_EL1 synchronous trap vector for AArch64.
-        let invoke_asm = escape_llvm_asm(
+        let elr_reg = if privilege.is_aarch64_el2() {
+            "elr_el2"
+        } else {
+            "elr_el1"
+        };
+        let invoke_asm = escape_llvm_asm(&format!(
             ".section .text.__mantle_test_invoke,\"ax\",@progbits\n\
              .globl __mantle_test_invoke\n\
              .type __mantle_test_invoke,@function\n\
@@ -3264,7 +3413,7 @@ fn emit_test_harness(
              mov sp, x1\n\
              adrp x0, __mantle_test_trap_resume\n\
              add x0, x0, :lo12:__mantle_test_trap_resume\n\
-             msr elr_el1, x0\n\
+             msr {elr_reg}, x0\n\
              eret\n\
              .size __mantle_test_trap, .-__mantle_test_trap\n\
              .section .text.__mantle_test_vectors,\"ax\",@progbits\n\
@@ -3286,8 +3435,8 @@ fn emit_test_harness(
              .balign 0x80\n\
              b __mantle_test_trap\n\
              .balign 0x80\n\
-             b __mantle_test_trap",
-        );
+             b __mantle_test_trap"
+        ));
         writeln!(out, "module asm \"{invoke_asm}\"").unwrap();
         writeln!(out, "declare dso_local i32 @__mantle_test_invoke(ptr) #0").unwrap();
 
@@ -3571,15 +3720,25 @@ fn emit_test_harness(
     writeln!(out, "define dso_local void @__mantle_test_runner() #0 {{").unwrap();
     writeln!(out, "entry:").unwrap();
     if target_triple.starts_with("riscv") {
+        let tvec = if privilege.is_riscv_supervisor() {
+            "stvec"
+        } else {
+            "mtvec"
+        };
         writeln!(
             out,
-            "  call void asm sideeffect \"la t0, __mantle_test_trap\\0Acsrw mtvec, t0\", \"~{{t0}}\"() #3"
+            "  call void asm sideeffect \"la t0, __mantle_test_trap\\0Acsrw {tvec}, t0\", \"~{{t0}}\"() #3"
         )
         .unwrap();
     } else if target_triple.starts_with("aarch64") {
+        let vbar = if privilege.is_aarch64_el2() {
+            "vbar_el2"
+        } else {
+            "vbar_el1"
+        };
         writeln!(
             out,
-            "  call void asm sideeffect \"adrp x0, __mantle_test_vectors\\0Aadd x0, x0, :lo12:__mantle_test_vectors\\0Amsr vbar_el1, x0\\0Aisb\", \"~{{x0}}\"() #3"
+            "  call void asm sideeffect \"adrp x0, __mantle_test_vectors\\0Aadd x0, x0, :lo12:__mantle_test_vectors\\0Amsr {vbar}, x0\\0Aisb\", \"~{{x0}}\"() #3"
         )
         .unwrap();
     } else if target_triple.starts_with("x86_64") {
@@ -3822,13 +3981,27 @@ fn emit_auto_reset(
     has_aarch64_irq: bool,
     has_x86_64_irq: bool,
     pvh_boot: bool,
+    privilege: PrivilegeMode,
+    preserve_boot_args: bool,
     plan: ResetSectionPlan,
 ) {
     let asm_body = if target_triple.starts_with("riscv") {
+        // Use `t0..t6` when preserving incoming boot arguments (`a0..a7`); otherwise use
+        // RVC-compressible `a0..a5` for smaller 16-bit compressed `.text.entry` code.
+        let (r0, r1, r2, r3, r4, r5, r6) = if preserve_boot_args {
+            ("t0", "t1", "t2", "t3", "t4", "t5", "t6")
+        } else {
+            ("a0", "a1", "a2", "a3", "a4", "a5", "t0")
+        };
         let mut s = String::from("la sp, __stack_top\n");
         if has_fpu {
-            // Enable RISC-V F/D extension in mstatus.FS (bits 14:13 = 01 Initial -> 0x2000)
-            s.push_str("li a0, 0x2000\ncsrs mstatus, a0\n");
+            // Enable RISC-V F/D extension in mstatus.FS / sstatus.FS (bits 14:13 = 01 Initial -> 0x2000)
+            let status_csr = if privilege.is_riscv_supervisor() {
+                "sstatus"
+            } else {
+                "mstatus"
+            };
+            writeln!(s, "li {r0}, 0x2000\ncsrs {status_csr}, {r0}").unwrap();
         }
         let (ld_op, st_op, step) = if ptr_bits == 32 {
             ("lw", "sw", 4u32)
@@ -3840,15 +4013,15 @@ fn emit_auto_reset(
             if !plan.unroll_data_copy {
                 writeln!(
                     s,
-                    "la a0, __data_load\n\
-                     la a1, __data_start\n\
-                     la a2, __data_end\n\
+                    "la {r0}, __data_load\n\
+                     la {r1}, __data_start\n\
+                     la {r2}, __data_end\n\
                      1:\n\
-                     bgeu a1, a2, 2f\n\
-                     {ld_op} a3, 0(a0)\n\
-                     {st_op} a3, 0(a1)\n\
-                     addi a0, a0, {step}\n\
-                     addi a1, a1, {step}\n\
+                     bgeu {r1}, {r2}, 2f\n\
+                     {ld_op} {r3}, 0({r0})\n\
+                     {st_op} {r3}, 0({r1})\n\
+                     addi {r0}, {r0}, {step}\n\
+                     addi {r1}, {r1}, {step}\n\
                      j 1b\n\
                      2:"
                 )
@@ -3856,32 +4029,32 @@ fn emit_auto_reset(
             } else {
                 writeln!(
                     s,
-                    "la a0, __data_load\n\
-                     la a1, __data_start\n\
-                     la a2, __data_end\n\
-                     sub a3, a2, a1\n\
-                     li a4, {step4}\n\
-                     bltu a3, a4, 6f\n\
-                     addi a3, a2, -{step4}\n\
+                    "la {r0}, __data_load\n\
+                     la {r1}, __data_start\n\
+                     la {r2}, __data_end\n\
+                     sub {r3}, {r2}, {r1}\n\
+                     li {r4}, {step4}\n\
+                     bltu {r3}, {r4}, 6f\n\
+                     addi {r3}, {r2}, -{step4}\n\
                      1:\n\
-                     bgtu a1, a3, 6f\n\
-                     {ld_op} a4, 0(a0)\n\
-                     {ld_op} a5, {s1}(a0)\n\
-                     {ld_op} t0, {s2}(a0)\n\
-                     {st_op} a4, 0(a1)\n\
-                     {st_op} a5, {s1}(a1)\n\
-                     {st_op} t0, {s2}(a1)\n\
-                     {ld_op} a4, {s3}(a0)\n\
-                     {st_op} a4, {s3}(a1)\n\
-                     addi a0, a0, {step4}\n\
-                     addi a1, a1, {step4}\n\
+                     bgtu {r1}, {r3}, 6f\n\
+                     {ld_op} {r4}, 0({r0})\n\
+                     {ld_op} {r5}, {s1}({r0})\n\
+                     {ld_op} {r6}, {s2}({r0})\n\
+                     {st_op} {r4}, 0({r1})\n\
+                     {st_op} {r5}, {s1}({r1})\n\
+                     {st_op} {r6}, {s2}({r1})\n\
+                     {ld_op} {r4}, {s3}({r0})\n\
+                     {st_op} {r4}, {s3}({r1})\n\
+                     addi {r0}, {r0}, {step4}\n\
+                     addi {r1}, {r1}, {step4}\n\
                      j 1b\n\
                      6:\n\
-                     bgeu a1, a2, 2f\n\
-                     {ld_op} a3, 0(a0)\n\
-                     {st_op} a3, 0(a1)\n\
-                     addi a0, a0, {step}\n\
-                     addi a1, a1, {step}\n\
+                     bgeu {r1}, {r2}, 2f\n\
+                     {ld_op} {r3}, 0({r0})\n\
+                     {st_op} {r3}, 0({r1})\n\
+                     addi {r0}, {r0}, {step}\n\
+                     addi {r1}, {r1}, {step}\n\
                      j 6b\n\
                      2:",
                     s1 = step,
@@ -3895,13 +4068,13 @@ fn emit_auto_reset(
             if !plan.unroll_bss_zero {
                 writeln!(
                     s,
-                    "la a0, __bss_start\n\
-                     la a1, __bss_end\n\
-                     li a2, 0\n\
+                    "la {r0}, __bss_start\n\
+                     la {r1}, __bss_end\n\
+                     li {r2}, 0\n\
                      3:\n\
-                     bgeu a0, a1, 4f\n\
-                     {st_op} a2, 0(a0)\n\
-                     addi a0, a0, {step}\n\
+                     bgeu {r0}, {r1}, 4f\n\
+                     {st_op} {r2}, 0({r0})\n\
+                     addi {r0}, {r0}, {step}\n\
                      j 3b\n\
                      4:"
                 )
@@ -3909,25 +4082,25 @@ fn emit_auto_reset(
             } else {
                 writeln!(
                     s,
-                    "la a0, __bss_start\n\
-                     la a1, __bss_end\n\
-                     li a4, 0\n\
-                     sub a2, a1, a0\n\
-                     li a3, {step4}\n\
-                     bltu a2, a3, 5f\n\
-                     addi a2, a1, -{step4}\n\
+                    "la {r0}, __bss_start\n\
+                     la {r1}, __bss_end\n\
+                     li {r4}, 0\n\
+                     sub {r2}, {r1}, {r0}\n\
+                     li {r3}, {step4}\n\
+                     bltu {r2}, {r3}, 5f\n\
+                     addi {r2}, {r1}, -{step4}\n\
                      3:\n\
-                     bgtu a0, a2, 5f\n\
-                     {st_op} a4, 0(a0)\n\
-                     {st_op} a4, {s1}(a0)\n\
-                     {st_op} a4, {s2}(a0)\n\
-                     {st_op} a4, {s3}(a0)\n\
-                     addi a0, a0, {step4}\n\
+                     bgtu {r0}, {r2}, 5f\n\
+                     {st_op} {r4}, 0({r0})\n\
+                     {st_op} {r4}, {s1}({r0})\n\
+                     {st_op} {r4}, {s2}({r0})\n\
+                     {st_op} {r4}, {s3}({r0})\n\
+                     addi {r0}, {r0}, {step4}\n\
                      j 3b\n\
                      5:\n\
-                     bgeu a0, a1, 4f\n\
-                     {st_op} a4, 0(a0)\n\
-                     addi a0, a0, {step}\n\
+                     bgeu {r0}, {r1}, 4f\n\
+                     {st_op} {r4}, 0({r0})\n\
+                     addi {r0}, {r0}, {step}\n\
                      j 5b\n\
                      4:",
                     s1 = step,
@@ -3940,78 +4113,105 @@ fn emit_auto_reset(
         writeln!(s, "tail {entry_name}").unwrap();
         s
     } else if target_triple.starts_with("aarch64") {
-        let mut s = String::from(
-            "adrp x0, __stack_top\n\
-             add x0, x0, :lo12:__stack_top\n\
-             mov sp, x0\n",
+        let (r0, r1, r2, r3) = if preserve_boot_args {
+            ("x9", "x10", "x11", "x12")
+        } else {
+            ("x0", "x1", "x2", "x3")
+        };
+        let mut s = format!(
+            "adrp {r0}, __stack_top\n\
+             add {r0}, {r0}, :lo12:__stack_top\n\
+             mov sp, {r0}\n"
         );
         if has_fpu {
-            // Enable FP/SIMD at EL1 via CPACR_EL1.FPEN = 0b11 (bits 21:20)
-            s.push_str("mov x0, #0x00300000\nmsr cpacr_el1, x0\nisb\n");
+            if privilege.is_aarch64_el2() {
+                // Allow FP/SIMD at EL2 by clearing CPTR_EL2.TFP (bit 10)
+                writeln!(
+                    s,
+                    "mrs {r0}, cptr_el2\nbic {r0}, {r0}, #0x400\nmsr cptr_el2, {r0}\nisb"
+                )
+                .unwrap();
+            } else {
+                // Enable FP/SIMD at EL1 via CPACR_EL1.FPEN = 0b11 (bits 21:20)
+                writeln!(s, "mov {r0}, #0x00300000\nmsr cpacr_el1, {r0}\nisb").unwrap();
+            }
         }
         if has_aarch64_irq {
-            // Install 2048-byte aligned VBAR_EL1 exception vector table
-            s.push_str(
-                "adrp x0, __mantle_aarch64_vectors\n\
-                 add x0, x0, :lo12:__mantle_aarch64_vectors\n\
-                 msr vbar_el1, x0\n\
-                 isb\n",
-            );
+            // Install 2048-byte aligned VBAR_EL1 / VBAR_EL2 exception vector table
+            let vbar = if privilege.is_aarch64_el2() {
+                "vbar_el2"
+            } else {
+                "vbar_el1"
+            };
+            writeln!(
+                s,
+                "adrp {r0}, __mantle_aarch64_vectors\n\
+                 add {r0}, {r0}, :lo12:__mantle_aarch64_vectors\n\
+                 msr {vbar}, {r0}\n\
+                 isb"
+            )
+            .unwrap();
         }
         if plan.emit_data_copy {
-            s.push_str(
-                "adrp x0, __data_load\n\
-                 add x0, x0, :lo12:__data_load\n\
-                 adrp x1, __data_start\n\
-                 add x1, x1, :lo12:__data_start\n\
-                 adrp x2, __data_end\n\
-                 add x2, x2, :lo12:__data_end\n\
+            writeln!(
+                s,
+                "adrp {r0}, __data_load\n\
+                 add {r0}, {r0}, :lo12:__data_load\n\
+                 adrp {r1}, __data_start\n\
+                 add {r1}, {r1}, :lo12:__data_start\n\
+                 adrp {r2}, __data_end\n\
+                 add {r2}, {r2}, :lo12:__data_end\n\
                  1:\n\
-                 cmp x1, x2\n\
+                 cmp {r1}, {r2}\n\
                  b.hs 2f\n\
-                 ldr x3, [x0], #8\n\
-                 str x3, [x1], #8\n\
+                 ldr {r3}, [{r0}], #8\n\
+                 str {r3}, [{r1}], #8\n\
                  b 1b\n\
-                 2:\n",
-            );
+                 2:"
+            )
+            .unwrap();
         }
         if plan.emit_bss_zero {
             if !plan.unroll_bss_zero {
-                s.push_str(
-                    "adrp x0, __bss_start\n\
-                     add x0, x0, :lo12:__bss_start\n\
-                     adrp x1, __bss_end\n\
-                     add x1, x1, :lo12:__bss_end\n\
+                writeln!(
+                    s,
+                    "adrp {r0}, __bss_start\n\
+                     add {r0}, {r0}, :lo12:__bss_start\n\
+                     adrp {r1}, __bss_end\n\
+                     add {r1}, {r1}, :lo12:__bss_end\n\
                      3:\n\
-                     cmp x0, x1\n\
+                     cmp {r0}, {r1}\n\
                      b.hs 4f\n\
-                     str xzr, [x0], #8\n\
+                     str xzr, [{r0}], #8\n\
                      b 3b\n\
-                     4:\n",
-                );
+                     4:"
+                )
+                .unwrap();
             } else {
-                s.push_str(
-                    "adrp x0, __bss_start\n\
-                     add x0, x0, :lo12:__bss_start\n\
-                     adrp x1, __bss_end\n\
-                     add x1, x1, :lo12:__bss_end\n\
-                     sub x2, x1, x0\n\
-                     cmp x2, #32\n\
+                writeln!(
+                    s,
+                    "adrp {r0}, __bss_start\n\
+                     add {r0}, {r0}, :lo12:__bss_start\n\
+                     adrp {r1}, __bss_end\n\
+                     add {r1}, {r1}, :lo12:__bss_end\n\
+                     sub {r2}, {r1}, {r0}\n\
+                     cmp {r2}, #32\n\
                      b.lo 5f\n\
-                     sub x2, x1, #32\n\
+                     sub {r2}, {r1}, #32\n\
                      3:\n\
-                     cmp x0, x2\n\
+                     cmp {r0}, {r2}\n\
                      b.hi 5f\n\
-                     stp xzr, xzr, [x0], #16\n\
-                     stp xzr, xzr, [x0], #16\n\
+                     stp xzr, xzr, [{r0}], #16\n\
+                     stp xzr, xzr, [{r0}], #16\n\
                      b 3b\n\
                      5:\n\
-                     cmp x0, x1\n\
+                     cmp {r0}, {r1}\n\
                      b.hs 4f\n\
-                     str xzr, [x0], #8\n\
+                     str xzr, [{r0}], #8\n\
                      b 5b\n\
-                     4:\n",
-                );
+                     4:"
+                )
+                .unwrap();
             }
         }
         writeln!(s, "b {entry_name}").unwrap();
@@ -4021,6 +4221,9 @@ fn emit_auto_reset(
         // Use 16-bit Thumb-1 PC-relative literal loads (`ldr rN, =sym`) + `ldmia`/`stmia`
         // auto-incrementing word transfers for minimum code size across all Cortex-M cores.
         let mut s = String::new();
+        if preserve_boot_args {
+            s.push_str("push {r0-r3}\n");
+        }
         if has_fpu {
             // Enable Cortex-M4F CP10/CP11 full access in SCB->CPACR (0xE000_ED88)
             s.push_str(
@@ -4059,6 +4262,9 @@ fn emit_auto_reset(
                  4:\n",
             );
         }
+        if preserve_boot_args {
+            s.push_str("pop {r0-r3}\n");
+        }
         writeln!(s, "bl {entry_name}").unwrap();
         s
     } else if target_triple.starts_with("x86_64") {
@@ -4075,6 +4281,14 @@ fn emit_auto_reset(
             );
         }
         s.push_str("leaq __stack_top(%rip), %rsp\nandq $$-16, %rsp\n");
+        if preserve_boot_args && !pvh_boot {
+            s.push_str(
+                "movq %rdi, %r12\n\
+                 movq %rsi, %r13\n\
+                 movq %rdx, %r14\n\
+                 movq %rcx, %r15\n",
+            );
+        }
         if plan.emit_bss_zero {
             s.push_str(
                 "leaq __bss_start(%rip), %rdi\n\
@@ -4092,6 +4306,20 @@ fn emit_auto_reset(
         }
         if has_x86_64_irq {
             s.push_str("call __mantle_x86_64_load_idt\n");
+        }
+        if preserve_boot_args {
+            if pvh_boot {
+                // PVH ABI passes physical `hvm_start_info` pointer in 32-bit `%ebx` (preserved
+                // across `__mantle_pvh_start`, `.bss` zeroing, and `__mantle_x86_64_load_idt`).
+                s.push_str("movl %ebx, %edi\n");
+            } else {
+                s.push_str(
+                    "movq %r12, %rdi\n\
+                     movq %r13, %rsi\n\
+                     movq %r14, %rdx\n\
+                     movq %r15, %rcx\n",
+                );
+            }
         }
         writeln!(s, "jmp {entry_name}").unwrap();
         s
@@ -4828,7 +5056,7 @@ fn compute_ssa_locals(func: &MirFunction, program: &MirProgram) -> Vec<bool> {
                         }
                     }
                     for inp in &asm.inputs {
-                        if let MirAsmInput::Reg(op) = inp {
+                        if let MirAsmInput::Reg(op, _) = inp {
                             check_op(op, bb_idx, stmt_idx, &def_loc, &mut eligible);
                         }
                     }
@@ -4837,6 +5065,9 @@ fn compute_ssa_locals(func: &MirFunction, program: &MirProgram) -> Vec<bool> {
                 MirStmt::CacheOp { addr, len, .. } => {
                     check_op(addr, bb_idx, stmt_idx, &def_loc, &mut eligible);
                     check_op(len, bb_idx, stmt_idx, &def_loc, &mut eligible);
+                }
+                MirStmt::TlbInvalidateAddr(vaddr) => {
+                    check_op(vaddr, bb_idx, stmt_idx, &def_loc, &mut eligible);
                 }
             }
         }
@@ -4949,6 +5180,7 @@ fn compute_fn_local_upper_bounds(func: &MirFunction, ptr_bits: u8) -> Vec<Option
                 | MirStmt::CriticalExit { .. }
                 | MirStmt::Barrier(_)
                 | MirStmt::CacheOp { .. }
+                | MirStmt::TlbInvalidateAddr(_)
                 | MirStmt::CallVoid { .. }
                 | MirStmt::IndirectCallVoid { .. } => {}
             }
@@ -5248,7 +5480,7 @@ fn stmt_uses_float(stmt: &MirStmt, func: &MirFunction) -> bool {
 
 /// Computes the set of function names that may transitively modify RISC-V `mstatus`
 /// (via inline `asm`, `extern fn`, or FP instructions when hardware FPU is enabled).
-fn compute_fn_may_modify_mstatus(program: &MirProgram) -> HashSet<String> {
+fn compute_fn_may_modify_status_csr(program: &MirProgram) -> HashSet<String> {
     let extern_names: HashSet<&str> = program.extern_fns.iter().map(|e| e.name.as_str()).collect();
     let mut dirty: HashSet<String> = HashSet::new();
     let mut calls: HashMap<&str, Vec<&str>> = HashMap::new();

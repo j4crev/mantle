@@ -4140,7 +4140,7 @@ fn kmain() -> ! {
         CodegenOptions {
             opt_for_size: true,
             elide_empty_reset_sections: true,
-            pvh_boot: false,
+            ..CodegenOptions::default()
         },
         None,
     );
@@ -4172,7 +4172,7 @@ fn kmain() -> ! {
         CodegenOptions {
             opt_for_size: true,
             elide_empty_reset_sections: true,
-            pvh_boot: false,
+            ..CodegenOptions::default()
         },
         None,
     );
@@ -4196,7 +4196,7 @@ fn kmain() -> ! {
         CodegenOptions {
             opt_for_size: true,
             elide_empty_reset_sections: true,
-            pvh_boot: false,
+            ..CodegenOptions::default()
         },
         None,
     );
@@ -5528,4 +5528,440 @@ fn bad_task() -> u32 { return 0; }
 "#,
         "E0302",
     );
+}
+
+#[test]
+fn target_privilege_mode_manifest_validation_and_ir() {
+    use mantle::codegen_llvm::{CodegenOptions, emit_test_llvm_ir_with_options};
+    use mantle::diag::FileMap;
+    use mantle::layout::PrivilegeMode;
+    use mantle::project::load_manifest;
+    use mantle::qemu::qemu_args;
+    use std::path::Path;
+
+    // 1. PrivilegeMode parsing and architecture validation
+    assert_eq!(
+        PrivilegeMode::parse("supervisor"),
+        Some(PrivilegeMode::Supervisor)
+    );
+    assert_eq!(PrivilegeMode::parse("el2"), Some(PrivilegeMode::El2));
+    assert_eq!(PrivilegeMode::parse("invalid"), None);
+
+    let mut rv_s = BoardProfile::riscv64_qemu_virt_fp();
+    rv_s.privilege = PrivilegeMode::Supervisor;
+    assert!(rv_s.validate_privilege().is_ok());
+    // RISC-V supervisor keeps `-bios none` untouched in QEMU args
+    let rv_args = qemu_args(&rv_s, Path::new("kernel.elf"));
+    assert!(rv_args.windows(2).any(|w| w == ["-bios", "none"]));
+
+    let mut bad_rv = BoardProfile::riscv64_qemu_virt();
+    bad_rv.privilege = PrivilegeMode::El2;
+    assert!(bad_rv.validate_privilege().is_err());
+
+    let mut aa64_el2 = BoardProfile::aarch64_qemu_virt();
+    aa64_el2.privilege = PrivilegeMode::El2;
+    aa64_el2.smp = true;
+    assert!(aa64_el2.validate_privilege().is_ok());
+    let aa64_args = qemu_args(&aa64_el2, Path::new("boot.elf"));
+    assert!(
+        aa64_args
+            .windows(2)
+            .any(|w| w == ["-machine", "virt,virtualization=on"]),
+        "expected virtualization=on for AArch64 EL2: {aa64_args:?}"
+    );
+
+    let mut bad_aa64 = BoardProfile::aarch64_qemu_virt();
+    bad_aa64.privilege = PrivilegeMode::Supervisor;
+    assert!(bad_aa64.validate_privilege().is_err());
+
+    // 2. Manifest `[target] privilege = ...` parsing & error rejection
+    let tmp = std::env::temp_dir().join(format!("mantle_priv_manifest_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("src")).unwrap();
+    std::fs::write(
+        tmp.join("src/main.mantle"),
+        "@entry\nfn kmain() -> ! { loop { cpu_wait(); } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("mantle.toml"),
+        "[package]\nname = \"s_kern\"\nentry = \"src/main.mantle\"\n[target]\nboard = \"riscv64-qemu-virt\"\nprivilege = \"supervisor\"\n",
+    )
+    .unwrap();
+    let m = load_manifest(&tmp.join("mantle.toml")).expect("valid supervisor manifest");
+    assert_eq!(m.board.privilege, PrivilegeMode::Supervisor);
+
+    std::fs::write(
+        tmp.join("mantle.toml"),
+        "[package]\nname = \"bad\"\nentry = \"src/main.mantle\"\n[target]\nboard = \"x86_64-pvh\"\nprivilege = \"supervisor\"\n",
+    )
+    .unwrap();
+    assert!(load_manifest(&tmp.join("mantle.toml")).is_err());
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // 3. RISC-V Supervisor IR: `"interrupt"="supervisor"`, `sstatus` in critical & FPU init, `stvec`/`sepc`/`sret` in test harness
+    let rv_src = r#"
+static mut COUNT: u64 = 0;
+
+@irq
+fn s_irq() {
+    COUNT +%= 1;
+}
+
+fn read_safe() -> u64 {
+    let mut v: u64 = 0;
+    critical {
+        v = COUNT;
+    }
+    return v;
+}
+
+fn read_with_asm() -> u64 {
+    let mut v: u64 = 0;
+    critical {
+        asm("nop");
+        v = COUNT;
+    }
+    return v;
+}
+
+@test
+fn t_ok() {
+    assert_eq(1 + 1, 2);
+}
+
+@entry
+fn kmain() -> ! {
+    let _ = read_safe() +% read_with_asm();
+    loop { cpu_wait(); }
+}
+"#;
+    let rv_out = check_source("rv_s.mantle", rv_src, &rv_s).unwrap();
+    assert!(rv_out.llvm_ir.contains("\"interrupt\"=\"supervisor\""));
+    assert!(rv_out.llvm_ir.contains("csrrci $0, sstatus, 2"));
+    assert!(rv_out.llvm_ir.contains("csrw sstatus, $0"));
+    assert!(rv_out.llvm_ir.contains("and i64 %"));
+    assert!(rv_out.llvm_ir.contains("csrs sstatus, $0"));
+    assert!(rv_out.llvm_ir.contains("csrs sstatus, a0"));
+    assert!(!rv_out.llvm_ir.contains("mstatus"));
+
+    let mut fm = FileMap::new();
+    fm.add_file("rv_s.mantle", rv_src.into());
+    let rv_test_ir = emit_test_llvm_ir_with_options(
+        &rv_out.mir,
+        &rv_s.target_triple,
+        rv_s.ptr_bits,
+        false,
+        CodegenOptions {
+            privilege: PrivilegeMode::Supervisor,
+            ..CodegenOptions::default()
+        },
+        None,
+        &fm,
+        None,
+    );
+    assert!(rv_test_ir.contains("csrw stvec, t0"));
+    assert!(rv_test_ir.contains("csrw sepc, t0"));
+    assert!(rv_test_ir.contains("sret"));
+    assert!(!rv_test_ir.contains("csrw mtvec"));
+
+    // 4. AArch64 EL2 IR: `cptr_el2`, `vbar_el2`, `tlbi alle2is`, `tlbi vae2is`, test harness `vbar_el2`/`elr_el2`
+    let aa64_src = r#"
+@irq(vector = "irq")
+fn el2_irq() {}
+
+@test
+fn t_el2() { assert(true); }
+
+@entry
+fn kmain() -> ! {
+    tlb_invalidate();
+    tlb_invalidate_addr(0x4000_0000);
+    loop { cpu_wait(); }
+}
+"#;
+    let aa64_out = check_source("aa64_el2.mantle", aa64_src, &aa64_el2).unwrap();
+    assert!(aa64_out.llvm_ir.contains("cptr_el2"));
+    assert!(aa64_out.llvm_ir.contains("msr vbar_el2"));
+    assert!(!aa64_out.llvm_ir.contains("cpacr_el1"));
+    assert!(!aa64_out.llvm_ir.contains("vbar_el1"));
+    assert!(aa64_out.llvm_ir.contains("tlbi alle2is"));
+    assert!(aa64_out.llvm_ir.contains("tlbi vae2is, $0"));
+
+    let mut fm2 = FileMap::new();
+    fm2.add_file("aa64_el2.mantle", aa64_src.into());
+    let aa64_test_ir = emit_test_llvm_ir_with_options(
+        &aa64_out.mir,
+        &aa64_el2.target_triple,
+        aa64_el2.ptr_bits,
+        false,
+        CodegenOptions {
+            privilege: PrivilegeMode::El2,
+            smp: true,
+            ..CodegenOptions::default()
+        },
+        None,
+        &fm2,
+        None,
+    );
+    assert!(aa64_test_ir.contains("msr vbar_el2"));
+    assert!(aa64_test_ir.contains("msr elr_el2"));
+}
+
+#[test]
+fn boot_arg_preserving_entry_params_validation_and_ir() {
+    let rv = BoardProfile::riscv64_qemu_virt();
+    let aa64 = BoardProfile::aarch64_qemu_virt();
+    let pvh = BoardProfile::x86_64_pvh();
+    let x64 = BoardProfile::x86_64_freestanding();
+    let cm4 = BoardProfile::arm_cortex_m4();
+
+    // 1. Valid `@entry` with 1..4 scalar/pointer/@transparent params
+    let src_rv = r#"
+@transparent
+struct PhysAddr { raw: usize }
+static mut BIG: [u8; 256] = [0; 256];
+
+@entry
+fn boot(hartid: usize, dtb: PhysAddr, arg2: *const u8, arg3: u32) -> ! {
+    BIG[0] = (hartid +% dtb.raw +% (arg2 as usize) +% (arg3 as usize)) as u8;
+    loop { cpu_wait(); }
+}
+"#;
+    let out_rv = check_source("boot_rv.mantle", src_rv, &rv).unwrap();
+    assert!(
+        out_rv.llvm_ir.contains(
+            "define dso_local void @boot(i64 %arg.0, i64 %arg.1, ptr %arg.2, i32 %arg.3)"
+        )
+    );
+    assert!(
+        out_rv.llvm_ir.contains("la t0, __bss_start") && out_rv.llvm_ir.contains("sd t4, 24(t0)"),
+        "RISC-V __mantle_reset with boot args must use t0..t6 instead of clobbering a0..a5"
+    );
+
+    let src_simple = r#"
+static mut X: u64 = 0;
+@entry
+fn boot(dtb: *const u8) -> ! {
+    X = dtb as usize as u64;
+    loop { cpu_wait(); }
+}
+"#;
+    let out_aa64 = check_source("boot_aa64.mantle", src_simple, &aa64).unwrap();
+    assert!(out_aa64.llvm_ir.contains("adrp x9, __stack_top"));
+    assert!(out_aa64.llvm_ir.contains("adrp x9, __bss_start"));
+
+    let out_pvh = check_source("boot_pvh.mantle", src_simple, &pvh).unwrap();
+    assert!(out_pvh.llvm_ir.contains("movl %ebx, %edi"));
+
+    let out_x64 = check_source("boot_x64.mantle", src_simple, &x64).unwrap();
+    assert!(out_x64.llvm_ir.contains("movq %rdi, %r12"));
+    assert!(out_x64.llvm_ir.contains("movq %r12, %rdi"));
+
+    let src_cm4 = r#"
+static mut X: u32 = 0;
+@entry
+fn boot(a0: u32, a1: *const u8) -> ! {
+    X = a0 +% (a1 as usize as u32);
+    loop { cpu_wait(); }
+}
+"#;
+    let out_cm4 = check_source("boot_cm4.mantle", src_cm4, &cm4).unwrap();
+    assert!(out_cm4.llvm_ir.contains("push {r0-r3}"));
+    assert!(out_cm4.llvm_ir.contains("pop {r0-r3}"));
+
+    // Zero-arg Cortex-M `@entry` should NOT emit push/pop overhead
+    let out_cm4_zero = check_source(
+        "zero_cm4.mantle",
+        "@entry\nfn kmain() -> ! { loop { cpu_wait(); } }\n",
+        &cm4,
+    )
+    .unwrap();
+    assert!(!out_cm4_zero.llvm_ir.contains("push {r0-r3}"));
+
+    // 2. Reject invalid `@entry` parameter forms (`E0302`)
+    // `@entry @naked` with params
+    check_err_code(
+        "@entry\n@naked\nfn _start(x: usize) -> ! { asm(\"j _start\", options(noreturn)); }\n",
+        "E0302",
+    );
+    // > 4 params
+    check_err_code(
+        "@entry\nfn boot(a: usize, b: usize, c: usize, d: usize, e: usize) -> ! { loop {} }\n",
+        "E0302",
+    );
+    // Non-scalar struct param
+    check_err_code(
+        "struct Pair { a: u32, b: u32 }\n@entry\nfn boot(p: Pair) -> ! { loop {} }\n",
+        "E0302",
+    );
+    // Slice param
+    check_err_code("@entry\nfn boot(s: []const u8) -> ! { loop {} }\n", "E0302");
+    // 64-bit integer param on 32-bit target (doesn't fit single GPR)
+    let cm4_bad = check_source(
+        "bad_cm4_u64.mantle",
+        "@entry\nfn boot(x: u64) -> ! { loop {} }\n",
+        &cm4,
+    );
+    let err_diags = cm4_bad.unwrap_err();
+    assert!(
+        err_diags.items().iter().any(|d| d.code == "E0302"),
+        "expected E0302 for u64 @entry param on 32-bit target"
+    );
+}
+
+#[test]
+fn pinned_asm_register_operands_validation_fmt_and_ir() {
+    use mantle::fmt::format_source;
+
+    let rv = BoardProfile::riscv64_qemu_virt();
+
+    // 1. Positive: `in("a7")`, `in("a6")`, `in("a0")` + `lateout("a0")`, `inout("a1")`, `out("t0")`
+    let src = r#"
+fn sbi_call(eid: usize, fid: usize, a0: usize, a1: usize) -> usize {
+    let mut err: usize = 0;
+    let mut val: usize = a1;
+    let mut tmp: usize = 0;
+    asm(
+        "ecall",
+        in("a7") eid,
+        in("a6") fid,
+        in("a0") a0,
+        lateout("a0") err,
+        inout("a1") val,
+        out("t0") tmp,
+    );
+    return err +% val +% tmp;
+}
+
+fn handoff(hartid: usize, dtb: usize) -> ! {
+    asm(
+        "mret",
+        in("a0") hartid,
+        in("a1") dtb,
+        options(noreturn),
+    );
+}
+"#;
+    let out = check_source("pinned_asm.mantle", src, &rv).unwrap();
+    assert!(
+        out.llvm_ir
+            .contains("\"={a0},={a1},=&{t0},{a7},{a6},{a0},{a1}\""),
+        "unexpected pinned asm constraints:\n{}",
+        out.llvm_ir
+    );
+    assert!(
+        out.llvm_ir
+            .contains("asm sideeffect \"mret\", \"{a0},{a1}\""),
+        "unexpected mret pinned constraints:\n{}",
+        out.llvm_ir
+    );
+
+    // Formatter round-trip with pinned asm operands
+    let fmt_in = "fn f(h: usize, d: usize) -> ! {\n    asm(\"mret\", in(\"a0\") h, in(\"a1\") d, options(noreturn));\n}\n";
+    let fmt_out = format_source(fmt_in).expect("fmt pinned asm");
+    assert_eq!(format_source(&fmt_out).expect("fmt idempotent"), fmt_out);
+
+    // 2. Negative: invalid register names and conflicts (`E0310`)
+    check_err_code("fn f(x: u64) { asm(\"nop\", in(\"\") x); }\n", "E0310");
+    check_err_code("fn f(x: u64) { asm(\"nop\", in(\"a0,r\") x); }\n", "E0310");
+    check_err_code(
+        "fn f(x: u64, y: u64) { asm(\"nop\", in(\"a0\") x, in(\"a0\") y); }\n",
+        "E0310",
+    );
+    check_err_code(
+        "fn f() { let mut a: u64 = 0; let mut b: u64 = 0; asm(\"nop\", out(\"a0\") a, lateout(\"a0\") b); }\n",
+        "E0310",
+    );
+    check_err_code(
+        "fn f(x: u64) { let mut y: u64 = 0; asm(\"nop\", in(\"a0\") x, out(\"a0\") y); }\n",
+        "E0310",
+    );
+    check_err_code(
+        "fn f(x: u64) { let mut y: u64 = 0; asm(\"nop\", inout(\"a0\") y, in(\"a0\") x); }\n",
+        "E0310",
+    );
+    check_err_code(
+        "fn f(x: u64) { asm(\"nop\", in(\"a0\") x, clobber(\"a0\")); }\n",
+        "E0310",
+    );
+}
+
+#[test]
+fn cpu_wait_and_tlb_invalidate_intrinsics_and_lsp() {
+    use mantle::lsp::LspServer;
+
+    let src = r#"
+@irq_safe
+fn do_ops(va: usize) {
+    tlb_invalidate();
+    tlb_invalidate_addr(va);
+    critical {
+        cpu_wait();
+    }
+}
+"#;
+    // RISC-V
+    let rv_out = check_source("tlb_rv.mantle", src, &BoardProfile::riscv64_qemu_virt()).unwrap();
+    assert!(rv_out.llvm_ir.contains("\"sfence.vma\""));
+    assert!(rv_out.llvm_ir.contains("\"sfence.vma $0, zero\""));
+    assert!(rv_out.llvm_ir.contains("\"wfi\""));
+
+    // AArch64 EL1 non-SMP vs SMP
+    let aa64_up = check_source("tlb_aa64.mantle", src, &BoardProfile::aarch64_qemu_virt()).unwrap();
+    assert!(aa64_up.llvm_ir.contains("tlbi vmalle1\\0Adsb sy\\0Aisb"));
+    assert!(aa64_up.llvm_ir.contains("lshr i64"));
+    assert!(aa64_up.llvm_ir.contains("tlbi vaae1, $0\\0Adsb sy\\0Aisb"));
+    assert!(aa64_up.llvm_ir.contains("\"wfi\""));
+
+    let mut aa64_smp = BoardProfile::aarch64_qemu_virt();
+    aa64_smp.smp = true;
+    let aa64_smp_out = check_source("tlb_aa64_smp.mantle", src, &aa64_smp).unwrap();
+    assert!(
+        aa64_smp_out
+            .llvm_ir
+            .contains("tlbi vmalle1is\\0Adsb ish\\0Aisb")
+    );
+    assert!(
+        aa64_smp_out
+            .llvm_ir
+            .contains("tlbi vaae1is, $0\\0Adsb ish\\0Aisb")
+    );
+
+    // x86_64
+    let x64_out = check_source("tlb_x64.mantle", src, &BoardProfile::x86_64_pvh()).unwrap();
+    assert!(x64_out.llvm_ir.contains("movq %cr3, $0\\0Amovq $0, %cr3"));
+    assert!(x64_out.llvm_ir.contains("invlpg ($0)"));
+    assert!(x64_out.llvm_ir.contains("\"hlt\""));
+
+    // ARM Cortex-M4
+    let cm4_out = check_source("tlb_cm4.mantle", src, &BoardProfile::arm_cortex_m4()).unwrap();
+    assert!(cm4_out.llvm_ir.contains("\"dsb sy\\0Aisb\""));
+    assert!(cm4_out.llvm_ir.contains("\"wfi\""));
+
+    // Arity / type errors
+    check_err_code("fn f() { cpu_wait(1); }\n", "E0066");
+    check_err_code("fn f() { tlb_invalidate(0); }\n", "E0066");
+    check_err_code("fn f() { tlb_invalidate_addr(); }\n", "E0066");
+    check_err_code("fn f() { tlb_invalidate_addr(true); }\n", "E0073");
+
+    // LSP completions expose the new intrinsics
+    let mut srv = LspServer::new(BoardProfile::riscv64_qemu_virt());
+    let init =
+        mantle::lsp::parse_json(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+            .unwrap();
+    let _ = srv.handle_message(&init);
+    let open = mantle::lsp::parse_json(
+        r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///t.mantle","languageId":"mantle","version":1,"text":"fn f() {\n    tlb_\n}\n"}}}"#,
+    )
+    .unwrap();
+    let _ = srv.handle_message(&open);
+    let comp_req = mantle::lsp::parse_json(
+        r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///t.mantle"},"position":{"line":1,"character":8}}}"#,
+    )
+    .unwrap();
+    let (resps, _) = srv.handle_message(&comp_req);
+    let resp = resps[0].serialize();
+    assert!(resp.contains("tlb_invalidate"), "{resp}");
+    assert!(resp.contains("tlb_invalidate_addr"), "{resp}");
 }

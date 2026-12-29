@@ -1112,6 +1112,9 @@ fn compute_semantic_tokens(doc: &AnalyzedDoc, src: &str) -> Vec<u32> {
                         | "dsb"
                         | "isb"
                         | "cpu_relax"
+                        | "cpu_wait"
+                        | "tlb_invalidate"
+                        | "tlb_invalidate_addr"
                         | "dcache_clean"
                         | "dcache_invalidate"
                         | "dcache_clean_invalidate"
@@ -1648,6 +1651,9 @@ fn compute_completions(doc: &AnalyzedDoc, src: &str, byte_off: usize) -> Vec<Jso
         "dsb",
         "isb",
         "cpu_relax",
+        "cpu_wait",
+        "tlb_invalidate",
+        "tlb_invalidate_addr",
         "dcache_clean",
         "dcache_invalidate",
         "dcache_clean_invalidate",

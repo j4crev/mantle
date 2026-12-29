@@ -147,7 +147,7 @@ mmio Uart0 @ 0x1000_0000 {
 
 ### 3.3 Control Flow, `defer`, `wait`, & Hardware Intrinsics
 
-Standard statements: `let` / `let mut`, `if` / `else if` / `else` (statement or value expression), `match` (exhaustive, supporting tagged enum destructuring), `while`, `for x in slice_or_array`, `for i in lo..hi` / `for i in lo..=hi`, `loop`, `break`, `continue`, `return`, lexical `defer { ... }` / `defer stmt;` (LIFO cleanup on all exits), built-in bit/barrier intrinsics (`clz`, `ctz`, `popcnt`, `bswap`, `bitrev`, `rotl`, `rotr`, `fence`, `dmb`, `dsb`, `isb`), and `extern ["C"] fn` FFI declarations.
+Standard statements: `let` / `let mut`, `if` / `else if` / `else` (statement or value expression), `match` (exhaustive, supporting tagged enum destructuring), `while`, `for x in slice_or_array`, `for i in lo..hi` / `for i in lo..=hi`, `loop`, `break`, `continue`, `return`, lexical `defer { ... }` / `defer stmt;` (LIFO cleanup on all exits), built-in bit/barrier/wait/cache/TLB intrinsics (`clz`, `ctz`, `popcnt`, `bswap`, `bitrev`, `rotl`, `rotr`, `fence`, `dmb`, `dsb`, `isb`, `cpu_relax`, `cpu_wait`, `dcache_clean`, `dcache_invalidate`, `dcache_clean_invalidate`, `icache_invalidate`, `tlb_invalidate`, `tlb_invalidate_addr`), and `extern ["C"] fn` FFI declarations.
 
 #### Hardware Spin-Poll: `wait <cond>;`
 `wait <expr>;` repeatedly evaluates a boolean condition until it becomes `true`:
@@ -172,13 +172,13 @@ asm("wfi");
 ```
 
 - Always treated as side-effecting (`sideeffect`) in LLVM IR unless `options(pure)` is set, so the optimizer never deletes hardware barrier/sleep instructions like `wfi`.
-- Supports named `{placeholder}` operands (`out(reg)` early-clobber by default, `lateout(reg)`, `inout(reg)`, `in(reg)`, `in(imm)`), `clobber(...)`, and `options(noreturn, nomem, pure)` with compile-time placeholder and type validation.
+- Supports named `{placeholder}` operands (`out(reg)` early-clobber by default, `lateout(reg)`, `inout(reg)`, `in(reg)`, `in(imm)`), pinned architectural register operands (`in("a0")`, `out("a0")`, `lateout("a0")`, `inout("a0")`), `clobber(...)`, and `options(noreturn, nomem, pure)` with compile-time placeholder, conflict, and type validation.
 
 ### 3.5 Attributes & Bare-Metal Effects
 
 | Attribute | Meaning | Static Check |
 |---|---|---|
-| `@entry` | Entry point symbol | Placed in `.text.entry` (first at RAM origin), unmangled external linkage, must return `!` |
+| `@entry` | Entry point symbol | Placed in `.text.entry` (first at RAM origin), unmangled external linkage, `0..=4` single-register boot args (0 for `@naked`), must return `!` |
 | `@naked` | No compiler prologue/epilogue | Body may only contain `asm(...)` statements; lowers to LLVM `naked` fn attribute |
 | `@no_fp` | Forbids floating-point ops/regs | Call-graph checked: `@no_fp` callers may only call `@no_fp` callees |
 | `@irq_safe` | Safe to run in an interrupt handler | Implies `@no_fp` + `@no_alloc`; forbids calls to non-`@irq_safe` functions |
@@ -228,7 +228,7 @@ Bare-metal stack overflows silently corrupt memory. Mantle combats this in two s
 Writing GNU `ld` scripts by hand is one of the biggest sources of bare-metal boilerplate and subtle bugs (misplaced entry points, unaligned stacks, missing `.bss` bounds).
 
 ### Built-in Board Profiles & Custom `[target]` Support
-Mantle ships with built-in target/board profiles so single-file programs work out of the box—and supports custom `[target]` overrides (`triple`, `march`, `mcpu`, `mabi`, `mcmodel`, `clang_flags`, `irq_hw_frame_bytes`, `runner`) in `mantle.toml`:
+Mantle ships with built-in target/board profiles so single-file programs work out of the box—and supports custom `[target]` overrides (`privilege`, `smp`, `triple`, `march`, `mcpu`, `mabi`, `mcmodel`, `clang_flags`, `irq_hw_frame_bytes`, `runner`) in `mantle.toml`:
 
 - **`riscv64-qemu-virt`** (default) / **`riscv64-qemu-virt-fp`** (`rv64imac`/`rv64imafdc`, RAM `0x8000_0000`, 64 KiB stack)
 - **`riscv32-esp32c3`** (`rv32imac` Flash + RAM)
@@ -348,6 +348,7 @@ mantle/
 mantle check <file.mantle>                      # Fast frontend + static safety checks
 mantle build <file.mantle> [options]            # Emit ELF binary
   --board <name>                            # Default: riscv64-qemu-virt
+  --privilege <mode>                        # machine|supervisor (RISC-V), el1|el2 (AArch64)
   --opt <0|2|z>                             # Default: 2
   --emit-ll                                 # Keep/print generated LLVM IR
   --emit-ld                                 # Keep/print generated link.ld

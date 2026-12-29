@@ -403,6 +403,8 @@ pub enum BarrierIntrinsicOp {
     Dsb,
     Isb,
     CpuRelax,
+    CpuWait,
+    TlbInvalidate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -616,12 +618,15 @@ pub enum ResolvedAsmOperand {
     OutReg {
         place: ResolvedPlace,
         early_clobber: bool,
+        reg: Option<String>,
     },
     InOutReg {
         place: ResolvedPlace,
+        reg: Option<String>,
     },
     InReg {
         expr: ExprId,
+        reg: Option<String>,
     },
     InImm {
         value: u128,
@@ -734,6 +739,7 @@ pub enum ExprResolution {
     RotIntrinsic(RotIntrinsicOp),
     Barrier(BarrierIntrinsicOp),
     CacheOp(CacheIntrinsicOp),
+    TlbInvalidateAddr,
     AddrOf(ResolvedPlace),
     Slice {
         base_place: Option<ResolvedPlace>,
@@ -4894,12 +4900,51 @@ impl<'a> Checker<'a> {
             } else {
                 self.entry_fn = Some(fn_id);
             }
-            if !params.is_empty() {
+            if meta.is_naked && !params.is_empty() {
                 self.diags.error(
                     "E0302",
                     f.name_span,
-                    "'@entry' function cannot take parameters",
+                    "'@entry @naked' function cannot take parameters",
                 );
+            } else if params.len() > 4 {
+                self.diags.error(
+                    "E0302",
+                    f.name_span,
+                    format!(
+                        "'@entry' function supports at most 4 register-passed boot parameters, found {}",
+                        params.len()
+                    ),
+                );
+            } else {
+                for (idx, (_, p_ty)) in params.iter().enumerate() {
+                    let mut unwrapped = p_ty;
+                    for _ in 0..8 {
+                        if let Ty::Struct(sidx) = unwrapped
+                            && let Some(st) = self.structs.get(*sidx)
+                            && st.transparent
+                            && st.fields.len() == 1
+                        {
+                            unwrapped = &st.fields[0].1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let fits_single_reg = unwrapped
+                        .int_bits_for(self.ptr_bits)
+                        .is_none_or(|bits| bits <= self.ptr_bits as u32);
+                    if *unwrapped != Ty::Error
+                        && (!unwrapped.is_scalar_asm_ty() || !fits_single_reg)
+                    {
+                        self.diags.error(
+                            "E0302",
+                            f.params[idx].span,
+                            format!(
+                                "'@entry' boot parameter must be a single-register scalar or pointer type, found '{}'",
+                                p_ty.display()
+                            ),
+                        );
+                    }
+                }
             }
             if ret_ty != Ty::Never {
                 self.diags.error(
@@ -8055,7 +8100,87 @@ impl<'a> Checker<'a> {
         let mut in_indices: Vec<usize> = Vec::new();
         let mut has_outputs = false;
 
+        let mut pinned_inputs: HashMap<&str, Span> = HashMap::new();
+        let mut pinned_outputs: HashMap<&str, (Span, bool)> = HashMap::new(); // (span, early_clobber)
+
         for (i, op) in operands.iter().enumerate() {
+            if let Some(ref rname) = op.reg {
+                if clean_clobbers.iter().any(|c| c == rname) {
+                    self.diags.error(
+                        "E0310",
+                        op.span,
+                        format!(
+                            "pinned asm register '{rname}' cannot also appear in 'clobber(...)'"
+                        ),
+                    );
+                }
+                match op.kind {
+                    AsmOperandKind::InReg => {
+                        if pinned_inputs.insert(rname.as_str(), op.span).is_some() {
+                            self.diags.error(
+                                "E0310",
+                                op.span,
+                                format!("duplicate pinned asm input register '{rname}'"),
+                            );
+                        }
+                        if let Some(&(_, true)) = pinned_outputs.get(rname.as_str()) {
+                            self.diags.error(
+                                "E0310",
+                                op.span,
+                                format!(
+                                    "pinned asm input register '{rname}' conflicts with early-clobber 'out(\"{rname}\")' (use 'inout(\"{rname}\")' or 'lateout(\"{rname}\")')"
+                                ),
+                            );
+                        }
+                    }
+                    AsmOperandKind::OutReg | AsmOperandKind::LateOutReg => {
+                        let early = matches!(op.kind, AsmOperandKind::OutReg);
+                        if pinned_outputs
+                            .insert(rname.as_str(), (op.span, early))
+                            .is_some()
+                        {
+                            self.diags.error(
+                                "E0310",
+                                op.span,
+                                format!("duplicate pinned asm output register '{rname}'"),
+                            );
+                        }
+                        if early && pinned_inputs.contains_key(rname.as_str()) {
+                            self.diags.error(
+                                "E0310",
+                                op.span,
+                                format!(
+                                    "early-clobber 'out(\"{rname}\")' conflicts with 'in(\"{rname}\")' (use 'inout(\"{rname}\")' or 'lateout(\"{rname}\")')"
+                                ),
+                            );
+                        }
+                    }
+                    AsmOperandKind::InOutReg => {
+                        if pinned_inputs.insert(rname.as_str(), op.span).is_some() {
+                            self.diags.error(
+                                "E0310",
+                                op.span,
+                                format!(
+                                    "pinned 'inout(\"{rname}\")' conflicts with another input using register '{rname}'"
+                                ),
+                            );
+                        }
+                        if pinned_outputs
+                            .insert(rname.as_str(), (op.span, false))
+                            .is_some()
+                        {
+                            self.diags.error(
+                                "E0310",
+                                op.span,
+                                format!(
+                                    "pinned 'inout(\"{rname}\")' conflicts with another output using register '{rname}'"
+                                ),
+                            );
+                        }
+                    }
+                    AsmOperandKind::InImm => {}
+                }
+            }
             match op.kind {
                 AsmOperandKind::OutReg | AsmOperandKind::LateOutReg | AsmOperandKind::InOutReg => {
                     has_outputs = true;
@@ -8089,15 +8214,20 @@ impl<'a> Checker<'a> {
                         AsmOperandKind::OutReg => resolved_ops.push(ResolvedAsmOperand::OutReg {
                             place,
                             early_clobber: true,
+                            reg: op.reg.clone(),
                         }),
                         AsmOperandKind::LateOutReg => {
                             resolved_ops.push(ResolvedAsmOperand::OutReg {
                                 place,
                                 early_clobber: false,
+                                reg: op.reg.clone(),
                             })
                         }
                         AsmOperandKind::InOutReg => {
-                            resolved_ops.push(ResolvedAsmOperand::InOutReg { place })
+                            resolved_ops.push(ResolvedAsmOperand::InOutReg {
+                                place,
+                                reg: op.reg.clone(),
+                            })
                         }
                         _ => unreachable!(),
                     }
@@ -8117,7 +8247,10 @@ impl<'a> Checker<'a> {
                             ),
                         );
                     }
-                    resolved_ops.push(ResolvedAsmOperand::InReg { expr: op.expr });
+                    resolved_ops.push(ResolvedAsmOperand::InReg {
+                        expr: op.expr,
+                        reg: op.reg.clone(),
+                    });
                 }
                 AsmOperandKind::InImm => {
                     in_indices.push(i);
@@ -10322,13 +10455,15 @@ impl<'a> Checker<'a> {
                         self.expr_types[id.0 as usize] = resolved.clone();
                         return resolved;
                     }
-                    // Built-in memory barriers & CPU relax (`fence`, `dmb`, `dsb`, `isb`, `cpu_relax`)
+                    // Built-in memory barriers, CPU wait/relax, & TLB flush (`fence`, `dmb`, `dsb`, `isb`, `cpu_relax`, `cpu_wait`, `tlb_invalidate`)
                     let barrier_op = match cname {
                         "fence" => Some(BarrierIntrinsicOp::Fence),
                         "dmb" => Some(BarrierIntrinsicOp::Dmb),
                         "dsb" => Some(BarrierIntrinsicOp::Dsb),
                         "isb" => Some(BarrierIntrinsicOp::Isb),
                         "cpu_relax" => Some(BarrierIntrinsicOp::CpuRelax),
+                        "cpu_wait" => Some(BarrierIntrinsicOp::CpuWait),
+                        "tlb_invalidate" => Some(BarrierIntrinsicOp::TlbInvalidate),
                         _ => None,
                     };
                     if let Some(bar) = barrier_op {
@@ -10344,6 +10479,27 @@ impl<'a> Checker<'a> {
                             return Ty::Error;
                         }
                         self.expr_res[id.0 as usize] = ExprResolution::Barrier(bar);
+                        self.expr_types[id.0 as usize] = Ty::Unit;
+                        return Ty::Unit;
+                    }
+                    if cname == "tlb_invalidate_addr" {
+                        if args.len() != 1 {
+                            self.diags.error(
+                                "E0066",
+                                span,
+                                format!(
+                                    "'tlb_invalidate_addr' expects 1 argument (vaddr: usize), found {}",
+                                    args.len()
+                                ),
+                            );
+                            for a in args {
+                                self.check_expr(*a, None);
+                            }
+                            return Ty::Error;
+                        }
+                        let a0 = self.check_expr(args[0], Some(&Ty::Usize));
+                        self.expect_assignable(&Ty::Usize, &a0, self.ast.expr(args[0]).span);
+                        self.expr_res[id.0 as usize] = ExprResolution::TlbInvalidateAddr;
                         self.expr_types[id.0 as usize] = Ty::Unit;
                         return Ty::Unit;
                     }

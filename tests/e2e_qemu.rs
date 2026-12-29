@@ -4592,9 +4592,8 @@ fn test_overflow_traps() {
         board.ptr_bits,
         false,
         CodegenOptions {
-            opt_for_size: false,
-            elide_empty_reset_sections: false,
             pvh_boot: true,
+            ..CodegenOptions::default()
         },
         None,
         &fm,
@@ -5054,6 +5053,357 @@ fn e2e_virtio_net_example_tests_and_default_boot() {
                 .contains("No virtio-net device attached; exiting cleanly."),
         "unexpected virtio_net stdout:\n{}",
         res.stdout
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_bootloader_primitives_boot_args_pinned_asm_privilege_drop_and_tlb() {
+    use mantle::layout::PrivilegeMode;
+
+    let dir = temp_build_dir("bootloader_primitives");
+
+    // 1. Live QEMU RISC-V test:
+    //    - Non-naked `@entry fn kmain(hartid: usize, dtb: *const FdtHeader) -> !` with large `.bss`
+    //      (verifies 4x-unrolled `t0..t6` reset loop preserves QEMU's live `a0=hartid`, `a1=dtb`)
+    //    - Reads big-endian FDT magic `0xD00D_FEED` directly from QEMU's DTB pointer
+    //    - Tests pinned `asm` (`in`, `inout`, `lateout`)
+    //    - Configures PMP + `satp=0` + `mepc` + `mstatus.MPP=S`, calls `tlb_invalidate()`,
+    //      and drops M-mode -> S-mode via `asm("mret", in("a0") ..., in("a1") ..., options(noreturn))`
+    //    - Runs `s_entry` in actual RISC-V Supervisor mode, reads `sstatus`, calls `tlb_invalidate_addr`,
+    //      prints verification banner, and exits cleanly.
+    let rv_src = r#"
+mmio Uart0 @ 0x1000_0000 {
+    thr: wo u8 @ 0x00,
+    lsr: ro u8 @ 0x05 { tx_empty: bit 5 },
+}
+
+mmio Power @ 0x0010_0000 {
+    finisher: wo u32 @ 0x00,
+}
+
+@packed
+@big_endian
+struct FdtHeader {
+    magic: u32,
+    totalsize: u32,
+}
+
+// Large .bss forces the 4x-unrolled `__mantle_reset` zero loop to run.
+static mut BIG_BSS: [u8; 512] = [0; 512];
+
+fn putc(c: u8) {
+    wait Uart0.lsr.tx_empty;
+    Uart0.thr = c;
+}
+
+fn puts(s: []const u8) {
+    for b in s {
+        putc(b);
+    }
+}
+
+@no_mangle
+fn s_entry(hartid: usize, magic: usize) -> ! {
+    // Verify we actually transitioned to S-mode and received exact pinned `a0`/`a1` args!
+    let mut sstat: usize = 0;
+    asm("csrr {s}, sstatus", s = out(reg) sstat);
+    let _ = sstat;
+    tlb_invalidate_addr(0x8000_0000);
+    if hartid == 0 && magic == 0xCAFE_BABE {
+        puts("S_MODE_HANDOFF_OK\n");
+        Power.finisher = 0x5555;
+    } else {
+        puts("S_MODE_HANDOFF_FAIL\n");
+        Power.finisher = 0x3333;
+    }
+    loop {
+        cpu_wait();
+    }
+}
+
+@entry
+fn kmain(hartid: usize, dtb: *const FdtHeader) -> ! {
+    // Verify .bss was zeroed without clobbering a0/a1
+    if BIG_BSS[0] != 0 || BIG_BSS[511] != 0 {
+        puts("BSS_FAIL\n");
+        Power.finisher = 0x3333;
+        loop { cpu_wait(); }
+    }
+    // Verify live QEMU boot args (hartid == 0 and valid FDT magic 0xD00DFEED)
+    if hartid == 0 && dtb.magic == 0xD00D_FEED && dtb.totalsize > 64 {
+        puts("BOOT_ARGS_OK\n");
+    } else {
+        puts("BOOT_ARGS_FAIL\n");
+        Power.finisher = 0x3333;
+        loop { cpu_wait(); }
+    }
+
+    // Exercise pinned `inout("t0")`, `in("t1")`, and `lateout("t2")`
+    let mut acc: usize = 10;
+    let delta: usize = 32;
+    let mut copy_out: usize = 0;
+    asm(
+        "add t0, t0, t1; mv t2, t0",
+        inout("t0") acc,
+        in("t1") delta,
+        lateout("t2") copy_out,
+    );
+    if acc == 42 && copy_out == 42 {
+        puts("PINNED_ASM_OK\n");
+    } else {
+        puts("PINNED_ASM_FAIL\n");
+        Power.finisher = 0x3333;
+        loop { cpu_wait(); }
+    }
+
+    // Grant S-mode RWX access to all physical memory via PMP entry 0 (TOR mode)
+    let pmp_top: usize = 0x3FFF_FFFF_FFFF_FFFF;
+    let pmp_cfg: usize = 0x0F; // TOR + R + W + X
+    let target_pc: usize = s_entry as usize;
+    let mut mstat: usize = 0;
+    asm("csrr {m}, mstatus", m = out(reg) mstat);
+    // Clear MPP (bits 12:11) and MPIE (bit 7), then set MPP = 0b01 (Supervisor)
+    mstat = (mstat & ~(0x1880 as usize)) | 0x0800;
+    asm(
+        "csrw pmpaddr0, {top}; csrw pmpcfg0, {cfg}; csrw satp, zero; csrw mepc, {epc}; csrw mstatus, {ms}",
+        top = in(reg) pmp_top,
+        cfg = in(reg) pmp_cfg,
+        epc = in(reg) target_pc,
+        ms = in(reg) mstat,
+    );
+    icache_invalidate(0, 0);
+    tlb_invalidate();
+
+    // Privilege-drop handoff with pinned ABI registers (zero register-clobber hazard!)
+    let magic: usize = 0xCAFE_BABE;
+    asm(
+        "mret",
+        in("a0") hartid,
+        in("a1") magic,
+        options(noreturn),
+    );
+}
+"#;
+    let rv_path = dir.join("rv_priv_drop.mantle");
+    fs::write(&rv_path, rv_src).unwrap();
+    let rv_opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("build_rv"),
+        ..CompileOptions::default()
+    };
+    let rv_built = build_file(&rv_path, &rv_opts).expect("RISC-V priv-drop build failed");
+    let rv_res = qemu::run_captured(&rv_opts.board, &rv_built.elf_path, Duration::from_secs(10))
+        .expect("RISC-V priv-drop QEMU failed");
+    assert_eq!(
+        rv_res.exit_code, 0,
+        "RISC-V priv-drop exited {}: stdout=\n{}\nstderr=\n{}",
+        rv_res.exit_code, rv_res.stdout, rv_res.stderr
+    );
+    assert!(
+        rv_res.stdout.contains("BOOT_ARGS_OK")
+            && rv_res.stdout.contains("PINNED_ASM_OK")
+            && rv_res.stdout.contains("S_MODE_HANDOFF_OK"),
+        "unexpected RISC-V priv-drop output:\n{}",
+        rv_res.stdout
+    );
+
+    // 2. Cross-target clang + ld.lld + ELF audit verification for Supervisor RISC-V,
+    //    EL2 SMP AArch64, and boot-arg Cortex-M4
+    let s_kern_src = r#"
+static mut TICKS: u64 = 0;
+
+@irq
+fn s_timer_isr() {
+    TICKS +%= 1;
+}
+
+fn sbi_ecall(eid: usize, fid: usize, arg0: usize) -> usize {
+    let mut err: usize = 0;
+    let mut val: usize = 0;
+    asm(
+        "ecall",
+        in("a7") eid,
+        in("a6") fid,
+        in("a0") arg0,
+        lateout("a0") err,
+        lateout("a1") val,
+    );
+    return err +% val;
+}
+
+@entry
+fn s_main(hartid: usize, dtb: *const u8) -> ! {
+    let mut t: u64 = 0;
+    critical {
+        t = TICKS;
+    }
+    let _ = sbi_ecall(0x10, 0, hartid +% (dtb as usize) +% (t as usize));
+    tlb_invalidate();
+    tlb_invalidate_addr(0x8020_0000);
+    loop {
+        cpu_wait();
+    }
+}
+"#;
+    let s_path = dir.join("rv_supervisor.mantle");
+    fs::write(&s_path, s_kern_src).unwrap();
+    let mut rv_s_board = BoardProfile::riscv64_qemu_virt_fp();
+    rv_s_board.privilege = PrivilegeMode::Supervisor;
+    let s_opts = CompileOptions {
+        board: rv_s_board,
+        opt: OptLevel::O2,
+        build_dir: dir.join("build_rv_s"),
+        ..CompileOptions::default()
+    };
+    build_file(&s_path, &s_opts).expect("RISC-V supervisor clang/lld/audit failed");
+
+    let aa64_el2_src = r#"
+@irq(vector = "irq")
+fn el2_irq() {}
+
+fn smc_call(fid: usize, a1: usize) -> usize {
+    let mut r0: usize = fid;
+    let mut r1: usize = a1;
+    asm(
+        "hvc #0",
+        inout("x0") r0,
+        inout("x1") r1,
+    );
+    return r0 +% r1;
+}
+
+@entry
+fn el2_boot(dtb: *const u8) -> ! {
+    let _ = smc_call(0x8400_0000, dtb as usize);
+    tlb_invalidate();
+    tlb_invalidate_addr(0x4000_0000);
+    loop {
+        cpu_wait();
+    }
+}
+"#;
+    let aa64_path = dir.join("aa64_el2.mantle");
+    fs::write(&aa64_path, aa64_el2_src).unwrap();
+    let mut aa64_board = BoardProfile::aarch64_qemu_virt();
+    aa64_board.privilege = PrivilegeMode::El2;
+    aa64_board.smp = true;
+    let aa64_opts = CompileOptions {
+        board: aa64_board,
+        opt: OptLevel::O2,
+        build_dir: dir.join("build_aa64_el2"),
+        ..CompileOptions::default()
+    };
+    build_file(&aa64_path, &aa64_opts).expect("AArch64 EL2 SMP clang/lld/audit failed");
+
+    let cm4_src = r#"
+static mut ARG_SUM: u32 = 0;
+
+@entry
+fn app_entry(a0: u32, a1: u32) -> ! {
+    let mut out: u32 = a0;
+    asm("add r0, r0, r1", inout("r0") out, in("r1") a1);
+    ARG_SUM = out;
+    tlb_invalidate();
+    loop {
+        cpu_wait();
+    }
+}
+"#;
+    let cm4_path = dir.join("cm4_boot_args.mantle");
+    fs::write(&cm4_path, cm4_src).unwrap();
+    let cm4_opts = CompileOptions {
+        board: BoardProfile::arm_cortex_m4(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("build_cm4"),
+        ..CompileOptions::default()
+    };
+    build_file(&cm4_path, &cm4_opts).expect("Cortex-M4 boot-arg clang/lld/audit failed");
+
+    // 3. Live QEMU x86_64-pvh boot-arg test:
+    //    Verifies PVH `%ebx` (`hvm_start_info`) arrives cleanly in `@entry(info: *const HvmStartInfo)`
+    //    with `info.magic == 0x336E_C578`, plus pinned x86_64 `asm` and `tlb_invalidate_addr`.
+    let pvh_src = r#"
+struct HvmStartInfo {
+    magic: u32,
+    version: u32,
+}
+
+static mut BIG_BSS: [u8; 256] = [0; 256];
+
+fn outb(port: u16, val: u8) {
+    asm("outb %al, %dx", in("dx") port, in("al") val);
+}
+
+fn inb(port: u16) -> u8 {
+    let mut v: u8 = 0;
+    asm("inb %dx, %al", in("dx") port, lateout("al") v);
+    return v;
+}
+
+fn putc(c: u8) {
+    while (inb(0x3FD) & 0x20) == 0 {
+        cpu_relax();
+    }
+    outb(0x3F8, c);
+}
+
+fn puts(s: []const u8) {
+    for b in s {
+        putc(b);
+    }
+}
+
+@entry
+fn kmain(info: *const HvmStartInfo) -> ! {
+    tlb_invalidate_addr(0x0010_0000);
+    let mut sum: u64 = 15;
+    let addend: u64 = 27;
+    let mut out_rdx: u64 = 0;
+    asm(
+        "addq %rcx, %rax; movq %rax, %rdx",
+        inout("rax") sum,
+        in("rcx") addend,
+        lateout("rdx") out_rdx,
+    );
+    if BIG_BSS[0] == 0 && info.magic == 0x336E_C578 && sum == 42 && out_rdx == 42 {
+        puts("PVH_BOOT_ARGS_OK\n");
+        outb(0xF4, 0);
+    } else {
+        puts("PVH_BOOT_ARGS_FAIL\n");
+        outb(0xF4, 1);
+    }
+    loop {
+        cpu_wait();
+    }
+}
+"#;
+    let pvh_path = dir.join("pvh_boot_args.mantle");
+    fs::write(&pvh_path, pvh_src).unwrap();
+    let pvh_opts = CompileOptions {
+        board: BoardProfile::x86_64_pvh(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("build_pvh"),
+        ..CompileOptions::default()
+    };
+    let pvh_built = build_file(&pvh_path, &pvh_opts).expect("x86_64-pvh boot-arg build failed");
+    let pvh_res = qemu::run_captured(
+        &pvh_opts.board,
+        &pvh_built.elf_path,
+        Duration::from_secs(10),
+    )
+    .expect("x86_64-pvh QEMU run failed");
+    assert_eq!(
+        pvh_res.exit_code, 0,
+        "x86_64-pvh exited {}: stdout=\n{}\nstderr=\n{}",
+        pvh_res.exit_code, pvh_res.stdout, pvh_res.stderr
+    );
+    assert!(
+        pvh_res.stdout.contains("PVH_BOOT_ARGS_OK"),
+        "unexpected x86_64-pvh output:\n{}",
+        pvh_res.stdout
     );
 
     let _ = fs::remove_dir_all(&dir);

@@ -3,7 +3,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::layout::BoardProfile;
+use crate::layout::{BoardProfile, PrivilegeMode};
 
 #[derive(Debug)]
 pub struct QemuResult {
@@ -19,7 +19,15 @@ pub fn qemu_args(board: &BoardProfile, elf: &Path) -> Vec<String> {
 
 /// Builds QEMU arguments, optionally enabling the GDB server stub (`-s -S`, listening on `tcp::1234`).
 pub fn qemu_args_with_gdb(board: &BoardProfile, elf: &Path, gdb: bool) -> Vec<String> {
-    let mut args = vec!["-machine".to_owned(), board.qemu_machine.clone()];
+    let machine = if board.target_triple.starts_with("aarch64")
+        && board.privilege == PrivilegeMode::El2
+        && board.qemu_machine == "virt"
+    {
+        "virt,virtualization=on".to_owned()
+    } else {
+        board.qemu_machine.clone()
+    };
+    let mut args = vec!["-machine".to_owned(), machine];
     if let Some(ref cpu) = board.qemu_cpu {
         args.push("-cpu".to_owned());
         args.push(cpu.clone());

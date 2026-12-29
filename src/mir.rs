@@ -171,12 +171,13 @@ pub struct MirPlace {
 pub struct MirAsmOutput {
     pub place: MirPlace,
     pub early_clobber: bool,
+    pub reg: Option<String>,
     pub tied_input: Option<Operand>,
 }
 
 #[derive(Debug, Clone)]
 pub enum MirAsmInput {
-    Reg(Operand),
+    Reg(Operand, Option<String>),
     Imm(u128, Ty),
 }
 
@@ -407,6 +408,7 @@ pub enum MirStmt {
         addr: Operand,
         len: Operand,
     },
+    TlbInvalidateAddr(Operand),
     AtomicStore {
         place: MirPlace,
         kind: AtomicKind,
@@ -1500,6 +1502,7 @@ impl<'a> FnBuilder<'a> {
                         | ExprResolution::RotIntrinsic(_)
                         | ExprResolution::Barrier(_)
                         | ExprResolution::CacheOp(_)
+                        | ExprResolution::TlbInvalidateAddr
                         | ExprResolution::ImplMethodCall { .. }
                         | ExprResolution::TaggedEnumInit { .. }
                         | ExprResolution::MaybeUninitMethod { .. }
@@ -2075,15 +2078,17 @@ impl<'a> FnBuilder<'a> {
                             ResolvedAsmOperand::OutReg {
                                 place,
                                 early_clobber,
+                                reg,
                             } => {
                                 let mp = self.lower_resolved_place(place);
                                 outputs.push(MirAsmOutput {
                                     place: mp,
                                     early_clobber: *early_clobber,
+                                    reg: reg.clone(),
                                     tied_input: None,
                                 });
                             }
-                            ResolvedAsmOperand::InOutReg { place } => {
+                            ResolvedAsmOperand::InOutReg { place, reg } => {
                                 let mp = self.lower_resolved_place(place);
                                 let old = self.alloc_local(mp.ty.clone());
                                 self.push_stmt(MirStmt::Assign(old, Rvalue::PlaceRead(mp.clone())));
@@ -2091,12 +2096,13 @@ impl<'a> FnBuilder<'a> {
                                 outputs.push(MirAsmOutput {
                                     place: mp,
                                     early_clobber: false,
+                                    reg: reg.clone(),
                                     tied_input: Some(old_op),
                                 });
                             }
-                            ResolvedAsmOperand::InReg { expr } => {
+                            ResolvedAsmOperand::InReg { expr, reg } => {
                                 let v = self.lower_expr(*expr);
-                                inputs.push(MirAsmInput::Reg(v));
+                                inputs.push(MirAsmInput::Reg(v, reg.clone()));
                             }
                             ResolvedAsmOperand::InImm { value, ty } => {
                                 inputs.push(MirAsmInput::Imm(*value, ty.clone()));
@@ -2356,6 +2362,7 @@ impl<'a> FnBuilder<'a> {
             | ExprResolution::RotIntrinsic(_)
             | ExprResolution::Barrier(_)
             | ExprResolution::CacheOp(_)
+            | ExprResolution::TlbInvalidateAddr
             | ExprResolution::ImplMethodCall { .. }
             | ExprResolution::MaybeUninitUninit(_)
             | ExprResolution::MaybeUninitZeroed(_)
@@ -3927,6 +3934,15 @@ impl<'a> FnBuilder<'a> {
                 let addr = self.lower_expr(args[0]);
                 let len = self.lower_expr(args[1]);
                 self.push_stmt(MirStmt::CacheOp { op, addr, len });
+                return Operand::IntConst(0, Ty::Unit);
+            }
+            ExprResolution::TlbInvalidateAddr => {
+                let args: Vec<ExprId> = match &self.ast.expr(id).kind {
+                    ExprKind::Call { args, .. } => args.clone(),
+                    _ => Vec::new(),
+                };
+                let vaddr = self.lower_expr(args[0]);
+                self.push_stmt(MirStmt::TlbInvalidateAddr(vaddr));
                 return Operand::IntConst(0, Ty::Unit);
             }
             ExprResolution::Assert => {

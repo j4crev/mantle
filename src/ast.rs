@@ -287,6 +287,7 @@ impl Ast {
                     .map(|op| AsmOperand {
                         name: op.name,
                         kind: op.kind,
+                        reg: op.reg,
                         expr: self.clone_expr(op.expr),
                         span: op.span,
                     })
@@ -933,6 +934,7 @@ pub enum AsmOperandKind {
 pub struct AsmOperand {
     pub name: Option<(SymbolId, Span)>,
     pub kind: AsmOperandKind,
+    pub reg: Option<String>,
     pub expr: ExprId,
     pub span: Span,
 }
