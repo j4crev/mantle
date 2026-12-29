@@ -13,24 +13,12 @@ const COM1_LSR: u16 = 0x3FD;
 const ISA_DEBUG_EXIT: u16 = 0xF4;
 
 fn outb(port: u16, val: u8) {
-    asm(
-        "movw {p}, %dx; movb {v}, %al; outb %al, %dx",
-        p = in(reg) port,
-        v = in(reg) val,
-        clobber("rax", "rdx"),
-        options(nomem),
-    );
+    asm("outb %al, %dx", in("dx") port, in("al") val, options(nomem));
 }
 
 fn inb(port: u16) -> u8 {
     let mut val: u8 = 0;
-    asm(
-        "movw {p}, %dx; inb %dx, %al; movb %al, {v}",
-        p = in(reg) port,
-        v = out(reg) val,
-        clobber("rax", "rdx"),
-        options(nomem),
-    );
+    asm("inb %dx, %al", in("dx") port, lateout("al") val, options(nomem));
     return val;
 }
 
@@ -57,6 +45,6 @@ fn kmain() -> ! {
     com1_puts("hello from mantle x86_64-pvh unikernel\n");
     outb(ISA_DEBUG_EXIT, 0);
     loop {
-        asm("hlt");
+        cpu_wait();
     }
 }

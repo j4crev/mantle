@@ -810,7 +810,7 @@ fn kmain() -> ! {
     uart_puts("hello from mantle\n");
     Power.finisher = 0x5555;
     loop {
-        asm("wfi");
+        cpu_wait();
     }
 }
 "#
@@ -837,7 +837,7 @@ fn uart_puts(s: []const u8) {
 fn kmain() -> ! {
     uart_puts("hello from mantle on aarch64\n");
     loop {
-        asm("wfi");
+        cpu_wait();
     }
 }
 "#
@@ -848,7 +848,7 @@ fn kmain() -> ! {
 fn kmain() -> ! {
     COUNTER +%= 1;
     loop {
-        asm("hlt");
+        cpu_wait();
     }
 }
 "#
@@ -860,7 +860,7 @@ fn kmain() -> ! {
 fn kmain() -> ! {
     TICKS +%= 1;
     loop {
-        asm("wfi");
+        cpu_wait();
     }
 }
 "#

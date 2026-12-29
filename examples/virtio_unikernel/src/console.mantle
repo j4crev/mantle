@@ -97,6 +97,6 @@ pub fn shutdown(ok: bool) -> ! {
         Power.finisher = 0x3333;
     }
     loop {
-        asm("wfi");
+        cpu_wait();
     }
 }

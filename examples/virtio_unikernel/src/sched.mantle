@@ -81,7 +81,7 @@ pub fn telemetry_task() -> ! {
         scratch[0] = (irq.total_irqs() & 0xFF) as u8;
         record_telemetry_tick();
         cpu_relax();
-        asm("wfi");
+        cpu_wait();
     }
 }
 
@@ -94,6 +94,6 @@ pub fn scrub_task() -> ! {
         m.scrub_passes +%= 1;
         METRICS_LOCK.unlock();
         cpu_relax();
-        asm("wfi");
+        cpu_wait();
     }
 }

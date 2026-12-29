@@ -139,6 +139,6 @@ fn kmain() -> ! {
 
     Power.finisher = 0x5555;
     loop {
-        asm("wfi");
+        cpu_wait();
     }
 }

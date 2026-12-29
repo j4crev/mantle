@@ -30,6 +30,6 @@ fn kmain() -> ! {
     let _ = __stack_top;
     puts("hello from mantle on aarch64\n");
     loop {
-        asm("wfi");
+        cpu_wait();
     }
 }
