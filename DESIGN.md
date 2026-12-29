@@ -75,7 +75,7 @@ fn kmain() -> ! {
     uart_puts("hello from mantle\n");
     Power.finisher = 0x5555;
     loop {
-        asm("wfi");
+        cpu_wait();
     }
 }
 ```
