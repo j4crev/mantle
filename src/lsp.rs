@@ -2821,3 +2821,47 @@ pub fn run_stdio(board: BoardProfile) -> io::Result<()> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::uri_to_path;
+    use std::path::PathBuf;
+
+    #[test]
+    fn uri_to_path_decodes_unix_percent_escapes() {
+        assert_eq!(
+            uri_to_path("file:///tmp/my%20project/src/main.mantle"),
+            Some(PathBuf::from("/tmp/my project/src/main.mantle"))
+        );
+        assert_eq!(
+            uri_to_path("file:///home/dev/proj%231/a%2bb%25c/caf%C3%A9.mantle"),
+            Some(PathBuf::from("/home/dev/proj#1/a+b%c/café.mantle"))
+        );
+        assert_eq!(
+            uri_to_path("file:///tmp/100%25_%ZZ.mantle"),
+            Some(PathBuf::from("/tmp/100%_%ZZ.mantle"))
+        );
+    }
+
+    #[test]
+    fn uri_to_path_normalizes_windows_drive_uris() {
+        assert_eq!(
+            uri_to_path("file:///c%3A/Users/dev/my%20repo/src/main.mantle"),
+            Some(PathBuf::from("c:/Users/dev/my repo/src/main.mantle"))
+        );
+        assert_eq!(
+            uri_to_path("file:///D%3a/work/hello.mantle"),
+            Some(PathBuf::from("D:/work/hello.mantle"))
+        );
+        assert_eq!(
+            uri_to_path("file:///C:/work/main.mantle"),
+            Some(PathBuf::from("C:/work/main.mantle"))
+        );
+    }
+
+    #[test]
+    fn uri_to_path_rejects_non_file_and_invalid_utf8_uris() {
+        assert_eq!(uri_to_path("untitled:Untitled-1"), None);
+        assert_eq!(uri_to_path("file:///tmp/%FF.mantle"), None);
+    }
+}

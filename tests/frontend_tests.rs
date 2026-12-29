@@ -5965,3 +5965,108 @@ fn do_ops(va: usize) {
     assert!(resp.contains("tlb_invalidate"), "{resp}");
     assert!(resp.contains("tlb_invalidate_addr"), "{resp}");
 }
+
+#[test]
+fn cli_lsp_accepts_stdio_flag_and_handles_initialize_shutdown_exit() {
+    use mantle::lsp::{JsonVal, parse_json};
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    fn frame(body: &str) -> String {
+        format!("Content-Length: {}\r\n\r\n{body}", body.len())
+    }
+
+    fn decode_frames(mut bytes: &[u8]) -> Vec<JsonVal> {
+        let mut msgs = Vec::new();
+        while !bytes.is_empty() {
+            let header_end = bytes
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("missing LSP header terminator in stdout");
+            let headers = std::str::from_utf8(&bytes[..header_end]).expect("UTF-8 LSP headers");
+            let len = headers
+                .lines()
+                .find_map(|line| {
+                    let trimmed = line.trim();
+                    trimmed
+                        .strip_prefix("Content-Length:")
+                        .or_else(|| trimmed.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                })
+                .expect("missing Content-Length header");
+            let body_start = header_end + 4;
+            let body_end = body_start + len;
+            assert!(
+                body_end <= bytes.len(),
+                "truncated LSP body: expected {len} bytes, got {}",
+                bytes.len() - body_start
+            );
+            let body = std::str::from_utf8(&bytes[body_start..body_end]).expect("UTF-8 LSP body");
+            msgs.push(parse_json(body).expect("valid JSON-RPC payload"));
+            bytes = &bytes[body_end..];
+        }
+        msgs
+    }
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mantle"))
+        .args(["lsp", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn `mantle lsp --stdio`");
+
+    {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let input = [
+            frame(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#),
+            frame(r#"{"jsonrpc":"2.0","id":2,"method":"shutdown","params":null}"#),
+            frame(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#),
+        ]
+        .concat();
+        stdin
+            .write_all(input.as_bytes())
+            .expect("failed to write LSP frames to stdin");
+    }
+
+    let output = child
+        .wait_with_output()
+        .expect("failed to wait for `mantle lsp --stdio`");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_ne!(
+        output.status.code(),
+        Some(2),
+        "`mantle lsp --stdio` rejected --stdio with exit code 2: {stderr}"
+    );
+    assert!(
+        output.status.success(),
+        "`mantle lsp --stdio` failed with {:?}: {stderr}",
+        output.status.code()
+    );
+
+    let responses = decode_frames(&output.stdout);
+    assert_eq!(responses.len(), 2, "unexpected responses: {responses:?}");
+
+    let init_resp = &responses[0];
+    assert_eq!(init_resp.get("jsonrpc"), Some(&JsonVal::Str("2.0".into())));
+    assert_eq!(init_resp.get("id"), Some(&JsonVal::Num(1)));
+    let result = init_resp
+        .get("result")
+        .expect("initialize response missing result");
+    assert!(
+        matches!(result.get("capabilities"), Some(JsonVal::Obj(_))),
+        "initialize response missing capabilities: {init_resp:?}"
+    );
+    assert_eq!(
+        result.get("serverInfo").and_then(|s| s.get("name")),
+        Some(&JsonVal::Str("mantle-lsp".into()))
+    );
+
+    let shutdown_resp = &responses[1];
+    assert_eq!(
+        shutdown_resp.get("jsonrpc"),
+        Some(&JsonVal::Str("2.0".into()))
+    );
+    assert_eq!(shutdown_resp.get("id"), Some(&JsonVal::Num(2)));
+    assert_eq!(shutdown_resp.get("result"), Some(&JsonVal::Null));
+}
