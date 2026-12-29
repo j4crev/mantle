@@ -130,16 +130,10 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Publish to VS Code Marketplace (if VSCE_PAT secret is set)
-        env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+      - name: Publish to VS Code Marketplace (Trusted Publishing)
         run: |
-          if [ -z "$VSCE_PAT" ]; then
-            echo "VSCE_PAT secret not set; skipping VS Code Marketplace publish."
-            exit 0
-          fi
           VSIX="$(ls dist/mantle-*.vsix | head -n 1)"
-          npx --yes @vscode/vsce publish --packagePath "$VSIX" -p "$VSCE_PAT"
+          npx --yes @vscode/vsce@4 publish --packagePath "$VSIX" --oidc
 
       - name: Publish to Open VSX (Trusted Publishing)
         run: |
