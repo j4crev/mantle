@@ -1,0 +1,21 @@
+[package]
+name = "bootloader"
+entry = "src/main.mantle"
+
+[target]
+board = "riscv64-qemu-virt"
+opt = "2"
+
+[memory]
+ram = { origin = 0x8000_0000, length = "1M" }
+stack = "32K"
+
+[memory.dma]
+origin = 0x8010_0000
+length = "512K"
+perms = "rw"
+noload = true
+sections = [".dma"]
+
+[dependencies]
+core = { path = "../../core" }

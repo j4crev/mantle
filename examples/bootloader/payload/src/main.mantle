@@ -1,0 +1,144 @@
+// Stage-2 RISC-V Supervisor-mode (S-mode) kernel payload.
+//
+// Linked at 0x8020_0000 with `[target] privilege = "supervisor"` and booted off a
+// VirtIO-Blk disk image by the Stage-1 M-mode bootloader (`../src/main.mantle`).
+//
+// Demonstrates:
+// - Non-clobbering `@entry fn kmain(hartid, dtb) -> !` receiving M->S `mret` boot args
+// - S-mode `critical { ... }` (`sstatus.SIE`) and `@irq` (`"interrupt"="supervisor"` / `sret`)
+// - Pinned `asm("ecall", ...)` SBI calls trapping up to Stage-1's M-mode SBI handler
+// - `tlb_invalidate_addr(...)` (`sfence.vma`) and `cpu_wait()` (`wfi`)
+
+mmio Uart0 @ 0x1000_0000 {
+    thr: wo u8 @ 0x00,
+    lsr: ro u8 @ 0x05 { tx_empty: bit 5 },
+}
+
+@packed
+@big_endian
+struct FdtHeader {
+    magic: u32,
+    totalsize: u32,
+}
+
+const FDT_MAGIC: u32 = 0xD00D_FEED;
+
+const SBI_EID_BASE: usize = 0x10;
+const SBI_EID_MANTLE: usize = 0x4D4E_544C; // "MNTL"
+const SBI_EID_SRST: usize = 0x5352_5354; // "SRST"
+
+struct SbiRet {
+    err: usize,
+    val: usize,
+}
+
+// Non-empty .bss exercises Stage-1's ELF64 p_memsz zeroing AND Stage-2's non-clobbering reset.
+static mut KERNEL_BSS: [u8; 256] = [0; 256];
+static mut IRQ_SHARED_COUNTER: u64 = 0;
+
+fn putc(c: u8) {
+    wait Uart0.lsr.tx_empty;
+    Uart0.thr = c;
+}
+
+fn puts(s: []const u8) {
+    for b in s {
+        putc(b);
+    }
+}
+
+fn put_hex64(v: u64) {
+    puts("0x");
+    let mut shift: u64 = 60;
+    loop {
+        let nib: u8 = ((v >> shift) & 0xF) as u8;
+        let ch: u8 = if nib < 10 { ('0' as u8) + nib } else { ('a' as u8) + (nib - 10) };
+        putc(ch);
+        if shift == 0 {
+            break;
+        }
+        shift -= 4;
+    }
+}
+
+fn sbi_call(eid: usize, fid: usize, arg0: usize, arg1: usize) -> SbiRet {
+    let mut err: usize = 0;
+    let mut val: usize = 0;
+    asm(
+        "ecall",
+        in ("a7") eid,
+        in ("a6") fid,
+        in ("a0") arg0,
+        in ("a1") arg1,
+        lateout("a0") err,
+        lateout("a1") val,
+    );
+    return SbiRet { err: err, val: val };
+}
+
+@irq
+fn supervisor_irq() {
+    IRQ_SHARED_COUNTER +%= 1;
+}
+
+fn bump_shared_counter() -> u64 {
+    // Under `[target] privilege = "supervisor"`, `critical` saves/clears/restores `sstatus.SIE`!
+    let mut out: u64 = 0;
+    critical {
+        IRQ_SHARED_COUNTER +%= 1;
+        out = IRQ_SHARED_COUNTER;
+    }
+    return out;
+}
+
+@entry
+fn kmain(hartid: usize, dtb: *const FdtHeader) -> ! {
+    puts("[s-kernel] booted in RISC-V Supervisor mode at 0x80200000\n");
+
+    // 1. Verify .bss was zeroed and boot args (hartid, dtb) survived M->S handoff + __mantle_reset
+    if KERNEL_BSS[0] != 0 || KERNEL_BSS[255] != 0 {
+        puts("[s-kernel] FAIL: .bss not zeroed\n");
+        let _ = sbi_call(SBI_EID_SRST, 0, 1, 0);
+        loop { cpu_wait(); }
+    }
+    KERNEL_BSS[0] = 0x42;
+    KERNEL_BSS[255] = 0xAA;
+    if hartid != 0 || dtb.magic != FDT_MAGIC {
+        puts("[s-kernel] FAIL: invalid boot args\n");
+        let _ = sbi_call(SBI_EID_SRST, 0, 1, 0);
+        loop { cpu_wait(); }
+    }
+    puts("[s-kernel] boot args ok: hart=0 dtb=");
+    put_hex64(dtb as usize as u64);
+    puts(" fdt_magic=0xd00dfeed\n");
+
+    // 2. Verify S-mode `critical { ... }` (`sstatus.SIE`) and `tlb_invalidate_addr` (`sfence.vma`)
+    let count: u64 = bump_shared_counter();
+    tlb_invalidate_addr(0x8020_0000);
+    if count != 1 {
+        puts("[s-kernel] FAIL: critical counter mismatch\n");
+        let _ = sbi_call(SBI_EID_SRST, 0, 1, 0);
+        loop { cpu_wait(); }
+    }
+    puts("[s-kernel] sstatus critical + sfence.vma ok\n");
+
+    // 3. Invoke Stage-1 M-mode SBI handler via pinned `ecall`
+    let spec: SbiRet = sbi_call(SBI_EID_BASE, 0, 0, 0);
+    let echo: SbiRet = sbi_call(SBI_EID_MANTLE, 0, 0x1234_5678, 0);
+    if spec.err != 0 || spec.val != 0x0002_0000 || echo.err != 0 || echo.val != (0x1234_5678 ^ 0x5A5A_5A5A) {
+        puts("[s-kernel] FAIL: SBI round-trip mismatch\n");
+        let _ = sbi_call(SBI_EID_SRST, 0, 1, 0);
+        loop { cpu_wait(); }
+    }
+    puts("[s-kernel] SBI ok: spec=");
+    put_hex64(spec.val as u64);
+    puts(" echo=");
+    put_hex64(echo.val as u64);
+    puts("\n[s-kernel] requesting clean shutdown via SBI SRST\n");
+
+    // 4. Clean shutdown via SBI SRST (arg0 = 0 => exit 0)
+    let _ = sbi_call(SBI_EID_SRST, 0, 0, 0);
+    loop {
+        cpu_wait();
+    }
+}

@@ -60,6 +60,9 @@ jobs:
           ./target/release/mantle run examples/hello_unikernel.mantle --board x86_64-pvh
           ./target/release/mantle test core
           ./target/release/mantle test examples/virtio_net
+          ./target/release/mantle test examples/bootloader
+          ./target/release/mantle run examples/bootloader
+          ./target/release/mantle build examples/bootloader/payload
 
   editor-packaging:
     name: Grammar Sync & VS Code VSIX

@@ -101,3 +101,16 @@ qemu-system-riscv64 -machine virt -bios none -nographic -serial stdio -monitor n
   -device virtio-net-device,netdev=net0,bus=virtio-mmio-bus.0 \
   -kernel examples/virtio_net/.mantle/build/main.elf
 ```
+
+## 9. `bootloader/` (RISC-V `virt` — 2-Stage M-Mode Bootloader → S-Mode Kernel)
+
+Full two-stage bare-metal bootloader split into a Stage-1 M-mode bootloader ([`examples/bootloader/`](bootloader/README.md), `0x8000_0000`) and a separately compiled Stage-2 S-mode kernel payload ([`examples/bootloader/payload/`](bootloader/payload/mantle.toml), `0x8020_0000`, `privilege = "supervisor"`). Demonstrates non-clobbering `@entry(hartid, dtb)`, live big-endian FDT parsing, VirtIO-Blk + IEEE CRC-32 + ELF64 loading with linker-symbol self-overwrite protection (`__text_start..__stack_top`, `__dma_start..__dma_end`), VirtIO DMA quiescing, M-mode SBI trap handling (`mscratch`), PMP + `tlb_invalidate()` + pinned `mret` M→S handoff, and S-mode `critical` (`sstatus.SIE`) / `@irq` (`sret`) / pinned SBI `ecall` round-trips:
+
+```sh
+mantle test examples/bootloader
+mantle size examples/bootloader
+mantle run  examples/bootloader
+mantle build examples/bootloader/payload
+```
+
+See [`examples/bootloader/README.md`](bootloader/README.md) for the live 2-stage VirtIO-Blk disk boot command.

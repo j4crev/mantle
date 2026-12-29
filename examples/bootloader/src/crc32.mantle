@@ -1,0 +1,31 @@
+// IEEE 802.3 CRC-32 (polynomial 0xEDB8_8320) for verifying Stage-2 boot images.
+
+pub fn compute(data: []const u8) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for b in data {
+        crc ^= b as u32;
+        for _bit in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc = crc >> 1;
+            }
+        }
+    }
+    return crc ^ 0xFFFF_FFFF;
+}
+
+@test
+fn test_crc32_standard_vector() {
+    let check: []const u8 = "123456789";
+    assert_eq(compute(check), 0xCBF4_3926);
+}
+
+@test
+fn test_crc32_detects_bitflip() {
+    let mut buf: [u8; 8] = [0x4D, 0x41, 0x4E, 0x54, 0x4C, 0x45, 0x21, 0x00];
+    let good: u32 = compute(buf[0..8]);
+    buf[3] ^= 0x01;
+    let bad: u32 = compute(buf[0..8]);
+    assert(good != bad);
+}

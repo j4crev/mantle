@@ -1,0 +1,221 @@
+// Mantle Stage-1 Bare-Metal RISC-V Bootloader (M-mode -> S-mode).
+//
+// 1. Receives live `hartid` and `dtb` via non-clobbering `@entry(hartid, dtb) -> !`.
+// 2. Parses QEMU's Flattened Device Tree (FDT) for model, RAM bounds, and CPU count.
+// 3. Probes VirtIO-Blk:
+//    - If a boot disk is attached: reads the 32-byte `BootImageHeader`, verifies CRC-32,
+//      loads the Stage-2 S-mode ELF64 with linker-symbol self-overwrite checks, and
+//      quiesces VirtIO DMA (`status = 0`).
+//    - If no disk is attached (`mantle run examples/bootloader`): falls back to a built-in
+//      S-mode demo payload so standalone QEMU boot verifies DTB + M->S + SBI end-to-end.
+// 4. Installs the M-mode SBI trap handler, opens PMP for S-mode, flushes I-cache & TLB,
+//    and drops M-mode -> S-mode via pinned `asm("mret", in("a0") ..., in("a1") ..., options(noreturn))`.
+
+import res from "core/result.mantle";
+import console from "console.mantle";
+import fdt from "fdt.mantle";
+import blk from "virtio_blk.mantle";
+import elf from "elf.mantle";
+import sbi from "sbi.mantle";
+
+static mut BLK_DEV: blk.VirtioBlk = blk.VirtioBlk::empty();
+
+@no_mangle
+fn builtin_s_demo(hartid: usize, dtb: *const fdt.FdtHeader) -> ! {
+    console.puts("[s-demo] running in RISC-V Supervisor mode (built-in fallback)\n");
+    let mut sstat: usize = 0;
+    asm("csrr {s}, sstatus", s = out(reg) sstat);
+    let _ = sstat;
+    tlb_invalidate_addr(0x8000_0000);
+
+    // Call Stage-1 M-mode SBI handler (`get_spec_version` + `SRST` shutdown)
+    let mut err: usize = 0;
+    let mut spec: usize = 0;
+    asm(
+        "ecall",
+        in ("a7") 0x10 as usize,
+        in ("a6") 0 as usize,
+        in ("a0") 0 as usize,
+        in ("a1") 0 as usize,
+        lateout("a0") err,
+        lateout("a1") spec,
+    );
+    if hartid == 0 && dtb.magic == fdt.FDT_MAGIC && err == 0 && spec == 0x0002_0000 {
+        console.puts("[s-demo] DTB + M->S + SBI ok (spec=");
+        console.put_hex64(spec as u64);
+        console.puts("); shutting down via SBI SRST\n");
+        let mut sr_err: usize = 0;
+        let mut sr_val: usize = 0;
+        asm(
+            "ecall",
+            in ("a7") 0x5352_5354 as usize,
+            in ("a6") 0 as usize,
+            in ("a0") 0 as usize,
+            in ("a1") 0 as usize,
+            lateout("a0") sr_err,
+            lateout("a1") sr_val,
+        );
+        let _ = sr_err +% sr_val;
+    }
+    console.shutdown_err();
+}
+
+fn drop_to_supervisor(entry_pc: usize, hartid: usize, dtb_addr: usize, low_addr: usize, len: usize) -> ! {
+    // Install M-mode SBI handler (mtvec + dedicated mscratch trap stack)
+    sbi.install();
+
+    // Open PMP entry 0 (TOR mode, full 56-bit physical space RWX) and set satp = 0 (bare physical)
+    let pmp_top: usize = 0x3FFF_FFFF_FFFF_FFFF;
+    let pmp_cfg: usize = 0x0F; // TOR + R + W + X
+    let mut mstat: usize = 0;
+    asm("csrr {m}, mstatus", m = out(reg) mstat);
+    // Clear MPP (bits 12:11), MPIE (bit 7), MIE (bit 3); set MPP = 0b01 (Supervisor)
+    mstat = (mstat & ~(0x1888 as usize)) | 0x0800;
+
+    asm(
+        "csrw pmpaddr0, {top}; csrw pmpcfg0, {cfg}; csrw satp, zero; csrw mideleg, zero; csrw medeleg, zero; csrw mepc, {epc}; csrw mstatus, {ms}",
+        top = in (reg) pmp_top,
+        cfg = in (reg) pmp_cfg,
+        epc = in (reg) entry_pc,
+        ms = in (reg) mstat,
+    );
+
+    dcache_clean(low_addr, len);
+    icache_invalidate(low_addr, len);
+    tlb_invalidate();
+
+    asm(
+        "mret",
+        in ("a0") hartid,
+        in ("a1") dtb_addr,
+        options(noreturn),
+    );
+}
+
+fn log_load_err(err: elf.LoadErr) {
+    console.puts("[boot] ERROR loading Stage-2 image: ");
+    match err {
+        elf.LoadErr::BadHeaderMagic => console.puts("bad header magic\n"),
+        elf.LoadErr::BadHeaderVersion => console.puts("bad header version\n"),
+        elf.LoadErr::PayloadTooLarge => console.puts("payload too large\n"),
+        elf.LoadErr::CrcMismatch => console.puts("CRC-32 mismatch\n"),
+        elf.LoadErr::BadElfMagic => console.puts("bad ELF magic\n"),
+        elf.LoadErr::BadElfClass => console.puts("bad ELF class/endian\n"),
+        elf.LoadErr::BadElfArch => console.puts("not a RISC-V ELF\n"),
+        elf.LoadErr::BadPhdrTable => console.puts("bad program header table\n"),
+        elf.LoadErr::SegmentOutOfBounds => console.puts("segment out of file bounds\n"),
+        elf.LoadErr::SegmentOverlapsBootloader => console.puts("segment overlaps bootloader\n"),
+        elf.LoadErr::SegmentOutsideRam => console.puts("segment outside allowed RAM\n"),
+        elf.LoadErr::EntryNotLoaded => console.puts("entry point outside PT_LOAD\n"),
+    }
+}
+
+@entry
+fn boot(hartid: usize, dtb: *const fdt.FdtHeader) -> ! {
+    console.puts("[boot] Mantle Stage-1 Bootloader (RISC-V M-mode)\n");
+    console.puts("[boot] hart=");
+    console.put_u64(hartid as u64);
+    console.puts(" dtb=");
+    console.put_hex64(dtb as usize as u64);
+    console.puts("\n");
+
+    let info: fdt.FdtInfo = fdt.parse(dtb);
+    if !info.valid {
+        console.puts("[boot] ERROR: invalid FDT header\n");
+        console.shutdown_err();
+    }
+    console.puts("[boot] FDT model=");
+    console.put_bytes(info.model_ptr, info.model_len);
+    console.puts(" ram=");
+    console.put_hex64(info.mem_base);
+    console.puts("+");
+    console.put_u64(info.mem_size / (1024 * 1024));
+    console.puts("MiB cpus=");
+    console.put_u64(info.cpu_count as u64);
+    console.puts("\n");
+
+    match BLK_DEV.probe_and_init() {
+        res.Result::Err(err) => {
+            match err {
+                blk.BlkErr::NoDevice => {
+                    console.puts("[boot] no virtio-blk disk attached; dropping to built-in S-mode demo\n");
+                    drop_to_supervisor(builtin_s_demo as usize, hartid, dtb as usize, 0x8000_0000, 0);
+                }
+                _ => {
+                    console.puts("[boot] ERROR: virtio-blk init failed\n");
+                    console.shutdown_err();
+                }
+            }
+        }
+        res.Result::Ok(sectors) => {
+            console.puts("[boot] virtio-blk ready: sectors=");
+            console.put_u64(sectors);
+            console.puts("\n");
+        }
+    }
+
+    // Sector 0 holds the 32-byte BootImageHeader; Stage-2 ELF64 begins at sector 1.
+    let mut hdr_sec: [u8; 512] = [0; 512];
+    let sec0_res: res.Result<usize, blk.BlkErr> = BLK_DEV.read_sector(0, hdr_sec[0..512]);
+    if sec0_res.is_err() {
+        console.puts("[boot] ERROR: failed reading sector 0\n");
+        console.shutdown_err();
+    }
+    let hdr: *const elf.BootImageHeader = (&hdr_sec[0] as *const u8) as *const elf.BootImageHeader;
+    let payload_len: usize = match elf.verify_header(hdr, blk.MAX_IMAGE_BYTES) {
+        res.Result::Ok(n) => n,
+        res.Result::Err(e) => {
+            log_load_err(e);
+            console.shutdown_err();
+        }
+    };
+    let expected_crc: u32 = hdr.crc32;
+
+    let read_res: res.Result<usize, blk.BlkErr> = BLK_DEV.read_bytes(1, blk.IMAGE_STAGING[0..payload_len]);
+    if read_res.is_err() {
+        console.puts("[boot] ERROR: failed reading Stage-2 payload\n");
+        console.shutdown_err();
+    }
+
+    match elf.verify_crc(blk.IMAGE_STAGING[0..payload_len], expected_crc) {
+        res.Result::Ok(crc_val) => {
+            console.puts("[boot] Stage-2 CRC-32 verified: len=");
+            console.put_u64(payload_len as u64);
+            console.puts(" crc=");
+            console.put_hex32(crc_val);
+            console.puts("\n");
+        }
+        res.Result::Err(e) => {
+            log_load_err(e);
+            console.shutdown_err();
+        }
+    }
+
+    let bounds: elf.LoadBounds = elf.default_boot_bounds(dtb as usize);
+    let loaded: elf.LoadedElf = match elf.load_elf64(blk.IMAGE_STAGING[0..payload_len], bounds) {
+        res.Result::Ok(l) => l,
+        res.Result::Err(e) => {
+            log_load_err(e);
+            console.shutdown_err();
+        }
+    };
+
+    // Quiesce VirtIO DMA before handing control to Stage-2!
+    BLK_DEV.quiesce();
+
+    console.puts("[boot] ELF64 loaded: segs=");
+    console.put_u64(loaded.segments_loaded as u64);
+    console.puts(" memsz=");
+    console.put_u64(loaded.total_memsz as u64);
+    console.puts(" entry=");
+    console.put_hex64(loaded.entry as u64);
+    console.puts("\n[boot] handing off M-mode -> S-mode via mret\n");
+
+    drop_to_supervisor(
+        loaded.entry,
+        hartid,
+        dtb as usize,
+        loaded.low_addr,
+        loaded.high_addr - loaded.low_addr,
+    );
+}

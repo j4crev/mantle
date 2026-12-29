@@ -1,0 +1,369 @@
+// Verified Boot Image Header + ELF64 PT_LOAD Loader.
+// Enforces CRC-32 integrity, bounds checks against physical RAM / DTB, and
+// linker-symbol self-overwrite protection (`__text_start..__stack_top`, `__dma_start..__dma_end`).
+
+import res from "core/result.mantle";
+import crc from "crc32.mantle";
+
+extern symbol __text_start;
+extern symbol __stack_top;
+extern symbol __dma_start;
+extern symbol __dma_end;
+
+pub const BOOT_MAGIC: u32 = 0x4C42_544D; // "MTBL"
+pub const BOOT_VERSION: u32 = 1;
+
+const ELF_CLASS_64: u8 = 2;
+const ELF_DATA_LSB: u8 = 1;
+const EM_RISCV: u16 = 243;
+const PT_LOAD: u32 = 1;
+
+@packed
+pub struct BootImageHeader {
+    pub magic: u32,
+    pub version: u32,
+    pub payload_len: u32,
+    pub crc32: u32,
+    pub flags: u32,
+    pub reserved0: u32,
+    pub reserved1: u32,
+    pub reserved2: u32,
+}
+
+static_assert(size_of(BootImageHeader) == 32, "BootImageHeader must be 32 bytes");
+
+@packed
+pub struct Elf64Ehdr {
+    pub e_ident: [u8; 16],
+    pub e_type: u16,
+    pub e_machine: u16,
+    pub e_version: u32,
+    pub e_entry: u64,
+    pub e_phoff: u64,
+    pub e_shoff: u64,
+    pub e_flags: u32,
+    pub e_ehsize: u16,
+    pub e_phentsize: u16,
+    pub e_phnum: u16,
+    pub e_shentsize: u16,
+    pub e_shnum: u16,
+    pub e_shstrndx: u16,
+}
+
+static_assert(size_of(Elf64Ehdr) == 64, "Elf64Ehdr must be 64 bytes");
+
+@packed
+pub struct Elf64Phdr {
+    pub p_type: u32,
+    pub p_flags: u32,
+    pub p_offset: u64,
+    pub p_vaddr: u64,
+    pub p_paddr: u64,
+    pub p_filesz: u64,
+    pub p_memsz: u64,
+    pub p_align: u64,
+}
+
+static_assert(size_of(Elf64Phdr) == 56, "Elf64Phdr must be 56 bytes");
+
+pub enum LoadErr {
+    BadHeaderMagic,
+    BadHeaderVersion,
+    PayloadTooLarge,
+    CrcMismatch,
+    BadElfMagic,
+    BadElfClass,
+    BadElfArch,
+    BadPhdrTable,
+    SegmentOutOfBounds,
+    SegmentOverlapsBootloader,
+    SegmentOutsideRam,
+    EntryNotLoaded,
+}
+
+pub struct LoadBounds {
+    pub min_addr: usize,
+    pub max_addr: usize,
+    pub guard0_start: usize,
+    pub guard0_end: usize,
+    pub guard1_start: usize,
+    pub guard1_end: usize,
+}
+
+pub struct LoadedElf {
+    pub entry: usize,
+    pub segments_loaded: u32,
+    pub total_memsz: usize,
+    pub low_addr: usize,
+    pub high_addr: usize,
+}
+
+pub fn default_boot_bounds(dtb_addr: usize) -> LoadBounds {
+    let mut upper: usize = 0x8700_0000;
+    if dtb_addr > 0x8020_0000 && dtb_addr < upper {
+        upper = dtb_addr;
+    }
+    return LoadBounds {
+        min_addr: 0x8020_0000,
+        max_addr: upper,
+        guard0_start: __text_start,
+        guard0_end: __stack_top,
+        guard1_start: __dma_start,
+        guard1_end: __dma_end,
+    };
+}
+
+fn ranges_overlap(a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> bool {
+    return a_start < b_end && b_start < a_end;
+}
+
+pub fn verify_header(hdr: *const BootImageHeader, max_payload: usize) -> res.Result<usize, LoadErr> {
+    if hdr.magic != BOOT_MAGIC {
+        return res.Result::Err(LoadErr::BadHeaderMagic);
+    }
+    if hdr.version != BOOT_VERSION {
+        return res.Result::Err(LoadErr::BadHeaderVersion);
+    }
+    let len: usize = hdr.payload_len as usize;
+    if len < size_of(Elf64Ehdr) || len > max_payload {
+        return res.Result::Err(LoadErr::PayloadTooLarge);
+    }
+    return res.Result::Ok(len);
+}
+
+pub fn verify_crc(payload: []const u8, expected: u32) -> res.Result<u32, LoadErr> {
+    let actual: u32 = crc.compute(payload);
+    if actual != expected {
+        return res.Result::Err(LoadErr::CrcMismatch);
+    }
+    return res.Result::Ok(actual);
+}
+
+pub fn load_elf64(image: []const u8, bounds: LoadBounds) -> res.Result<LoadedElf, LoadErr> {
+    if image.len < size_of(Elf64Ehdr) {
+        return res.Result::Err(LoadErr::BadElfMagic);
+    }
+    let base_ptr: *const u8 = &image[0] as *const u8;
+    let ehdr: *const Elf64Ehdr = base_ptr as *const Elf64Ehdr;
+
+    if ehdr.e_ident[0] != 0x7F
+    || ehdr.e_ident[1] != ('E' as u8)
+    || ehdr.e_ident[2] != ('L' as u8)
+    || ehdr.e_ident[3] != ('F' as u8)
+    {
+        return res.Result::Err(LoadErr::BadElfMagic);
+    }
+    if ehdr.e_ident[4] != ELF_CLASS_64 || ehdr.e_ident[5] != ELF_DATA_LSB {
+        return res.Result::Err(LoadErr::BadElfClass);
+    }
+    if ehdr.e_machine != EM_RISCV {
+        return res.Result::Err(LoadErr::BadElfArch);
+    }
+    let phoff: usize = ehdr.e_phoff as usize;
+    let phentsize: usize = ehdr.e_phentsize as usize;
+    let phnum: usize = ehdr.e_phnum as usize;
+    if phnum == 0 || phentsize < size_of(Elf64Phdr) {
+        return res.Result::Err(LoadErr::BadPhdrTable);
+    }
+    let table_bytes: usize = phnum * phentsize;
+    if phoff > image.len || table_bytes > image.len - phoff {
+        return res.Result::Err(LoadErr::BadPhdrTable);
+    }
+
+    let entry: usize = ehdr.e_entry as usize;
+    let mut entry_ok: bool = false;
+    let mut loaded_count: u32 = 0;
+    let mut total_memsz: usize = 0;
+    let mut low_addr: usize = 0xFFFF_FFFF_FFFF_FFFF;
+    let mut high_addr: usize = 0;
+
+    for i in 0..phnum {
+        let ph_ptr: *const Elf64Phdr = ((base_ptr as usize) + phoff + i * phentsize) as *const Elf64Phdr;
+        if ph_ptr.p_type != PT_LOAD || ph_ptr.p_memsz == 0 {
+            continue;
+        }
+        let p_off: usize = ph_ptr.p_offset as usize;
+        let filesz: usize = ph_ptr.p_filesz as usize;
+        let memsz: usize = ph_ptr.p_memsz as usize;
+        let dest_addr: usize = if ph_ptr.p_paddr != 0 {
+            ph_ptr.p_paddr as usize
+        } else {
+            ph_ptr.p_vaddr as usize
+        };
+
+        if filesz > memsz || p_off > image.len || filesz > image.len - p_off {
+            return res.Result::Err(LoadErr::SegmentOutOfBounds);
+        }
+        if dest_addr > (0xFFFF_FFFF_FFFF_FFFF - memsz) {
+            return res.Result::Err(LoadErr::SegmentOutsideRam);
+        }
+        let seg_end: usize = dest_addr + memsz;
+
+        if ranges_overlap(dest_addr, seg_end, bounds.guard0_start, bounds.guard0_end)
+        || ranges_overlap(dest_addr, seg_end, bounds.guard1_start, bounds.guard1_end)
+        {
+            return res.Result::Err(LoadErr::SegmentOverlapsBootloader);
+        }
+        if dest_addr < bounds.min_addr || seg_end > bounds.max_addr {
+            return res.Result::Err(LoadErr::SegmentOutsideRam);
+        }
+
+        // Copy initialized bytes and zero trailing .bss via volatile stores so codegen never elides them.
+        let dst: *volatile u8 = dest_addr as *volatile u8;
+        for b in 0..filesz {
+            dst[b] = image[p_off + b];
+        }
+        for b in filesz..memsz {
+            dst[b] = 0;
+        }
+
+        if entry >= dest_addr && entry < seg_end {
+            entry_ok = true;
+        }
+        if dest_addr < low_addr {
+            low_addr = dest_addr;
+        }
+        if seg_end > high_addr {
+            high_addr = seg_end;
+        }
+        total_memsz += memsz;
+        loaded_count += 1;
+    }
+
+    if loaded_count == 0 || !entry_ok {
+        return res.Result::Err(LoadErr::EntryNotLoaded);
+    }
+    return res.Result::Ok(LoadedElf {
+        entry: entry,
+        segments_loaded: loaded_count,
+        total_memsz: total_memsz,
+        low_addr: low_addr,
+        high_addr: high_addr,
+    });
+}
+
+fn write_le16(buf: []u8, off: usize, v: u16) {
+    buf[off] = (v & 0xFF) as u8;
+    buf[off + 1] = ((v >> 8) & 0xFF) as u8;
+}
+
+fn write_le32(buf: []u8, off: usize, v: u32) {
+    buf[off] = (v & 0xFF) as u8;
+    buf[off + 1] = ((v >> 8) & 0xFF) as u8;
+    buf[off + 2] = ((v >> 16) & 0xFF) as u8;
+    buf[off + 3] = ((v >> 24) & 0xFF) as u8;
+}
+
+fn write_le64(buf: []u8, off: usize, v: u64) {
+    write_le32(buf, off, (v & 0xFFFF_FFFF) as u32);
+    write_le32(buf, off + 4, (v >> 32) as u32);
+}
+
+fn build_synthetic_elf(buf: []u8, dest_addr: u64, entry: u64) {
+    // ELF64 header at offset 0 (64 B), 1 PT_LOAD at offset 64 (56 B), 8-byte payload at offset 128
+    buf[0] = 0x7F;
+    buf[1] = 'E' as u8;
+    buf[2] = 'L' as u8;
+    buf[3] = 'F' as u8;
+    buf[4] = ELF_CLASS_64;
+    buf[5] = ELF_DATA_LSB;
+    buf[6] = 1;
+    write_le16(buf, 16, 2); // ET_EXEC
+    write_le16(buf, 18, EM_RISCV);
+    write_le32(buf, 20, 1);
+    write_le64(buf, 24, entry);
+    write_le64(buf, 32, 64); // e_phoff
+    write_le16(buf, 52, 64); // e_ehsize
+    write_le16(buf, 54, 56); // e_phentsize
+    write_le16(buf, 56, 1); // e_phnum
+
+    // PT_LOAD: offset 128, filesz 8, memsz 24 (16 bytes of .bss)
+    write_le32(buf, 64, PT_LOAD);
+    write_le32(buf, 68, 5); // PF_R | PF_X
+    write_le64(buf, 72, 128);
+    write_le64(buf, 80, dest_addr);
+    write_le64(buf, 88, dest_addr);
+    write_le64(buf, 96, 8);
+    write_le64(buf, 104, 24);
+    write_le64(buf, 112, 8);
+
+    for i in 0..8 {
+        buf[128 + i] = (0xA0 + i) as u8;
+    }
+}
+
+@test
+fn test_boot_header_and_crc_verification() {
+    let payload: [u8; 64] = [0x5A; 64];
+    let good_crc: u32 = crc.compute(payload[0..64]);
+    let mut hdr: BootImageHeader = BootImageHeader {
+        magic: BOOT_MAGIC,
+        version: BOOT_VERSION,
+        payload_len: 64,
+        crc32: good_crc,
+        flags: 0,
+        reserved0: 0,
+        reserved1: 0,
+        reserved2: 0,
+    };
+
+    let len_res: res.Result<usize, LoadErr> = verify_header(&hdr as *const BootImageHeader, 4096);
+    assert(len_res.is_ok());
+    assert_eq(len_res.unwrap_or(0), 64);
+    let crc_ok: res.Result<u32, LoadErr> = verify_crc(payload[0..64], good_crc);
+    let crc_bad: res.Result<u32, LoadErr> = verify_crc(payload[0..64], good_crc ^ 1);
+    assert(crc_ok.is_ok());
+    assert(crc_bad.is_err());
+
+    hdr.magic = 0xDEAD_BEEF;
+    let bad_hdr: res.Result<usize, LoadErr> = verify_header(&hdr as *const BootImageHeader, 4096);
+    assert(bad_hdr.is_err());
+}
+
+@test
+fn test_elf64_rejects_bootloader_overlap() {
+    let mut elf_buf: [u8; 160] = [0; 160];
+    build_synthetic_elf(elf_buf[0..160], __text_start as u64, __text_start as u64);
+
+    let bounds: LoadBounds = LoadBounds {
+        min_addr: 0x8000_0000,
+        max_addr: 0x8700_0000,
+        guard0_start: __text_start,
+        guard0_end: __stack_top,
+        guard1_start: __dma_start,
+        guard1_end: __dma_end,
+    };
+    let r: res.Result<LoadedElf, LoadErr> = load_elf64(elf_buf[0..160], bounds);
+    let overlap_rejected: bool = match r {
+        res.Result::Err(err) => match err {
+            LoadErr::SegmentOverlapsBootloader => true,
+            _ => false,
+        },
+        res.Result::Ok(_) => false,
+    };
+    assert(overlap_rejected);
+}
+
+@test
+fn test_elf64_loads_segment_and_zeroes_bss() {
+    let mut target_ram: [u8; 64] = [0xFF; 64];
+    let dest: usize = (&target_ram[0] as *const u8) as usize;
+    let mut elf_buf: [u8; 160] = [0; 160];
+    build_synthetic_elf(elf_buf[0..160], dest as u64, dest as u64);
+
+    let bounds: LoadBounds = LoadBounds {
+        min_addr: dest,
+        max_addr: dest + 64,
+        guard0_start: 0,
+        guard0_end: 0,
+        guard1_start: 0,
+        guard1_end: 0,
+    };
+    let r: res.Result<LoadedElf, LoadErr> = load_elf64(elf_buf[0..160], bounds);
+    assert(r.is_ok());
+    assert_eq(target_ram[0], 0xA0);
+    assert_eq(target_ram[7], 0xA7);
+    assert_eq(target_ram[8], 0x00); // .bss zeroed
+    assert_eq(target_ram[23], 0x00); // end of .bss zeroed
+    assert_eq(target_ram[24], 0xFF); // untouched past p_memsz
+}

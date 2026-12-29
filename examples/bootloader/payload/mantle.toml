@@ -1,0 +1,12 @@
+[package]
+name = "supervisor_kernel"
+entry = "src/main.mantle"
+
+[target]
+board = "riscv64-qemu-virt"
+privilege = "supervisor"
+opt = "2"
+
+[memory]
+ram = { origin = 0x8020_0000, length = "64M" }
+stack = "32K"

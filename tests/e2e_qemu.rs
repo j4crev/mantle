@@ -5408,3 +5408,183 @@ fn kmain(info: *const HvmStartInfo) -> ! {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_two_stage_bootloader_example_live_virtio_disk_and_tests() {
+    let dir = temp_build_dir("two_stage_bootloader");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+
+    // 1. Load Stage-1 bootloader manifest & run co-located @test suite (FDT, CRC-32, ELF64 overlap/BSS)
+    let boot_manifest_path = root.join("examples/bootloader/mantle.toml");
+    let boot_manifest =
+        mantle::project::load_manifest(&boot_manifest_path).expect("load bootloader manifest");
+    let boot_opts = CompileOptions {
+        board: boot_manifest.board.clone(),
+        opt: boot_manifest.opt,
+        build_dir: dir.join("build_boot"),
+        package_roots: boot_manifest.package_roots.clone(),
+        ..CompileOptions::default()
+    };
+    let test_report = mantle::driver::test_file(&boot_manifest.entry, &boot_opts)
+        .expect("bootloader @test suite failed");
+    assert_eq!(test_report.passed, 6, "stdout:\n{}", test_report.raw_stdout);
+    assert_eq!(test_report.failed, 0, "stdout:\n{}", test_report.raw_stdout);
+
+    // 2. Build Stage-1 bootloader ELF & verify zero-disk standalone fallback boot (DTB + M->S + SBI)
+    let boot_built = build_file(&boot_manifest.entry, &boot_opts).expect("build Stage-1 failed");
+    let fallback_res = qemu::run_captured(
+        &boot_opts.board,
+        &boot_built.elf_path,
+        Duration::from_secs(10),
+    )
+    .expect("Stage-1 standalone QEMU run failed");
+    assert_eq!(
+        fallback_res.exit_code, 0,
+        "standalone bootloader exited {}: stdout=\n{}\nstderr=\n{}",
+        fallback_res.exit_code, fallback_res.stdout, fallback_res.stderr
+    );
+    assert!(
+        fallback_res
+            .stdout
+            .contains("[boot] FDT model=riscv-virtio,qemu")
+            && fallback_res
+                .stdout
+                .contains("[s-demo] DTB + M->S + SBI ok (spec=0x0000000000020000)"),
+        "unexpected standalone bootloader output:\n{}",
+        fallback_res.stdout
+    );
+
+    // 3. Build separately compiled Stage-2 S-mode kernel payload (`privilege = "supervisor"`, 0x8020_0000)
+    let payload_manifest_path = root.join("examples/bootloader/payload/mantle.toml");
+    let payload_manifest =
+        mantle::project::load_manifest(&payload_manifest_path).expect("load payload manifest");
+    assert_eq!(
+        payload_manifest.board.privilege,
+        mantle::layout::PrivilegeMode::Supervisor
+    );
+    let payload_opts = CompileOptions {
+        board: payload_manifest.board.clone(),
+        opt: payload_manifest.opt,
+        build_dir: dir.join("build_payload"),
+        ..CompileOptions::default()
+    };
+    let payload_built =
+        build_file(&payload_manifest.entry, &payload_opts).expect("build Stage-2 payload failed");
+    assert_eq!(payload_built.entry_addr, 0x8020_0000);
+    let payload_elf = fs::read(&payload_built.elf_path).unwrap();
+
+    // Compute IEEE 802.3 CRC-32 over the Stage-2 ELF64 bytes
+    let crc32_ieee = |bytes: &[u8]| -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in bytes {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                if (crc & 1) != 0 {
+                    crc = (crc >> 1) ^ 0xEDB8_8320;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+        crc ^ 0xFFFF_FFFF
+    };
+    let payload_crc = crc32_ieee(&payload_elf);
+
+    // Pack raw VirtIO disk image: sector 0 = 32-byte BootImageHeader ("MTBL"), sector 1.. = Stage-2 ELF64
+    let total_bytes = (512 + payload_elf.len()).div_ceil(512) * 512;
+    let mut disk = vec![0u8; total_bytes.max(65536)];
+    disk[0..4].copy_from_slice(&0x4C42_544Du32.to_le_bytes()); // BOOT_MAGIC "MTBL"
+    disk[4..8].copy_from_slice(&1u32.to_le_bytes()); // BOOT_VERSION = 1
+    disk[8..12].copy_from_slice(&(payload_elf.len() as u32).to_le_bytes());
+    disk[12..16].copy_from_slice(&payload_crc.to_le_bytes());
+    disk[512..512 + payload_elf.len()].copy_from_slice(&payload_elf);
+    let disk_img = dir.join("boot_disk.img");
+    fs::write(&disk_img, &disk).unwrap();
+
+    // 4. Live 2-stage QEMU boot: Stage-1 M-mode bootloader loads Stage-2 S-mode kernel off VirtIO-Blk!
+    let drive_arg = format!("file={},format=raw,id=hd0,if=none", disk_img.display());
+    let output = std::process::Command::new(&boot_opts.board.qemu_bin)
+        .args([
+            "-machine",
+            "virt",
+            "-bios",
+            "none",
+            "-nographic",
+            "-serial",
+            "stdio",
+            "-monitor",
+            "none",
+            "-global",
+            "virtio-mmio.force-legacy=false",
+            "-drive",
+            &drive_arg,
+            "-device",
+            "virtio-blk-device,drive=hd0",
+            "-kernel",
+            boot_built.elf_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to launch QEMU for 2-stage bootloader");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "2-stage bootloader QEMU failed ({:?}):\nstdout:\n{stdout}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("[boot] Mantle Stage-1 Bootloader (RISC-V M-mode)")
+            && stdout.contains("[boot] FDT model=riscv-virtio,qemu")
+            && stdout.contains("[boot] Stage-2 CRC-32 verified:")
+            && stdout.contains("[boot] ELF64 loaded:")
+            && stdout.contains("entry=0x0000000080200000")
+            && stdout.contains("[boot] handing off M-mode -> S-mode via mret")
+            && stdout.contains("[s-kernel] booted in RISC-V Supervisor mode at 0x80200000")
+            && stdout.contains("[s-kernel] boot args ok: hart=0")
+            && stdout.contains("[s-kernel] sstatus critical + sfence.vma ok")
+            && stdout
+                .contains("[s-kernel] SBI ok: spec=0x0000000000020000 echo=0x00000000486e0c22")
+            && stdout.contains("[s-kernel] requesting clean shutdown via SBI SRST"),
+        "unexpected 2-stage bootloader serial output:\n{stdout}"
+    );
+
+    // 5. Tamper check: flip 1 bit in the Stage-2 ELF on disk and verify Stage-1 rejects it cleanly!
+    disk[512 + 16] ^= 0x01;
+    let bad_disk_img = dir.join("bad_disk.img");
+    fs::write(&bad_disk_img, &disk).unwrap();
+    let bad_drive_arg = format!("file={},format=raw,id=hd0,if=none", bad_disk_img.display());
+    let bad_out = std::process::Command::new(&boot_opts.board.qemu_bin)
+        .args([
+            "-machine",
+            "virt",
+            "-bios",
+            "none",
+            "-nographic",
+            "-serial",
+            "stdio",
+            "-monitor",
+            "none",
+            "-global",
+            "virtio-mmio.force-legacy=false",
+            "-drive",
+            &bad_drive_arg,
+            "-device",
+            "virtio-blk-device,drive=hd0",
+            "-kernel",
+            boot_built.elf_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to launch QEMU for tamper check");
+    let bad_stdout = String::from_utf8_lossy(&bad_out.stdout);
+    assert!(
+        !bad_out.status.success(),
+        "tampered image must exit non-zero (SiFive finisher 0x3333)"
+    );
+    assert!(
+        bad_stdout.contains("[boot] ERROR loading Stage-2 image: CRC-32 mismatch")
+            && !bad_stdout.contains("[s-kernel]"),
+        "expected CRC-32 rejection without launching Stage-2:\n{bad_stdout}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

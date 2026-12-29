@@ -1,0 +1,100 @@
+// Minimal M-mode SBI trap handler for Stage-2 S-mode kernels.
+//
+// Uses `mscratch` to switch onto a dedicated M-mode trap stack so S-mode's `sp`
+// is never trusted, dispatches SBI `ecall`s (Base, custom Mantle echo, and SRST
+// shutdown), advances `mepc += 4`, and returns `(a0 = err, a1 = val)` via `mret`.
+
+import console from "console.mantle";
+
+const MCAUSE_ECALL_FROM_S: usize = 9;
+
+const SBI_EID_BASE: usize = 0x10;
+const SBI_EID_MANTLE: usize = 0x4D4E_544C; // "MNTL"
+const SBI_EID_SRST: usize = 0x5352_5354; // "SRST"
+
+const SBI_SPEC_VERSION: usize = 0x0002_0000;
+const SBI_ERR_NOT_SUPPORTED: usize = 0xFFFF_FFFF_FFFF_FFFE; // -2
+
+@align(16)
+static mut SBI_TRAP_STACK: [u8; 4096] = [0; 4096];
+
+pub struct SbiFrame {
+    pub ra: usize,
+    pub t0: usize,
+    pub t1: usize,
+    pub t2: usize,
+    pub t3: usize,
+    pub t4: usize,
+    pub t5: usize,
+    pub t6: usize,
+    pub a0: usize,
+    pub a1: usize,
+    pub a2: usize,
+    pub a3: usize,
+    pub a4: usize,
+    pub a5: usize,
+    pub a6: usize,
+    pub a7: usize,
+    pub mepc: usize,
+    pub mcause: usize,
+}
+
+static_assert(size_of(SbiFrame) == 144, "SbiFrame must be 144 bytes");
+static_assert(offset_of(SbiFrame, a0) == 64, "SbiFrame.a0 offset must be 64");
+static_assert(offset_of(SbiFrame, a7) == 120, "SbiFrame.a7 offset must be 120");
+static_assert(offset_of(SbiFrame, mepc) == 128, "SbiFrame.mepc offset must be 128");
+static_assert(offset_of(SbiFrame, mcause) == 136, "SbiFrame.mcause offset must be 136");
+
+@no_mangle
+fn sbi_trap_dispatch(frame: *SbiFrame) {
+    if frame.mcause != MCAUSE_ECALL_FROM_S {
+        console.puts("[sbi] unexpected M-mode trap: mcause=");
+        console.put_hex64(frame.mcause as u64);
+        console.puts(" mepc=");
+        console.put_hex64(frame.mepc as u64);
+        console.puts("\n");
+        console.shutdown_err();
+    }
+
+    let eid: usize = frame.a7;
+    let fid: usize = frame.a6;
+    let arg0: usize = frame.a0;
+
+    // Advance past the 4-byte `ecall` instruction before returning to S-mode
+    frame.mepc +%= 4;
+
+    if eid == SBI_EID_BASE && fid == 0 {
+        frame.a0 = 0;
+        frame.a1 = SBI_SPEC_VERSION;
+    } else if eid == SBI_EID_MANTLE && fid == 0 {
+        frame.a0 = 0;
+        frame.a1 = arg0 ^ 0x5A5A_5A5A;
+    } else if eid == SBI_EID_SRST && fid == 0 {
+        if arg0 == 0 {
+            console.shutdown_ok();
+        } else {
+            console.shutdown_err();
+        }
+    } else {
+        frame.a0 = SBI_ERR_NOT_SUPPORTED;
+        frame.a1 = 0;
+    }
+}
+
+@no_mangle
+@naked
+fn __sbi_trap_stub() -> ! {
+    asm(
+        ".balign 4\n.globl __sbi_trap_entry\n__sbi_trap_entry:\ncsrrw sp, mscratch, sp\naddi sp, sp, -144\nsd ra, 0(sp)\nsd t0, 8(sp)\nsd t1, 16(sp)\nsd t2, 24(sp)\nsd t3, 32(sp)\nsd t4, 40(sp)\nsd t5, 48(sp)\nsd t6, 56(sp)\nsd a0, 64(sp)\nsd a1, 72(sp)\nsd a2, 80(sp)\nsd a3, 88(sp)\nsd a4, 96(sp)\nsd a5, 104(sp)\nsd a6, 112(sp)\nsd a7, 120(sp)\ncsrr t0, mepc\nsd t0, 128(sp)\ncsrr t1, mcause\nsd t1, 136(sp)\nmv a0, sp\ncall sbi_trap_dispatch\nld t0, 128(sp)\ncsrw mepc, t0\nld ra, 0(sp)\nld t0, 8(sp)\nld t1, 16(sp)\nld t2, 24(sp)\nld t3, 32(sp)\nld t4, 40(sp)\nld t5, 48(sp)\nld t6, 56(sp)\nld a0, 64(sp)\nld a1, 72(sp)\nld a2, 80(sp)\nld a3, 88(sp)\nld a4, 96(sp)\nld a5, 104(sp)\nld a6, 112(sp)\nld a7, 120(sp)\naddi sp, sp, 144\ncsrrw sp, mscratch, sp\nmret",
+        options(noreturn),
+    );
+}
+
+pub fn install() {
+    let stack_top: usize = ((&SBI_TRAP_STACK[0] as *const u8) as usize) + 4096;
+    asm(
+        "csrw mscratch, {sp_top}; la t0, __sbi_trap_entry; csrw mtvec, t0",
+        sp_top = in (reg) stack_top,
+        clobber("t0"),
+    );
+}

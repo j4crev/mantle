@@ -1,0 +1,284 @@
+// Minimal Flattened Device Tree (FDT / DTB) parser.
+// Parses QEMU's live big-endian FDT header and structure block to discover
+// the machine model, physical RAM base/size, and CPU hart count.
+
+pub const FDT_MAGIC: u32 = 0xD00D_FEED;
+
+const FDT_BEGIN_NODE: u32 = 1;
+const FDT_END_NODE: u32 = 2;
+const FDT_PROP: u32 = 3;
+const FDT_NOP: u32 = 4;
+const FDT_END: u32 = 9;
+
+@packed
+@big_endian
+pub struct FdtHeader {
+    pub magic: u32,
+    pub totalsize: u32,
+    pub off_dt_struct: u32,
+    pub off_dt_strings: u32,
+    pub off_mem_rsvmap: u32,
+    pub version: u32,
+    pub last_comp_version: u32,
+    pub boot_cpuid_phys: u32,
+    pub size_dt_strings: u32,
+    pub size_dt_struct: u32,
+}
+
+static_assert(size_of(FdtHeader) == 40, "FdtHeader must be 40 bytes");
+
+pub struct FdtInfo {
+    pub valid: bool,
+    pub total_size: u32,
+    pub model_ptr: *const u8,
+    pub model_len: usize,
+    pub mem_base: u64,
+    pub mem_size: u64,
+    pub cpu_count: u32,
+}
+
+fn read_be32(base: *const u8, off: usize) -> u32 {
+    return ((base[off] as u32) << 24)
+    | ((base[off + 1] as u32) << 16)
+    | ((base[off + 2] as u32) << 8)
+    | (base[off + 3] as u32);
+}
+
+fn read_be64(base: *const u8, off: usize) -> u64 {
+    let hi: u64 = read_be32(base, off) as u64;
+    let lo: u64 = read_be32(base, off + 4) as u64;
+    return (hi << 32) | lo;
+}
+
+fn align4(v: usize) -> usize {
+    return (v +% 3) & ~(3 as usize);
+}
+
+fn cstr_eq(ptr: *const u8, max_len: usize, expected: []const u8) -> bool {
+    if expected.len >= max_len {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < expected.len {
+        if ptr[i] != expected[i] {
+            return false;
+        }
+        i += 1;
+    }
+    return ptr[expected.len] == 0;
+}
+
+fn cstr_starts_with(ptr: *const u8, max_len: usize, prefix: []const u8) -> bool {
+    if prefix.len > max_len {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < prefix.len {
+        if ptr[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+pub fn parse(hdr: *const FdtHeader) -> FdtInfo {
+    let mut info: FdtInfo = FdtInfo {
+        valid: false,
+        total_size: 0,
+        model_ptr: 0 as *const u8,
+        model_len: 0,
+        mem_base: 0,
+        mem_size: 0,
+        cpu_count: 0,
+    };
+
+    if (hdr as usize) == 0 {
+        return info;
+    }
+    if hdr.magic != FDT_MAGIC || hdr.version < 16 {
+        return info;
+    }
+    let total: usize = hdr.totalsize as usize;
+    let struct_off: usize = hdr.off_dt_struct as usize;
+    let struct_sz: usize = hdr.size_dt_struct as usize;
+    let strings_off: usize = hdr.off_dt_strings as usize;
+    let strings_sz: usize = hdr.size_dt_strings as usize;
+    if total < size_of(FdtHeader)
+    || struct_off + struct_sz > total
+    || strings_off + strings_sz > total
+    {
+        return info;
+    }
+
+    let base: *const u8 = hdr as *const u8;
+    let struct_end: usize = struct_off + struct_sz;
+    let mut cur: usize = struct_off;
+    let mut depth: u32 = 0;
+    let mut in_memory: bool = false;
+    let mut in_cpus: bool = false;
+
+    while cur + 4 <= struct_end {
+        let tok: u32 = read_be32(base, cur);
+        cur += 4;
+
+        if tok == FDT_NOP {
+            continue;
+        } else if tok == FDT_END {
+            info.valid = true;
+            info.total_size = hdr.totalsize;
+            return info;
+        } else if tok == FDT_BEGIN_NODE {
+            let name_off: usize = cur;
+            let mut name_len: usize = 0;
+            while cur < struct_end && base[cur] != 0 {
+                cur += 1;
+                name_len += 1;
+            }
+            if cur >= struct_end {
+                return info;
+            }
+            cur = align4(cur + 1);
+            let name_ptr: *const u8 = (base as usize + name_off) as *const u8;
+            let name_avail: usize = name_len + 1;
+
+            if depth == 1 {
+                if cstr_eq(name_ptr, name_avail, "memory")
+                || cstr_starts_with(name_ptr, name_avail, "memory@")
+                {
+                    in_memory = true;
+                } else if cstr_eq(name_ptr, name_avail, "cpus") {
+                    in_cpus = true;
+                }
+            } else if depth == 2 && in_cpus && cstr_starts_with(name_ptr, name_avail, "cpu@") {
+                info.cpu_count +%= 1;
+            }
+            depth +%= 1;
+        } else if tok == FDT_END_NODE {
+            if depth == 0 {
+                return info;
+            }
+            depth -= 1;
+            if depth == 1 {
+                in_memory = false;
+                in_cpus = false;
+            }
+        } else if tok == FDT_PROP {
+            if cur + 8 > struct_end {
+                return info;
+            }
+            let prop_len: usize = read_be32(base, cur) as usize;
+            let nameoff: usize = read_be32(base, cur + 4) as usize;
+            cur += 8;
+            if cur + prop_len > struct_end || nameoff >= strings_sz {
+                return info;
+            }
+            let prop_name: *const u8 = (base as usize + strings_off + nameoff) as *const u8;
+            let prop_name_max: usize = strings_sz - nameoff;
+
+            if depth == 1 && info.model_len == 0 && cstr_eq(prop_name, prop_name_max, "model") {
+                info.model_ptr = (base as usize + cur) as *const u8;
+                info.model_len = prop_len;
+            } else if depth == 2
+            && in_memory
+            && info.mem_size == 0
+            && prop_len >= 16
+            && cstr_eq(prop_name, prop_name_max, "reg")
+            {
+                info.mem_base = read_be64(base, cur);
+                info.mem_size = read_be64(base, cur + 8);
+            }
+            cur = align4(cur + prop_len);
+        } else {
+            return info;
+        }
+    }
+    return info;
+}
+
+fn write_be32(buf: []u8, off: usize, v: u32) {
+    buf[off] = ((v >> 24) & 0xFF) as u8;
+    buf[off + 1] = ((v >> 16) & 0xFF) as u8;
+    buf[off + 2] = ((v >> 8) & 0xFF) as u8;
+    buf[off + 3] = (v & 0xFF) as u8;
+}
+
+@test
+fn test_fdt_parse_valid_and_invalid() {
+    // Build a minimal valid big-endian FDT blob with `/` -> `model = "test"`, `memory@80000000` -> `reg`, `cpus/cpu@0`
+    let mut blob: [u8; 256] = [0; 256];
+    let struct_off: usize = 40;
+    let strings_off: usize = 200;
+
+    // Strings table at offset 200: "model\0reg\0"
+    let s_model: []const u8 = "model";
+    for i in 0..s_model.len {
+        blob[strings_off + i] = s_model[i];
+    }
+    blob[strings_off + 5] = 0;
+    let s_reg: []const u8 = "reg";
+    for i in 0..s_reg.len {
+        blob[strings_off + 6 + i] = s_reg[i];
+    }
+    blob[strings_off + 9] = 0;
+
+    let mut p: usize = struct_off;
+    // Root node ""
+    write_be32(blob[0..256], p, FDT_BEGIN_NODE); p += 4;
+    blob[p] = 0; p += 4;
+    // prop "model" = "sim\0"
+    write_be32(blob[0..256], p, FDT_PROP); p += 4;
+    write_be32(blob[0..256], p, 4); p += 4;
+    write_be32(blob[0..256], p, 0); p += 4;
+    blob[p] = 's' as u8; blob[p + 1] = 'i' as u8; blob[p + 2] = 'm' as u8; blob[p + 3] = 0; p += 4;
+    // child "memory"
+    write_be32(blob[0..256], p, FDT_BEGIN_NODE); p += 4;
+    let nm: []const u8 = "memory";
+    for i in 0..nm.len { blob[p + i] = nm[i]; }
+    p += 8;
+    // prop "reg" = <0x0 0x80000000 0x0 0x08000000> (128 MiB)
+    write_be32(blob[0..256], p, FDT_PROP); p += 4;
+    write_be32(blob[0..256], p, 16); p += 4;
+    write_be32(blob[0..256], p, 6); p += 4;
+    write_be32(blob[0..256], p, 0); p += 4;
+    write_be32(blob[0..256], p, 0x8000_0000); p += 4;
+    write_be32(blob[0..256], p, 0); p += 4;
+    write_be32(blob[0..256], p, 0x0800_0000); p += 4;
+    write_be32(blob[0..256], p, FDT_END_NODE); p += 4;
+    // child "cpus" -> "cpu@0"
+    write_be32(blob[0..256], p, FDT_BEGIN_NODE); p += 4;
+    let nc: []const u8 = "cpus";
+    for i in 0..nc.len { blob[p + i] = nc[i]; }
+    p += 8;
+    write_be32(blob[0..256], p, FDT_BEGIN_NODE); p += 4;
+    let nc0: []const u8 = "cpu@0";
+    for i in 0..nc0.len { blob[p + i] = nc0[i]; }
+    p += 8;
+    write_be32(blob[0..256], p, FDT_END_NODE); p += 4;
+    write_be32(blob[0..256], p, FDT_END_NODE); p += 4;
+    // close root & end
+    write_be32(blob[0..256], p, FDT_END_NODE); p += 4;
+    write_be32(blob[0..256], p, FDT_END); p += 4;
+
+    let struct_len: u32 = (p - struct_off) as u32;
+    write_be32(blob[0..256], 0, FDT_MAGIC);
+    write_be32(blob[0..256], 4, 256);
+    write_be32(blob[0..256], 8, struct_off as u32);
+    write_be32(blob[0..256], 12, strings_off as u32);
+    write_be32(blob[0..256], 20, 17);
+    write_be32(blob[0..256], 24, 16);
+    write_be32(blob[0..256], 32, 16);
+    write_be32(blob[0..256], 36, struct_len);
+
+    let info: FdtInfo = parse((&blob[0] as *const u8) as *const FdtHeader);
+    assert(info.valid);
+    assert_eq(info.mem_base, 0x8000_0000);
+    assert_eq(info.mem_size, 0x0800_0000);
+    assert_eq(info.cpu_count, 1);
+    assert_eq(info.model_len, 4);
+
+    // Corrupt magic must be rejected
+    blob[0] = 0x00;
+    let bad: FdtInfo = parse((&blob[0] as *const u8) as *const FdtHeader);
+    assert(!bad.valid);
+}
