@@ -23,7 +23,7 @@ mantle size examples/timer_scheduler.mantle
 
 ## 3. `uart_shell.mantle` (RISC-V `virt` — Ring-Buffer UART Shell & Linker Symbols)
 
-Demonstrates `extern static` linker symbols (`__text_start`, `__stack_bottom`, `__stack_top`), an `AtomicUsize` FIFO ring buffer, exhaustive `match` command dispatch, and headless unit testing.
+Demonstrates `extern symbol` linker addresses (`__text_start`, `__stack_bottom`, `__stack_top`), an `AtomicUsize` FIFO ring buffer, exhaustive `match` command dispatch, and headless unit testing.
 
 ```sh
 mantle run  examples/uart_shell.mantle

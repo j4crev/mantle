@@ -168,7 +168,7 @@ Semantics & static guarantees:
 asm("la sp, __stack_top; tail kmain", options(noreturn));
 asm("csrr {val}, mstatus", val = out(reg) status);
 asm("addi {x}, {x}, {k}", x = inout(reg) acc, k = in(imm) 4, clobber("memory"));
-asm("wfi");
+asm("mret", in("a0") hartid, in("a1") dtb, options(noreturn));
 ```
 
 - Always treated as side-effecting (`sideeffect`) in LLVM IR unless `options(pure)` is set, so the optimizer never deletes hardware barrier/sleep instructions like `wfi`.
@@ -373,7 +373,7 @@ All planned milestones for Mantle v1 are implemented:
 - **Reusable Drivers & Preemptive Stack Accounting:** Parameterized `mmio` types with uniform `@` binding, indexed register arrays with optional `stride` + `@llvm.trap()` bounds, upgraded `mantle svd` (`derivedFrom` + `<dim>`), and preemptive `@irq(priority = N)` `.stack_sizes` accounting (including Cortex-M4 36 B HW frames).
 - **Turnkey Multi-Arch Boot & Vector Tables:** Non-naked `@entry` auto-startup (`__mantle_reset` for RISC-V, AArch64, and Cortex-M4 with `.data`/`.bss` init), declarative Cortex-M `.vectors` via `@irq(vector = ...)`, `[memory].flash` manifest overrides, `arm-cortex-m4-qemu`, and per-board QEMU args.
 - **Bare-Metal Testing & Diagnostics:** `@test` + `assert`/`assert_eq` + headless QEMU `mantle test` with hardware-trap recovery, DWARF `-g`/`--debug` + `mantle run --gdb`, and `mantle size` section + call-graph stack tree.
-- **DMA & Linker Symbol Access:** `extern static` unmangled linker symbols and type-enforced `*volatile`/`[]volatile` pointers/slices with `wait` integration and pointer slicing (`ptr[lo..hi]`).
+- **DMA & Linker Symbol Access:** `extern symbol` unmangled linker address markers (plus `extern static` for external C/assembly data variables) and type-enforced `*volatile`/`[]volatile` pointers/slices with `wait` integration and pointer slicing (`ptr[lo..hi]`).
 - **Editor Tooling & Reference Examples:** Comment-preserving `mantle fmt`, zero-dependency `mantle lsp` (inline diagnostics, hardware-aware MMIO/bitfield hover, go-to-definition, formatting), and multi-arch reference firmware in `examples/`.
 
 Post-v1 phases expanding Mantle from single-core MCU firmware to multi-core kernels, cloud unikernels, DPDK-style I/O engines, and hardware control planes are tracked in [`docs/roadmap.md`](docs/roadmap.md).

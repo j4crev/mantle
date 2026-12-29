@@ -9,15 +9,14 @@
 </p>
 
 - **Static safety, no borrow checker:** Enforces MMIO access modes, interrupt and SMP safety, no-FP/no-alloc boundaries, worst-case stack budgets, and zero hidden runtime calls at compile and link time.
-- **Hardware-first ergonomics:** Native register/bitfield blocks, volatile polling, explicit atomics, cache intrinsics, predictable C-ordered layouts, and lightweight generics without trait-solver bloat.
-- **Zero-boilerplate workflow:** Built-in RISC-V, ARM, AArch64, and x86_64 unikernel profiles auto-generate linker scripts and boot directly into QEMU in under 100ms via `mantle run` and `mantle test`.
+- **Hardware-first ergonomics:** Native register/bitfield blocks, volatile polling, explicit atomics, cache/TLB/wait intrinsics, pinned-register inline `asm`, predictable C-ordered layouts, and lightweight generics without trait-solver bloat.
+- **Zero-boilerplate workflow:** Built-in RISC-V (`machine`/`supervisor`), ARM, AArch64 (`el1`/`el2`), and x86_64 unikernel profiles auto-generate linker scripts and boot directly into QEMU in under 100ms via `mantle run` and `mantle test`.
 - **Pure-Rust, zero-dependency compiler:** Emits readable LLVM IR compiled with `clang` and `ld.lld`—no C++ `libLLVM` build step.
 
 ## Example: Bare-Metal UART Hello (`riscv64` QEMU `virt`)
 
 ```rust
-// examples/hello_uart.mantle
-
+// Turnkey bare-metal entry: zero assembly, zero linker script
 mmio Uart0 @ 0x1000_0000 {
     thr: wo u8 @ 0x00,
     lsr: ro u8 @ 0x05 {
@@ -41,21 +40,16 @@ fn uart_puts(s: []const u8) {
 }
 
 @entry
-@naked
-fn _start() -> ! {
-    asm("la sp, __stack_top; tail kmain", options(noreturn));
-}
-
 fn kmain() -> ! {
     uart_puts("hello from mantle\n");
     Power.finisher = 0x5555;
     loop {
-        asm("wfi");
+        cpu_wait();
     }
 }
 ```
 
-Run it directly—no linker script or QEMU flags required:
+Run it directly—no linker script or QEMU flags required (see [examples/hello_uart.mantle](examples/hello_uart.mantle) for the manual `@entry @naked` variant, or [examples/bootloader/](examples/bootloader/README.md) for a full 2-stage M-mode → S-mode bootloader receiving `@entry(hartid, dtb)`):
 
 ```sh
 mantle run examples/hello_uart.mantle
@@ -160,6 +154,7 @@ For editor integration and syntax highlighting (VS Code extension in [editors/vs
 
 Common options:
 - `--board <name>` — target board profile (`riscv64-qemu-virt`, `riscv64-qemu-virt-fp`, `riscv32-esp32c3`, `aarch64-qemu-virt`, `arm-cortex-m0+`, `arm-cortex-m4`, `arm-cortex-m4f`, `arm-cortex-m4-qemu`, `arm-cortex-m33`, `x86_64-freestanding`, `x86_64-pvh`; default: `riscv64-qemu-virt`)
+- `--privilege <mode>` — target privilege mode (`machine` or `supervisor` on RISC-V, `el1` or `el2` on AArch64)
 - `--opt <0|2|z>` — optimization level (default: `2`)
 - `--format <elf|bin|hex>` — output image format for `build` (`elf`, flat binary `bin`, or Intel HEX `hex`; default: `elf`)
 - `--json` — for `size`, emit machine-readable JSON for CI footprint/stack tracking
@@ -184,6 +179,7 @@ entry = "src/main.mantle"
 
 [target]
 board = "riscv64-qemu-virt"
+# privilege = "supervisor"   # "machine"|"supervisor" (RISC-V), "el1"|"el2" (AArch64)
 opt = "2"
 
 [memory]
@@ -212,7 +208,7 @@ Point your coding agent at [`skills/mantle/SKILL.md`](skills/mantle/SKILL.md) (s
 - [Bare-Metal Safety & Audits](docs/bare-metal-safety.md) — MMIO rules, volatile polling, effect tracking, `@allow(...)`, `.stack_sizes` budget enforcement, and zero-hidden-runtime-call auditing
 - [Architecture & Design](DESIGN.md) — compiler pipeline, MIR/LLVM IR lowering, linker generation, and roadmap
 - [Roadmap & Gap Tracker](docs/roadmap.md) — Tier 1/2/3 safety hardening, language expansions, and tooling progress
-- [Examples](examples/README.md) — flagship programs (`hello_uart`, `timer_scheduler`, `uart_shell`, `cortex_m4_blinky`, `aarch64_uart`, `hello_unikernel`, `virtio_unikernel`, `virtio_net`) and inspection recipes
+- [Examples](examples/README.md) — flagship programs (`hello_uart`, `timer_scheduler`, `uart_shell`, `cortex_m4_blinky`, `aarch64_uart`, `hello_unikernel`, `virtio_unikernel`, `virtio_net`, `bootloader`) and inspection recipes
 - [`core/` Library](core/) — zero-bloat auditable `Option`, `Result`, `Ring<T, N>`, `Slab<T, N>`, `Arena`, `SpinLock`/`IrqSpinLock`, `PhysAddr`/`VirtAddr`/`UserPtr<T>`, `BufWriter`, and VirtIO MMIO/queue reference building blocks (run `mantle test core`)
 
 ## License

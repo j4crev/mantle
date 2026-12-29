@@ -252,7 +252,7 @@ mmio Irq @ 0x2000_0000 {
 
 ## 3. Control Flow, `match`, `defer`, `wait`, & Hardware Intrinsics
 
-Standard statements: `let`, `let mut`, `if` / `else if` / `else` (statement or value expression), `match`, `while`, `for x in slice_or_array`, numeric range loops `for i in lo..hi` / `for i in lo..=hi` (safe even across full-width `0..=255` on `u8`), `loop`, `break`, `continue`, `return`, lexical `defer`, and compound assignments (`+=`, `-=`, `*=`, `&=`, `|=`, `^=`, `<<=`, `>>=`).
+Standard statements: `let`, `let mut`, `if` / `else if` / `else` (statement or value expression), `match`, `while`, `for x in slice_or_array`, numeric range loops `for i in lo..hi` / `for i in lo..=hi` (safe even across full-width `0..=255` on `u8`), `loop`, `break`, `continue`, `return`, lexical `defer`, and compound assignments (`+=`, `-=`, `*=`, `+%=`, `-%=`, `*%=`, `+|=`, `-|=`, `*|=`, `&=`, `|=`, `^=`).
 
 ### Lexical `defer` & Error Propagation (`?`)
 `defer { ... }` or `defer stmt;` schedules deterministic cleanup statements to run in LIFO order when leaving the enclosing block via fallthrough, `return` (after evaluating the return value), `?` early error return, `break`, or `continue`. `return` and `?` are forbidden inside `defer` (`E0057`).
@@ -314,7 +314,7 @@ critical {
 }
 ```
 
-- Automatically saves, disables, and restores target-native interrupt masks (`mstatus.MIE` on `riscv64`, `primask` on `arm-cortex-m4`, `daif` on `aarch64`) with compiler memory barriers, so nested `critical` blocks and early `return`/`break`/`continue` exits always restore prior interrupt state safely.
+- Automatically saves, disables, and restores target-native interrupt masks (`mstatus.MIE` on RISC-V M-mode, `sstatus.SIE` under `privilege = "supervisor"`, `primask` on ARM Cortex-M, `daif` on AArch64, and `rflags.IF` via `pushfq`/`cli`/`popfq` on `x86_64`) with compiler memory barriers, so nested `critical` blocks and early `return`/`break`/`continue`/`?` exits always restore prior interrupt state safely.
 - Unbounded `wait` inside `critical` is rejected (`E0603`) to prevent deadlocks.
 
 ### Hardware Polling with `wait`
@@ -359,6 +359,24 @@ fn atomic_add(x: u64) -> u64 {
     let mut acc: u64 = x;
     asm("addi {a}, {a}, {k}", a = inout(reg) acc, k = in(imm) 4, clobber("memory"));
     return acc;
+}
+
+// Pinned architectural registers for SBI calls or privilege-drop handoffs:
+fn sbi_spec_version() -> usize {
+    let mut err: usize = 0;
+    let mut val: usize = 0;
+    asm(
+        "ecall",
+        in("a7") 0x10 as usize,
+        in("a6") 0 as usize,
+        lateout("a0") err,
+        lateout("a1") val,
+    );
+    return if err == 0 { val } else { 0 };
+}
+
+fn enter_supervisor(hartid: usize, dtb: usize) -> ! {
+    asm("mret", in("a0") hartid, in("a1") dtb, options(noreturn));
 }
 ```
 
