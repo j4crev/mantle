@@ -6516,3 +6516,133 @@ fn dispatch(op: u16, err: i32, b: u8, mode: abi.AbiMode) -> i32 {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn match_first_arm_wins_large_range_before_overlapping_small_range() {
+    let src = r#"
+fn match_u32(x: u32) -> u8 {
+    return match x {
+        0..=100 => 1,
+        95..=105 => 2,
+        _ => 3,
+    };
+}
+
+fn match_i32(x: i32) -> u8 {
+    return match x {
+        -100..=0 => 1,
+        -5..=5 => 2,
+        _ => 3,
+    };
+}
+
+fn match_i8_neg(x: i8) -> u8 {
+    return match x {
+        -100..=-10 => 1,
+        -15..=-5 => 2,
+        _ => 3,
+    };
+}
+
+fn match_isize(x: isize) -> u8 {
+    return match x {
+        -100..=0 => 1,
+        -5..=5 => 2,
+        _ => 3,
+    };
+}
+
+fn match_interleaved(x: u32) -> u8 {
+    return match x {
+        0..=5 => 1,
+        0..=100 => 2,
+        95..=105 => 3,
+        _ => 4,
+    };
+}
+"#;
+
+    let board = BoardProfile::riscv64_qemu_virt();
+    let out = check_source("match_order.mantle", src, &board)
+        .expect("partially overlapping match ranges should compile cleanly");
+
+    let switch_vals = |fn_name: &str| -> Vec<u128> {
+        let f = out
+            .mir
+            .functions
+            .iter()
+            .find(|f| f.name == fn_name)
+            .unwrap_or_else(|| panic!("missing MIR function '{fn_name}'"));
+        for bb in &f.blocks {
+            if let mantle::mir::Terminator::Switch { targets, .. } = &bb.term {
+                return targets.iter().map(|(v, _)| *v).collect();
+            }
+        }
+        panic!("missing Switch terminator in '{fn_name}'");
+    };
+
+    // Only uncovered tail values 101..=105 should be in the switch; 95..=100 must fall through
+    // to otherwise_bb so arm 0 (0..=100) wins first.
+    assert_eq!(switch_vals("match_u32"), vec![101, 102, 103, 104, 105]);
+
+    // Signed i32: -5..=0 are covered by earlier large range -100..=0; only 1..=5 remain.
+    assert_eq!(switch_vals("match_i32"), vec![1, 2, 3, 4, 5]);
+
+    // Signed i8: -15..=-10 are covered by -100..=-10; only -9..=-5 (u8 two's complement 247..=251) remain.
+    assert_eq!(switch_vals("match_i8_neg"), vec![247, 248, 249, 250, 251]);
+
+    // Signed isize: -5..=0 are covered by -100..=0; only 1..=5 remain.
+    assert_eq!(switch_vals("match_isize"), vec![1, 2, 3, 4, 5]);
+
+    // Interleaved small (0..=5), large (0..=100), overlapping small (95..=105):
+    // 0..=5 must stay in switch (arm 0 wins over arm 1), 95..=100 must be omitted (arm 1 wins over arm 2),
+    // and 101..=105 must be in switch (arm 2).
+    assert_eq!(
+        switch_vals("match_interleaved"),
+        vec![0, 1, 2, 3, 4, 5, 101, 102, 103, 104, 105]
+    );
+}
+
+#[test]
+fn enum_discriminant_overflow_suppresses_cascading_e0041() {
+    let board = BoardProfile::riscv64_qemu_virt();
+
+    let count_codes = |src: &str| -> (usize, usize) {
+        let diags = check_source("enum_overflow.mantle", src, &board)
+            .expect_err("expected enum discriminant diagnostics");
+        let e0041 = diags.items().iter().filter(|d| d.code == "E0041").count();
+        let e0036 = diags.items().iter().filter(|d| d.code == "E0036").count();
+        (e0041, e0036)
+    };
+
+    // Cascading unvalued variants after max_v overflow emit only a single E0041.
+    assert_eq!(
+        count_codes("enum BadI8: i8 { Max = 127, Over1, Over2, Over3 }"),
+        (1, 0)
+    );
+    assert_eq!(
+        count_codes("enum BadU8: u8 { Max = 255, Over1, Over2, Over3 }"),
+        (1, 0)
+    );
+    assert_eq!(
+        count_codes("enum BadI64: i64 { Max = 9223372036854775807, Over1, Over2, Over3 }"),
+        (1, 0)
+    );
+
+    // Explicit discriminant resets overflow suppression and still checks duplicates and explicit out-of-range values.
+    assert_eq!(
+        count_codes(
+            "enum ResetI8: i8 { Max = 127, Over1, Over2, Reset = 10, Ok11, Dup = 10, ExplicitHigh = 200, AfterHigh1, AfterHigh2 }"
+        ),
+        (2, 1)
+    );
+
+    // A second auto-increment overflow after an explicit reset reports one E0041 for the new overflow run
+    // while still flagging duplicate discriminants cleanly.
+    assert_eq!(
+        count_codes(
+            "enum TwoRuns: i8 { Max = 127, Over1, Over2, Reset = 126, HitMax, Over3, Over4 }"
+        ),
+        (2, 1)
+    );
+}

@@ -3115,6 +3115,18 @@ impl<'a> FnBuilder<'a> {
         let mut large_ranges: Vec<(i128, i128, bool, BlockId)> = Vec::new();
         let mut wildcard_bb: Option<BlockId> = None;
 
+        let scrut_bits = scrut_ty.int_bits_for(self.ptr_bits).unwrap_or(64);
+        let scrut_mask = if scrut_bits == 64 {
+            u64::MAX as u128
+        } else {
+            (1u128 << scrut_bits) - 1
+        };
+        let scrut_signed = scrut_ty.is_signed();
+
+        let covered_by_large_range = |val: i128, ranges: &[(i128, i128, bool, BlockId)]| -> bool {
+            ranges.iter().any(|&(lo, hi, _, _)| lo <= val && val <= hi)
+        };
+
         for (i, r_arm) in resolved.arms.iter().enumerate() {
             let target_bb = arm_bbs[i];
             for pat in &r_arm.patterns {
@@ -3124,22 +3136,28 @@ impl<'a> FnBuilder<'a> {
                             wildcard_bb = Some(target_bb);
                         }
                     }
-                    ResolvedPattern::Value(v) => {
-                        if seen_switch_vals.insert(*v) {
-                            switch_targets.push((*v, target_bb));
+                    ResolvedPattern::Value(raw) => {
+                        let raw_masked = *raw & scrut_mask;
+                        let val_i128 = if scrut_signed {
+                            let shift = 128 - scrut_bits;
+                            ((raw_masked << shift) as i128) >> shift
+                        } else {
+                            raw_masked as i128
+                        };
+                        if !covered_by_large_range(val_i128, &large_ranges)
+                            && seen_switch_vals.insert(*raw)
+                        {
+                            switch_targets.push((*raw, target_bb));
                         }
                     }
                     ResolvedPattern::Range { lo, hi, signed } => {
                         let span_len = (*hi - *lo) + 1;
                         if span_len <= 16 {
-                            let bits = scrut_ty.int_bits_for(self.ptr_bits).unwrap_or(64);
-                            let mask = if bits == 64 {
-                                u64::MAX as u128
-                            } else {
-                                (1u128 << bits) - 1
-                            };
                             for v in *lo..=*hi {
-                                let raw = (v as u128) & mask;
+                                if covered_by_large_range(v, &large_ranges) {
+                                    continue;
+                                }
+                                let raw = (v as u128) & scrut_mask;
                                 if seen_switch_vals.insert(raw) {
                                     switch_targets.push((raw, target_bb));
                                 }
@@ -3180,12 +3198,6 @@ impl<'a> FnBuilder<'a> {
 
         // Emit compact range-check chain for large ranges (>16 values)
         if !large_ranges.is_empty() {
-            let bits = scrut_ty.int_bits_for(self.ptr_bits).unwrap_or(64);
-            let mask = if bits == 64 {
-                u64::MAX as u128
-            } else {
-                (1u128 << bits) - 1
-            };
             let mut cur_check_bb = otherwise_bb;
             for (idx, (lo, hi, _signed, target_bb)) in large_ranges.iter().enumerate() {
                 let next_bb = if idx + 1 < large_ranges.len() {
@@ -3200,7 +3212,7 @@ impl<'a> FnBuilder<'a> {
                     Rvalue::Binary {
                         op: BinaryOp::Ge,
                         lhs: scrut_val.clone(),
-                        rhs: Operand::IntConst((*lo as u128) & mask, scrut_ty.clone()),
+                        rhs: Operand::IntConst((*lo as u128) & scrut_mask, scrut_ty.clone()),
                         ty: Ty::Bool,
                     },
                 ));
@@ -3218,7 +3230,7 @@ impl<'a> FnBuilder<'a> {
                     Rvalue::Binary {
                         op: BinaryOp::Le,
                         lhs: scrut_val.clone(),
-                        rhs: Operand::IntConst((*hi as u128) & mask, scrut_ty.clone()),
+                        rhs: Operand::IntConst((*hi as u128) & scrut_mask, scrut_ty.clone()),
                         ty: Ty::Bool,
                     },
                 ));
