@@ -12794,11 +12794,9 @@ impl<'a> Checker<'a> {
                         take_addr = true;
                     }
                 } else {
-                    self.diags.error(
-                        "E0061",
-                        span,
-                        "cannot take '&self' of a temporary rvalue; bind to a 'let' variable first",
-                    );
+                    // Auto-materialize temporary rvalue into an immutable temporary stack slot
+                    // for `&self` method calls (just like Rust's temporary rvalue lifetime).
+                    take_addr = true;
                 }
             }
             MethodReceiver::Value => {
@@ -12817,7 +12815,9 @@ impl<'a> Checker<'a> {
             MethodReceiver::None => unreachable!(),
         }
 
-        let recv_vol = (recv_kind == MethodReceiver::Value || is_ptr)
+        let recv_vol = (recv_kind == MethodReceiver::Value
+            || is_ptr
+            || (recv_kind == MethodReceiver::RefConst && place_opt.is_none()))
             && (place_opt.as_ref().is_some_and(|p| p.volatile)
                 || receiver_expr.is_some_and(|re| self.expr_volatile[re.0 as usize]));
         if recv_vol && let Some(cur) = self.current_fn {
@@ -13920,7 +13920,14 @@ impl<'a> Checker<'a> {
                     }
             }
             ExprKind::MethodCall { receiver, args, .. } => {
-                self.indirect_call_expr_reads_volatile(id)
+                let target_vol = self
+                    .call_targets
+                    .get(&id)
+                    .and_then(|fid| self.fn_reads_volatile.get(fid))
+                    .copied()
+                    .unwrap_or(false);
+                target_vol
+                    || self.indirect_call_expr_reads_volatile(id)
                     || self.expr_reads_volatile(*receiver)
                     || args.iter().any(|&a| self.expr_reads_volatile(a))
             }

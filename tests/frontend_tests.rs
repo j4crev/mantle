@@ -6788,26 +6788,45 @@ fn test_all(
         "rvalue struct field copy must not emit stealth memcpy:\n{ir}"
     );
 
-    // Calling `&self` on a temporary rvalue field is still cleanly rejected with a single E0061.
+    // Calling `&self` on a temporary rvalue field auto-materializes an immutable temporary slot,
+    // while `&mut self` on a temporary rvalue field is still cleanly rejected with a single E0061.
     let board = BoardProfile::riscv64_qemu_virt();
-    let diags_rvalue_ref = check_source(
+    let ok_rvalue_ref = check_source(
         "rvalue_ref_field.mantle",
         r#"
 enum ErrorCode: u8 { Ok = 0 }
 impl ErrorCode { fn is_ok_ref(&self) -> bool { return *self == ErrorCode::Ok; } }
 struct Res { status: ErrorCode }
 fn make_res() -> Res { return Res { status: ErrorCode::Ok }; }
-fn bad() -> bool { return make_res().status.is_ok_ref(); }
+fn ok() -> bool { return make_res().status.is_ok_ref(); }
 "#,
         &board,
     )
-    .expect_err("expected E0061 for &self on temporary rvalue field");
-    let e0061_count = diags_rvalue_ref
+    .expect("expected &self on temporary rvalue field to auto-materialize");
+    assert!(
+        ok_rvalue_ref.llvm_ir.contains("@ErrorCode__is_ok_ref"),
+        "expected &self call on materialized rvalue field:\n{}",
+        ok_rvalue_ref.llvm_ir
+    );
+
+    let diags_rvalue_mut = check_source(
+        "rvalue_mut_field.mantle",
+        r#"
+enum ErrorCode: u8 { Ok = 0 }
+impl ErrorCode { fn set_ok(&mut self) { *self = ErrorCode::Ok; } }
+struct Res { status: ErrorCode }
+fn make_res() -> Res { return Res { status: ErrorCode::Ok }; }
+fn bad() { make_res().status.set_ok(); }
+"#,
+        &board,
+    )
+    .expect_err("expected E0061 for &mut self on temporary rvalue field");
+    let e0061_count = diags_rvalue_mut
         .items()
         .iter()
         .filter(|d| d.code == "E0061")
         .count();
-    assert_eq!(e0061_count, 1, "diags: {:?}", diags_rvalue_ref.items());
+    assert_eq!(e0061_count, 1, "diags: {:?}", diags_rvalue_mut.items());
 
     // Calling `&self` on a `*volatile` pointer field is rejected with E0073.
     check_err_code(
@@ -6917,5 +6936,388 @@ fn bad_wait_idx(p: *const *const Inner) {
 }
 "#,
         "E0201",
+    );
+}
+
+#[test]
+fn large_aggregate_sret_nrvo_and_abi_boundaries() {
+    let ir = check_ok(
+        r#"
+struct SmallPair {
+    a: u64,
+    b: u64,
+}
+
+struct Node {
+    kind: u8,
+    split_dir: u8,
+    flags: u16,
+    parent: i32,
+    left: i32,
+    right: i32,
+    window_id: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    ratio_num: u16,
+    ratio_den: u16,
+}
+
+impl Node {
+    fn empty() -> Node {
+        return Node {
+            kind: 0,
+            split_dir: 0,
+            flags: 0,
+            parent: -1,
+            left: -1,
+            right: -1,
+            window_id: 0,
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+            ratio_num: 1,
+            ratio_den: 2,
+        };
+    }
+}
+
+struct Workspace {
+    nodes: [Node; 32],
+    root: i32,
+    focused: i32,
+    count: u32,
+    active: bool,
+}
+
+impl Workspace {
+    fn empty() -> Workspace {
+        return Workspace {
+            nodes: [Node::empty(); 32],
+            root: -1,
+            focused: -1,
+            count: 0,
+            active: false,
+        };
+    }
+}
+
+struct LayoutManager {
+    workspaces: [Workspace; 9],
+    current: u32,
+    next_win: u32,
+}
+
+impl LayoutManager {
+    fn new() -> LayoutManager {
+        return LayoutManager {
+            workspaces: [Workspace::empty(); 9],
+            current: 0,
+            next_win: 1,
+        };
+    }
+
+    fn new_nrvo(cur: u32) -> LayoutManager {
+        let mut lm = LayoutManager::new();
+        lm.current = cur;
+        return lm;
+    }
+
+    fn choose(flag: bool) -> LayoutManager {
+        return if flag {
+            LayoutManager::new()
+        } else {
+            LayoutManager::new_nrvo(2)
+        };
+    }
+}
+
+enum BigResult {
+    Ok(Node),
+    Err(u32),
+}
+
+fn try_node(ok: bool) -> BigResult {
+    if ok {
+        return BigResult::Ok(Node::empty());
+    }
+    return BigResult::Err(7);
+}
+
+fn propagate_node(ok: bool) -> BigResult {
+    let n = try_node(ok)?;
+    return BigResult::Ok(n);
+}
+
+fn make_small() -> SmallPair {
+    return SmallPair { a: 1, b: 2 };
+}
+
+extern "C" fn extern_make_node() -> Node;
+
+@no_mangle
+fn exported_make_node() -> Node {
+    return Node::empty();
+}
+
+@section(".custom.init")
+fn sectioned_make_node() -> Node {
+    return Node::empty();
+}
+
+fn addr_taken_make_node() -> Node {
+    return Node::empty();
+}
+
+fn caller(flag: bool) -> u32 {
+    let lm = LayoutManager::choose(flag);
+    let sp = make_small();
+    let en = extern_make_node();
+    let fp: fn() -> Node = addr_taken_make_node;
+    let fn_n = fp();
+    let res = propagate_node(flag);
+    let tag: u32 = match res {
+        BigResult::Ok(n) => n.ratio_den as u32,
+        BigResult::Err(e) => e,
+    };
+    return lm.next_win + sp.a as u32 + en.ratio_num as u32 + fn_n.ratio_den as u32 + tag;
+}
+"#,
+    );
+
+    // Large internal aggregates use `sret` and emit zero giant SSA loads/stores/returns.
+    assert!(
+        ir.contains("define dso_local void @Node__empty(ptr noalias sret(%struct.Node)"),
+        "expected sret on Node__empty:\n{ir}"
+    );
+    assert!(
+        ir.contains("define dso_local void @Workspace__empty(ptr noalias sret(%struct.Workspace)"),
+        "expected sret on Workspace__empty:\n{ir}"
+    );
+    assert!(
+        ir.contains(
+            "define dso_local void @LayoutManager__new(ptr noalias sret(%struct.LayoutManager)"
+        ),
+        "expected sret on LayoutManager__new:\n{ir}"
+    );
+    assert!(
+        ir.contains("define dso_local void @try_node(ptr noalias sret(%enum.BigResult)"),
+        "expected sret on tagged enum BigResult:\n{ir}"
+    );
+    assert!(
+        !ir.contains("load %struct.LayoutManager")
+            && !ir.contains("store %struct.LayoutManager")
+            && !ir.contains("ret %struct.LayoutManager"),
+        "must not emit giant LayoutManager SSA load/store/ret:\n{ir}"
+    );
+    assert!(
+        !ir.contains("load %struct.Workspace")
+            && !ir.contains("store %struct.Workspace")
+            && !ir.contains("ret %struct.Workspace"),
+        "must not emit giant Workspace SSA load/store/ret:\n{ir}"
+    );
+    assert!(
+        !ir.contains("@llvm.memcpy")
+            && !ir.contains("@llvm.memset")
+            && !ir.contains("call void @memcpy")
+            && !ir.contains("call void @memset"),
+        "must never emit stealth memcpy/memset:\n{ir}"
+    );
+
+    // NRVO: `LayoutManager__new_nrvo` must NOT allocate a local `%struct.LayoutManager`.
+    let nrvo_start = ir
+        .find("define dso_local void @LayoutManager__new_nrvo(")
+        .expect("missing LayoutManager__new_nrvo");
+    let nrvo_body = &ir[nrvo_start..];
+    let nrvo_end = nrvo_body.find("\n}\n").expect("missing function end");
+    let nrvo_fn = &nrvo_body[..nrvo_end];
+    assert!(
+        !nrvo_fn.contains("alloca %struct.LayoutManager"),
+        "NRVO function should construct directly in sret without local alloca:\n{nrvo_fn}"
+    );
+
+    // ABI boundaries: small <=16B structs, `extern "C"`, `@no_mangle`, and address-taken fns
+    // must keep standard non-sret signatures.
+    assert!(
+        ir.contains("define dso_local %struct.SmallPair @make_small()"),
+        "small <=16B struct should stay direct register return:\n{ir}"
+    );
+    assert!(
+        ir.contains("declare dso_local %struct.Node @extern_make_node()"),
+        "extern C fn must not be rewritten to sret:\n{ir}"
+    );
+    assert!(
+        ir.contains("define dso_local %struct.Node @exported_make_node()"),
+        "@no_mangle fn must not be rewritten to sret:\n{ir}"
+    );
+    assert!(
+        ir.contains("define dso_local %struct.Node @sectioned_make_node()"),
+        "@section fn must not be rewritten to sret:\n{ir}"
+    );
+    assert!(
+        ir.contains("define dso_local %struct.Node @addr_taken_make_node()"),
+        "address-taken fn must not be rewritten to sret:\n{ir}"
+    );
+}
+
+#[test]
+fn rvalue_self_ref_materialization_and_safety() {
+    let ir = check_ok(
+        r#"
+mmio Reg @ 0x1000_0000 {
+    status: ro u32 @ 0x00,
+}
+
+struct Field {
+    val: u64,
+}
+
+impl Field {
+    fn as_u64(&self) -> u64 {
+        return self.val;
+    }
+}
+
+struct Record {
+    x: u64,
+}
+
+impl Record {
+    fn find(&self, key: []const u8) -> Field {
+        return Field { val: self.x + key.len as u64 };
+    }
+}
+
+struct Outer {
+    base: u64,
+}
+
+impl Outer {
+    fn inner(&self) -> Field {
+        return Field { val: self.base + 5 };
+    }
+}
+
+struct Dev {
+    tag: u32,
+}
+
+impl Dev {
+    fn is_ready(&self) -> bool {
+        return (Reg.status & self.tag) != 0;
+    }
+}
+
+enum Code: u8 {
+    Ok = 0,
+    Err = 1,
+}
+
+impl Code {
+    fn is_ok_ref(&self) -> bool {
+        return *self == Code::Ok;
+    }
+}
+
+fn make_outer(v: u64) -> Outer {
+    return Outer { base: v };
+}
+
+fn make_dev() -> Dev {
+    return Dev { tag: 1 };
+}
+
+fn read_status_field() -> Field {
+    return Field { val: Reg.status as u64 };
+}
+
+fn poll_all(rr: *const Record) -> u64 {
+    wait (Field { val: Reg.status as u64 }).as_u64() == 1;
+    wait read_status_field().as_u64() == 1;
+    wait make_dev().is_ready();
+    let ok = Code::Ok.is_ok_ref();
+    let a = rr.find("hello").as_u64();
+    let b = make_outer(10).inner().as_u64();
+    let c = (Field { val: 7 }).as_u64();
+    return a + b + c + (if ok { 1 } else { 0 });
+}
+"#,
+    );
+    assert!(
+        ir.contains("@Field__as_u64"),
+        "expected &self method call on materialized rvalue:\n{ir}"
+    );
+    assert!(
+        ir.contains("@Code__is_ok_ref"),
+        "expected &self method call on enum constant rvalue:\n{ir}"
+    );
+
+    // `&mut self` on temporary rvalues must STILL be rejected with E0061.
+    check_err_code(
+        r#"
+struct Field { val: u64 }
+impl Field { fn inc(&mut self) { self.val += 1; } }
+fn make() -> Field { return Field { val: 1 }; }
+fn bad() { make().inc(); }
+"#,
+        "E0061",
+    );
+    check_err_code(
+        r#"
+struct Field { val: u64 }
+impl Field { fn inc(&mut self) { self.val += 1; } }
+fn bad() { (Field { val: 1 }).inc(); }
+"#,
+        "E0061",
+    );
+    check_err_code(
+        r#"
+struct Field { val: u64 }
+impl Field { fn inc(&mut self) { self.val += 1; } }
+fn make_arr() -> [Field; 2] { return [Field { val: 1 }, Field { val: 2 }]; }
+fn bad() { make_arr()[0].inc(); }
+"#,
+        "E0061",
+    );
+
+    // Non-volatile rvalue `&self` call must STILL fail `check_wait_volatility` (E0201).
+    check_err_code(
+        r#"
+struct Field { val: u64 }
+impl Field { fn as_u64(&self) -> u64 { return self.val; } }
+fn make() -> Field { return Field { val: 1 }; }
+fn bad_wait() { wait make().as_u64() == 1; }
+"#,
+        "E0201",
+    );
+
+    // Volatile places / pointers must STILL reject non-volatile `&self` with E0073.
+    check_err_code(
+        r#"
+struct Field { val: u64 }
+impl Field { fn as_u64(&self) -> u64 { return self.val; } }
+fn bad(vp: *volatile Field) -> u64 { return vp.as_u64(); }
+"#,
+        "E0073",
+    );
+    check_err_code(
+        r#"
+struct Field { val: u64 }
+impl Field { fn as_u64(&self) -> u64 { return self.val; } }
+fn bad(vp: *volatile Field) -> u64 { return (*vp).as_u64(); }
+"#,
+        "E0073",
+    );
+    check_err_code(
+        r#"
+struct Field { val: u64 }
+impl Field { fn as_u64(&self) -> u64 { return self.val; } }
+struct Outer { f: Field }
+fn get_vptr(vp: *volatile Outer) -> *volatile Outer { return vp; }
+fn bad(vp: *volatile Outer) -> u64 { return get_vptr(vp).f.as_u64(); }
+"#,
+        "E0073",
     );
 }

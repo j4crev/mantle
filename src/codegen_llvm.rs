@@ -416,6 +416,7 @@ fn emit_llvm_ir_inner(
                 for s in &b.stmts {
                     match s {
                         MirStmt::CallVoid { callee, .. }
+                        | MirStmt::CallSret { callee, .. }
                         | MirStmt::Assign(_, Rvalue::Call { callee, .. }) => {
                             if let Some(&ti) = fn_name_to_idx.get(callee.as_str())
                                 && !reachable[ti]
@@ -1061,10 +1062,24 @@ fn emit_function(
     safe_csrw_saved: &HashSet<LocalId>,
     mut dbg: Option<&mut DebugMetadata<'_>>,
 ) {
-    let ret = llvm_ty(&func.ret_ty, program, ptr_bits);
+    let ret = if func.sret_param.is_some() {
+        Cow::Borrowed("void")
+    } else {
+        llvm_ty(&func.ret_ty, program, ptr_bits)
+    };
     let mut params_str = String::new();
+    if let Some(sret_lid) = func.sret_param {
+        let sret_ty = llvm_ty(&func.ret_ty, program, ptr_bits);
+        let sret_align = ty_align(&func.ret_ty, program, ptr_bits);
+        write!(
+            params_str,
+            "ptr noalias sret({sret_ty}) align {sret_align} %arg.{}",
+            sret_lid.0
+        )
+        .unwrap();
+    }
     for (i, (lid, ty)) in func.params.iter().enumerate() {
-        if i > 0 {
+        if i > 0 || func.sret_param.is_some() {
             params_str.push_str(", ");
         }
         write!(
@@ -1128,6 +1143,11 @@ fn emit_function(
     };
     let mut ssa_vals = vec![None; func.locals.len()];
     if !func.meta.is_naked {
+        if let Some(sret_lid) = func.sret_param
+            && ssa_locals[sret_lid.0 as usize]
+        {
+            ssa_vals[sret_lid.0 as usize] = Some(IrVal::Arg(sret_lid.0));
+        }
         for &(lid, _) in &func.params {
             if ssa_locals[lid.0 as usize] {
                 ssa_vals[lid.0 as usize] = Some(IrVal::Arg(lid.0));
@@ -1247,6 +1267,16 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                             .unwrap();
                         }
                     }
+                }
+                if let Some(sret_lid) = self.func.sret_param
+                    && !self.ssa_locals[sret_lid.0 as usize]
+                {
+                    writeln!(
+                        self.out,
+                        "  store ptr %arg.{}, ptr %l{}",
+                        sret_lid.0, sret_lid.0
+                    )
+                    .unwrap();
                 }
                 for (lid, ty) in &self.func.params {
                     if !is_zst(ty) && !self.ssa_locals[lid.0 as usize] {
@@ -2046,6 +2076,30 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
             MirStmt::CallVoid { callee, args } => {
                 let arg_str = self.emit_call_args(args);
                 writeln!(self.out, "  call void @{callee}({arg_str})").unwrap();
+            }
+            MirStmt::CallSret {
+                callee,
+                dst,
+                args,
+                ret_ty,
+            } => {
+                let dst_ptr = self.emit_place_ptr(dst);
+                let sret_ty = llvm_ty(ret_ty, self.program, self.ptr_bits);
+                let sret_align = ty_align(ret_ty, self.program, self.ptr_bits);
+                let arg_str = self.emit_call_args(args);
+                if arg_str.is_empty() {
+                    writeln!(
+                        self.out,
+                        "  call void @{callee}(ptr sret({sret_ty}) align {sret_align} {dst_ptr})"
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        self.out,
+                        "  call void @{callee}(ptr sret({sret_ty}) align {sret_align} {dst_ptr}, {arg_str})"
+                    )
+                    .unwrap();
+                }
             }
             MirStmt::IndirectCallVoid { callee, args } => {
                 let fn_ptr = self.emit_operand(callee);
@@ -4754,6 +4808,11 @@ fn compute_ssa_locals(func: &MirFunction, program: &MirProgram) -> Vec<bool> {
             eligible[local.id.0 as usize] = false;
         }
     }
+    if let Some(sret_lid) = func.sret_param
+        && eligible[sret_lid.0 as usize]
+    {
+        def_loc[sret_lid.0 as usize] = DefSite::Param;
+    }
     for &(lid, _) in &func.params {
         if eligible[lid.0 as usize] {
             def_loc[lid.0 as usize] = DefSite::Param;
@@ -5042,6 +5101,12 @@ fn compute_ssa_locals(func: &MirFunction, program: &MirProgram) -> Vec<bool> {
                         check_op(a, bb_idx, stmt_idx, &def_loc, &mut eligible);
                     }
                 }
+                MirStmt::CallSret { dst, args, .. } => {
+                    check_place(dst, bb_idx, stmt_idx, &def_loc, &mut eligible);
+                    for a in args {
+                        check_op(a, bb_idx, stmt_idx, &def_loc, &mut eligible);
+                    }
+                }
                 MirStmt::IndirectCallVoid { callee, args } => {
                     check_op(callee, bb_idx, stmt_idx, &def_loc, &mut eligible);
                     for a in args {
@@ -5127,6 +5192,9 @@ fn compute_fn_local_upper_bounds(func: &MirFunction, ptr_bits: u8) -> Vec<Option
             disqualified[idx] = true;
         }
     }
+    if let Some(sret_lid) = func.sret_param {
+        disqualified[sret_lid.0 as usize] = true;
+    }
     for &(lid, _) in &func.params {
         disqualified[lid.0 as usize] = true;
     }
@@ -5169,6 +5237,11 @@ fn compute_fn_local_upper_bounds(func: &MirFunction, ptr_bits: u8) -> Vec<Option
                 }
                 MirStmt::AtomicStore { place, .. } => {
                     if let MirPlaceBase::Local(lid) = place.base {
+                        disqualified[lid.0 as usize] = true;
+                    }
+                }
+                MirStmt::CallSret { dst, .. } => {
+                    if let MirPlaceBase::Local(lid) = dst.base {
                         disqualified[lid.0 as usize] = true;
                     }
                 }
@@ -5422,6 +5495,11 @@ fn compute_static_ranges(
                             }
                         }
                     }
+                    MirStmt::CallSret { dst, .. } => {
+                        if let MirPlaceBase::Static(sid) = dst.base {
+                            max_vals[sid] = None;
+                        }
+                    }
                     MirStmt::Asm(asm) => {
                         for o in &asm.outputs {
                             if let MirPlaceBase::Static(sid) = o.place.base {
@@ -5474,6 +5552,9 @@ fn stmt_uses_float(stmt: &MirStmt, func: &MirFunction) -> bool {
         MirStmt::CallVoid { args, .. } | MirStmt::IndirectCallVoid { args, .. } => {
             args.iter().any(|a| a.ty().is_float())
         }
+        MirStmt::CallSret { args, ret_ty, .. } => {
+            ret_ty.is_float() || args.iter().any(|a| a.ty().is_float())
+        }
         _ => false,
     }
 }
@@ -5494,7 +5575,7 @@ fn compute_fn_may_modify_status_csr(program: &MirProgram) -> HashSet<String> {
                     MirStmt::Asm(_)
                     | MirStmt::IndirectCallVoid { .. }
                     | MirStmt::Assign(_, Rvalue::IndirectCall { .. }) => f_dirty = true,
-                    MirStmt::CallVoid { callee, .. } => {
+                    MirStmt::CallVoid { callee, .. } | MirStmt::CallSret { callee, .. } => {
                         if extern_names.contains(callee.as_str()) {
                             f_dirty = true;
                         } else {
@@ -5580,6 +5661,7 @@ fn compute_safe_csrw_locals(
                             break;
                         }
                         MirStmt::CallVoid { callee, .. }
+                        | MirStmt::CallSret { callee, .. }
                         | MirStmt::Assign(_, Rvalue::Call { callee, .. })
                             if extern_names.contains(callee.as_str())
                                 || fn_may_modify_mstatus.contains(callee) =>
