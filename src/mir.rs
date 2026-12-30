@@ -5963,6 +5963,7 @@ fn fn_sig_uses_sret(fn_id: usize, checked: &CheckedProgram) -> bool {
         || sig.meta.is_irq
         || sig.meta.is_test
         || sig.meta.is_task
+        || sig.meta.section.is_some()
         || checked.address_taken_fns.contains(&fn_id)
     {
         return false;

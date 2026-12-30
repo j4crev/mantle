@@ -7062,6 +7062,11 @@ fn exported_make_node() -> Node {
     return Node::empty();
 }
 
+@section(".custom.init")
+fn sectioned_make_node() -> Node {
+    return Node::empty();
+}
+
 fn addr_taken_make_node() -> Node {
     return Node::empty();
 }
@@ -7146,6 +7151,10 @@ fn caller(flag: bool) -> u32 {
     assert!(
         ir.contains("define dso_local %struct.Node @exported_make_node()"),
         "@no_mangle fn must not be rewritten to sret:\n{ir}"
+    );
+    assert!(
+        ir.contains("define dso_local %struct.Node @sectioned_make_node()"),
+        "@section fn must not be rewritten to sret:\n{ir}"
     );
     assert!(
         ir.contains("define dso_local %struct.Node @addr_taken_make_node()"),
