@@ -8772,6 +8772,21 @@ impl<'a> Checker<'a> {
                         });
                         place.ty = field_ty.clone();
                         self.expr_types[expr_id.0 as usize] = field_ty;
+                        // Non-place `*Struct` bases (e.g. `make_ptr().field`) are unwrapped to `Ty::Struct`
+                        // by `try_resolve_place_or_ptr`, so check the base expr's type to choose the resolution.
+                        self.expr_res[expr_id.0 as usize] =
+                            if matches!(self.expr_types[base.0 as usize], Ty::Ptr { .. }) {
+                                ExprResolution::DerefStructField {
+                                    struct_idx,
+                                    field_idx,
+                                }
+                            } else {
+                                ExprResolution::StructField {
+                                    struct_idx,
+                                    field_idx,
+                                }
+                            };
+                        self.expr_volatile[expr_id.0 as usize] = place.volatile;
                         Some(place)
                     }
                     Ty::Ptr {
@@ -8813,7 +8828,13 @@ impl<'a> Checker<'a> {
                                 self.check_struct_field_vis(struct_idx, field_idx, *field_span);
                             }
                             self.check_expr(*base, None);
+                            let is_vol = volatile || self.expr_volatile[base.0 as usize];
                             self.expr_types[expr_id.0 as usize] = field_ty.clone();
+                            self.expr_res[expr_id.0 as usize] = ExprResolution::DerefStructField {
+                                struct_idx,
+                                field_idx,
+                            };
+                            self.expr_volatile[expr_id.0 as usize] = is_vol;
                             Some(ResolvedPlace {
                                 base: PlaceBase::Deref(*base, Ty::Struct(struct_idx)),
                                 projs: vec![PlaceProj::Field {
@@ -8823,7 +8844,7 @@ impl<'a> Checker<'a> {
                                 }],
                                 ty: field_ty,
                                 mutable,
-                                volatile,
+                                volatile: is_vol,
                                 is_local_root: false,
                             })
                         } else {
@@ -9728,328 +9749,15 @@ impl<'a> Checker<'a> {
                 field_span,
             } => {
                 let base_ty = self.check_expr_raw(*base, None);
-                match base_ty {
-                    Ty::Module(target_mod) => {
-                        if let Some(block_idx) = self.lookup_mmio(Some(target_mod), *field) {
-                            Ty::MmioBlock(block_idx)
-                        } else if let Some(sid) = self.lookup_static(Some(target_mod), *field) {
-                            self.record_static_read(sid, span);
-                            self.expr_res[id.0 as usize] = ExprResolution::Static(sid);
-                            self.statics[sid].ty.clone()
-                        } else if let Some(esid) =
-                            self.lookup_extern_symbol(Some(target_mod), *field)
-                        {
-                            self.expr_res[id.0 as usize] = ExprResolution::ExternSymbol(esid);
-                            Ty::Usize
-                        } else if let Some((cty, cval)) =
-                            self.lookup_const(Some(target_mod), *field)
-                        {
-                            self.expr_res[id.0 as usize] = ExprResolution::ConstInt(cval);
-                            cty
-                        } else if let Some(fid) = self.lookup_fn(Some(target_mod), *field) {
-                            self.expr_res[id.0 as usize] = ExprResolution::FnValue(fid);
-                            self.build_fn_value_ty(fid, expected, *field_span)
-                        } else if let Some(block_idx) =
-                            self.lookup_mmio_checked(Some(target_mod), *field, *field_span)
-                        {
-                            Ty::MmioBlock(block_idx)
-                        } else if let Some(sid) =
-                            self.lookup_static_checked(Some(target_mod), *field, *field_span)
-                        {
-                            self.record_static_read(sid, span);
-                            self.expr_res[id.0 as usize] = ExprResolution::Static(sid);
-                            self.statics[sid].ty.clone()
-                        } else if let Some(esid) =
-                            self.lookup_extern_symbol_checked(Some(target_mod), *field, *field_span)
-                        {
-                            self.expr_res[id.0 as usize] = ExprResolution::ExternSymbol(esid);
-                            Ty::Usize
-                        } else if let Some((cty, cval)) =
-                            self.lookup_const_checked(Some(target_mod), *field, *field_span)
-                        {
-                            self.expr_res[id.0 as usize] = ExprResolution::ConstInt(cval);
-                            cty
-                        } else if let Some(fid) =
-                            self.lookup_fn_checked(Some(target_mod), *field, *field_span)
-                        {
-                            self.expr_res[id.0 as usize] = ExprResolution::FnValue(fid);
-                            self.build_fn_value_ty(fid, expected, *field_span)
-                        } else {
-                            self.diags.error(
-                                "E0060",
-                                *field_span,
-                                format!(
-                                    "imported module has no item '{}'",
-                                    self.interner.resolve(*field)
-                                ),
-                            );
-                            Ty::Error
-                        }
-                    }
-                    Ty::MmioBlock(block_idx) | Ty::MmioHandle(block_idx) => {
-                        let b = &self.mmio_blocks[block_idx];
-                        if matches!(base_ty, Ty::MmioBlock(_)) && b.base_addr.is_none() {
-                            self.diags.error(
-                                "E0118",
-                                span,
-                                format!(
-                                    "cannot access register on reusable MMIO type '{}'; instantiate it first with '{} @ <addr>'",
-                                    self.interner.resolve(b.name),
-                                    self.interner.resolve(b.name)
-                                ),
-                            );
-                            Ty::Error
-                        } else if let Some(&reg_idx) = b.reg_by_name.get(field) {
-                            if b.regs[reg_idx].array.is_some() {
-                                Ty::MmioArrayRef {
-                                    block: block_idx,
-                                    reg: reg_idx,
-                                }
-                            } else {
-                                Ty::MmioRegRef {
-                                    block: block_idx,
-                                    reg: reg_idx,
-                                }
-                            }
-                        } else {
-                            self.diags.error(
-                                "E0110",
-                                *field_span,
-                                format!(
-                                    "MMIO block '{}' has no register '{}'",
-                                    self.interner.resolve(b.name),
-                                    self.interner.resolve(*field)
-                                ),
-                            );
-                            Ty::Error
-                        }
-                    }
-                    Ty::MmioArrayRef { block, reg } if self.interner.resolve(*field) == "len" => {
-                        let arr = self.mmio_blocks[block].regs[reg].array.unwrap();
-                        self.expr_res[id.0 as usize] = ExprResolution::ConstInt(arr.len as u128);
-                        Ty::Usize
-                    }
-                    Ty::MmioRegRef { block, reg } | Ty::MmioElemRef { block, reg } => {
-                        let b = &self.mmio_blocks[block];
-                        let r = &b.regs[reg];
-                        if r.access == MmioAccess::Wo {
-                            self.diags.error(
-                                "E0102",
-                                span,
-                                format!(
-                                    "cannot read bitfield '{}' from write-only MMIO register '{}.{}'",
-                                    self.interner.resolve(*field),
-                                    self.interner.resolve(b.name),
-                                    self.interner.resolve(r.name)
-                                ),
-                            );
-                            Ty::Error
-                        } else if let Some(&bf) = r.bitfields.get(field) {
-                            let width = r.width;
-                            let loc = self.build_mmio_location(*base, block, reg);
-                            self.expr_res[id.0 as usize] = ExprResolution::MmioBitfieldRead {
-                                loc,
-                                width,
-                                lo: bf.lo,
-                                hi: bf.hi,
-                                is_single_bit: bf.is_single_bit,
-                            };
-                            self.expr_volatile[id.0 as usize] = true;
-                            if let Some(cur) = self.current_fn {
-                                self.fn_reads_volatile.insert(cur, true);
-                            }
-                            if bf.is_single_bit {
-                                Ty::Bool
-                            } else {
-                                Ty::from_reg_width(width)
-                            }
-                        } else {
-                            self.diags.error(
-                                "E0111",
-                                *field_span,
-                                format!(
-                                    "MMIO register '{}.{}' has no bitfield '{}'",
-                                    self.interner.resolve(b.name),
-                                    self.interner.resolve(r.name),
-                                    self.interner.resolve(*field)
-                                ),
-                            );
-                            Ty::Error
-                        }
-                    }
-                    Ty::Slice { .. } if self.interner.resolve(*field) == "len" => Ty::Usize,
-                    Ty::Array { len, .. } if self.interner.resolve(*field) == "len" => {
-                        self.expr_res[id.0 as usize] = ExprResolution::ConstInt(len as u128);
-                        Ty::Usize
-                    }
-                    Ty::Struct(struct_idx) => {
-                        let st = &self.structs[struct_idx];
-                        if let Some(bw) = st.bitfield_width {
-                            if self.interner.resolve(*field) == "raw" {
-                                self.check_struct_raw_vis(struct_idx, *field_span);
-                                self.expr_res[id.0 as usize] = ExprResolution::StructField {
-                                    struct_idx,
-                                    field_idx: 0,
-                                };
-                                self.expr_volatile[id.0 as usize] =
-                                    self.expr_volatile[base.0 as usize];
-                                Ty::from_reg_width(bw)
-                            } else if let Some(&bf) = st.bitfields.get(field) {
-                                self.check_struct_bitfield_vis(struct_idx, *field, *field_span);
-                                self.expr_res[id.0 as usize] = ExprResolution::StructBitfieldRead {
-                                    struct_idx,
-                                    width: bw,
-                                    lo: bf.lo,
-                                    hi: bf.hi,
-                                    is_single_bit: bf.is_single_bit,
-                                    deref: false,
-                                };
-                                self.expr_volatile[id.0 as usize] =
-                                    self.expr_volatile[base.0 as usize];
-                                if bf.is_single_bit {
-                                    Ty::Bool
-                                } else {
-                                    Ty::from_reg_width(bw)
-                                }
-                            } else {
-                                self.diags.error(
-                                    "E0063",
-                                    *field_span,
-                                    format!(
-                                        "bitfield struct '{}' has no field '{}'",
-                                        self.interner.resolve(st.name),
-                                        self.interner.resolve(*field)
-                                    ),
-                                );
-                                Ty::Error
-                            }
-                        } else if let Some(&field_idx) = st.field_index.get(field) {
-                            let fty = st.fields[field_idx].1.clone();
-                            self.check_struct_field_vis(struct_idx, field_idx, *field_span);
-                            self.expr_res[id.0 as usize] = ExprResolution::StructField {
-                                struct_idx,
-                                field_idx,
-                            };
-                            self.expr_volatile[id.0 as usize] = self.expr_volatile[base.0 as usize];
-                            fty
-                        } else {
-                            self.diags.error(
-                                "E0063",
-                                *field_span,
-                                format!(
-                                    "struct '{}' has no field '{}'",
-                                    self.interner.resolve(st.name),
-                                    self.interner.resolve(*field)
-                                ),
-                            );
-                            Ty::Error
-                        }
-                    }
-                    Ty::Ptr { volatile, elem, .. } => match *elem {
-                        Ty::Struct(struct_idx) => {
-                            let st = &self.structs[struct_idx];
-                            let is_vol = volatile || self.expr_volatile[base.0 as usize];
-                            if let Some(bw) = st.bitfield_width {
-                                if self.interner.resolve(*field) == "raw" {
-                                    self.check_struct_raw_vis(struct_idx, *field_span);
-                                    self.expr_res[id.0 as usize] =
-                                        ExprResolution::DerefStructField {
-                                            struct_idx,
-                                            field_idx: 0,
-                                        };
-                                    self.expr_volatile[id.0 as usize] = is_vol;
-                                    if is_vol && let Some(cur) = self.current_fn {
-                                        self.fn_reads_volatile.insert(cur, true);
-                                    }
-                                    Ty::from_reg_width(bw)
-                                } else if let Some(&bf) = st.bitfields.get(field) {
-                                    self.check_struct_bitfield_vis(struct_idx, *field, *field_span);
-                                    self.expr_res[id.0 as usize] =
-                                        ExprResolution::StructBitfieldRead {
-                                            struct_idx,
-                                            width: bw,
-                                            lo: bf.lo,
-                                            hi: bf.hi,
-                                            is_single_bit: bf.is_single_bit,
-                                            deref: true,
-                                        };
-                                    self.expr_volatile[id.0 as usize] = is_vol;
-                                    if is_vol && let Some(cur) = self.current_fn {
-                                        self.fn_reads_volatile.insert(cur, true);
-                                    }
-                                    if bf.is_single_bit {
-                                        Ty::Bool
-                                    } else {
-                                        Ty::from_reg_width(bw)
-                                    }
-                                } else {
-                                    self.diags.error(
-                                        "E0063",
-                                        *field_span,
-                                        format!(
-                                            "bitfield struct '{}' has no field '{}'",
-                                            self.interner.resolve(st.name),
-                                            self.interner.resolve(*field)
-                                        ),
-                                    );
-                                    Ty::Error
-                                }
-                            } else if let Some(&field_idx) = st.field_index.get(field) {
-                                let fty = st.fields[field_idx].1.clone();
-                                self.check_struct_field_vis(struct_idx, field_idx, *field_span);
-                                self.expr_res[id.0 as usize] = ExprResolution::DerefStructField {
-                                    struct_idx,
-                                    field_idx,
-                                };
-                                self.expr_volatile[id.0 as usize] = is_vol;
-                                if is_vol && let Some(cur) = self.current_fn {
-                                    self.fn_reads_volatile.insert(cur, true);
-                                }
-                                fty
-                            } else {
-                                self.diags.error(
-                                    "E0063",
-                                    *field_span,
-                                    format!(
-                                        "struct '{}' has no field '{}'",
-                                        self.interner.resolve(st.name),
-                                        self.interner.resolve(*field)
-                                    ),
-                                );
-                                Ty::Error
-                            }
-                        }
-                        Ty::Array { len, .. } if self.interner.resolve(*field) == "len" => {
-                            self.expr_res[id.0 as usize] = ExprResolution::ConstInt(len as u128);
-                            Ty::Usize
-                        }
-                        other => {
-                            self.diags.error(
-                                "E0063",
-                                *field_span,
-                                format!(
-                                    "type '*{}' has no field '{}'",
-                                    other.display(),
-                                    self.interner.resolve(*field)
-                                ),
-                            );
-                            Ty::Error
-                        }
-                    },
-                    Ty::Error => Ty::Error,
-                    other => {
-                        self.diags.error(
-                            "E0063",
-                            *field_span,
-                            format!(
-                                "type '{}' has no field '{}'",
-                                other.display(),
-                                self.interner.resolve(*field)
-                            ),
-                        );
-                        Ty::Error
-                    }
-                }
+                self.check_field_with_base_ty(
+                    id,
+                    *base,
+                    base_ty,
+                    *field,
+                    *field_span,
+                    expected,
+                    span,
+                )
             }
             ExprKind::Index { base, index } => {
                 let base_ty = self.check_expr_raw(*base, None);
@@ -10804,12 +10512,14 @@ impl<'a> Checker<'a> {
                 generic_args,
                 args,
             } => {
-                if let Some(place) = self.resolve_expr_atomic_place(*receiver) {
-                    self.check_atomic_method(id, place, *method, *method_span, args, span)
+                let place_opt = self.resolve_place_or_check_expr(*receiver);
+                if let Some(atomic_place) = self.extract_atomic_place(&place_opt, *receiver, span) {
+                    self.check_atomic_method(id, atomic_place, *method, *method_span, args, span)
                 } else {
-                    self.check_expr_struct_method(
+                    self.dispatch_struct_method(
                         id,
-                        *receiver,
+                        place_opt,
+                        Some(*receiver),
                         *method,
                         *method_span,
                         generic_args,
@@ -11964,42 +11674,736 @@ impl<'a> Checker<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn check_expr_struct_method(
+    fn check_field_with_base_ty(
         &mut self,
         id: ExprId,
-        receiver: ExprId,
-        method: SymbolId,
-        method_span: Span,
-        generic_args: &[GenericArg],
-        args: &[ExprId],
+        base: ExprId,
+        base_ty: Ty,
+        field: SymbolId,
+        field_span: Span,
         expected: Option<&Ty>,
         span: Span,
     ) -> Ty {
-        if let Some(place) = self.try_resolve_place_no_err(receiver) {
-            self.dispatch_struct_method(
-                id,
-                Some(place),
-                Some(receiver),
-                method,
-                method_span,
-                generic_args,
-                args,
-                expected,
-                span,
-            )
-        } else {
-            let _ = self.check_expr(receiver, None);
-            self.dispatch_struct_method(
-                id,
-                None,
-                Some(receiver),
-                method,
-                method_span,
-                generic_args,
-                args,
-                expected,
-                span,
-            )
+        match base_ty {
+            Ty::Module(target_mod) => {
+                if let Some(block_idx) = self.lookup_mmio(Some(target_mod), field) {
+                    Ty::MmioBlock(block_idx)
+                } else if let Some(sid) = self.lookup_static(Some(target_mod), field) {
+                    self.record_static_read(sid, span);
+                    self.expr_res[id.0 as usize] = ExprResolution::Static(sid);
+                    self.statics[sid].ty.clone()
+                } else if let Some(esid) = self.lookup_extern_symbol(Some(target_mod), field) {
+                    self.expr_res[id.0 as usize] = ExprResolution::ExternSymbol(esid);
+                    Ty::Usize
+                } else if let Some((cty, cval)) = self.lookup_const(Some(target_mod), field) {
+                    self.expr_res[id.0 as usize] = ExprResolution::ConstInt(cval);
+                    cty
+                } else if let Some(fid) = self.lookup_fn(Some(target_mod), field) {
+                    self.expr_res[id.0 as usize] = ExprResolution::FnValue(fid);
+                    self.build_fn_value_ty(fid, expected, field_span)
+                } else if let Some(block_idx) =
+                    self.lookup_mmio_checked(Some(target_mod), field, field_span)
+                {
+                    Ty::MmioBlock(block_idx)
+                } else if let Some(sid) =
+                    self.lookup_static_checked(Some(target_mod), field, field_span)
+                {
+                    self.record_static_read(sid, span);
+                    self.expr_res[id.0 as usize] = ExprResolution::Static(sid);
+                    self.statics[sid].ty.clone()
+                } else if let Some(esid) =
+                    self.lookup_extern_symbol_checked(Some(target_mod), field, field_span)
+                {
+                    self.expr_res[id.0 as usize] = ExprResolution::ExternSymbol(esid);
+                    Ty::Usize
+                } else if let Some((cty, cval)) =
+                    self.lookup_const_checked(Some(target_mod), field, field_span)
+                {
+                    self.expr_res[id.0 as usize] = ExprResolution::ConstInt(cval);
+                    cty
+                } else if let Some(fid) =
+                    self.lookup_fn_checked(Some(target_mod), field, field_span)
+                {
+                    self.expr_res[id.0 as usize] = ExprResolution::FnValue(fid);
+                    self.build_fn_value_ty(fid, expected, field_span)
+                } else {
+                    self.diags.error(
+                        "E0060",
+                        field_span,
+                        format!(
+                            "imported module has no item '{}'",
+                            self.interner.resolve(field)
+                        ),
+                    );
+                    Ty::Error
+                }
+            }
+            Ty::MmioBlock(block_idx) | Ty::MmioHandle(block_idx) => {
+                let b = &self.mmio_blocks[block_idx];
+                if matches!(base_ty, Ty::MmioBlock(_)) && b.base_addr.is_none() {
+                    self.diags.error(
+                        "E0118",
+                        span,
+                        format!(
+                            "cannot access register on reusable MMIO type '{}'; instantiate it first with '{} @ <addr>'",
+                            self.interner.resolve(b.name),
+                            self.interner.resolve(b.name)
+                        ),
+                    );
+                    Ty::Error
+                } else if let Some(&reg_idx) = b.reg_by_name.get(&field) {
+                    if b.regs[reg_idx].array.is_some() {
+                        Ty::MmioArrayRef {
+                            block: block_idx,
+                            reg: reg_idx,
+                        }
+                    } else {
+                        Ty::MmioRegRef {
+                            block: block_idx,
+                            reg: reg_idx,
+                        }
+                    }
+                } else {
+                    self.diags.error(
+                        "E0110",
+                        field_span,
+                        format!(
+                            "MMIO block '{}' has no register '{}'",
+                            self.interner.resolve(b.name),
+                            self.interner.resolve(field)
+                        ),
+                    );
+                    Ty::Error
+                }
+            }
+            Ty::MmioArrayRef { block, reg } if self.interner.resolve(field) == "len" => {
+                let arr = self.mmio_blocks[block].regs[reg].array.unwrap();
+                self.expr_res[id.0 as usize] = ExprResolution::ConstInt(arr.len as u128);
+                Ty::Usize
+            }
+            Ty::MmioRegRef { block, reg } | Ty::MmioElemRef { block, reg } => {
+                let b = &self.mmio_blocks[block];
+                let r = &b.regs[reg];
+                if r.access == MmioAccess::Wo {
+                    self.diags.error(
+                        "E0102",
+                        span,
+                        format!(
+                            "cannot read bitfield '{}' from write-only MMIO register '{}.{}'",
+                            self.interner.resolve(field),
+                            self.interner.resolve(b.name),
+                            self.interner.resolve(r.name)
+                        ),
+                    );
+                    Ty::Error
+                } else if let Some(&bf) = r.bitfields.get(&field) {
+                    let width = r.width;
+                    let loc = self.build_mmio_location(base, block, reg);
+                    self.expr_res[id.0 as usize] = ExprResolution::MmioBitfieldRead {
+                        loc,
+                        width,
+                        lo: bf.lo,
+                        hi: bf.hi,
+                        is_single_bit: bf.is_single_bit,
+                    };
+                    self.expr_volatile[id.0 as usize] = true;
+                    if let Some(cur) = self.current_fn {
+                        self.fn_reads_volatile.insert(cur, true);
+                    }
+                    if bf.is_single_bit {
+                        Ty::Bool
+                    } else {
+                        Ty::from_reg_width(width)
+                    }
+                } else {
+                    self.diags.error(
+                        "E0111",
+                        field_span,
+                        format!(
+                            "MMIO register '{}.{}' has no bitfield '{}'",
+                            self.interner.resolve(b.name),
+                            self.interner.resolve(r.name),
+                            self.interner.resolve(field)
+                        ),
+                    );
+                    Ty::Error
+                }
+            }
+            Ty::Slice { .. } if self.interner.resolve(field) == "len" => Ty::Usize,
+            Ty::Array { len, .. } if self.interner.resolve(field) == "len" => {
+                self.expr_res[id.0 as usize] = ExprResolution::ConstInt(len as u128);
+                Ty::Usize
+            }
+            Ty::Struct(struct_idx) => {
+                let st = &self.structs[struct_idx];
+                if let Some(bw) = st.bitfield_width {
+                    if self.interner.resolve(field) == "raw" {
+                        self.check_struct_raw_vis(struct_idx, field_span);
+                        self.expr_res[id.0 as usize] = ExprResolution::StructField {
+                            struct_idx,
+                            field_idx: 0,
+                        };
+                        self.expr_volatile[id.0 as usize] = self.expr_volatile[base.0 as usize];
+                        Ty::from_reg_width(bw)
+                    } else if let Some(&bf) = st.bitfields.get(&field) {
+                        self.check_struct_bitfield_vis(struct_idx, field, field_span);
+                        self.expr_res[id.0 as usize] = ExprResolution::StructBitfieldRead {
+                            struct_idx,
+                            width: bw,
+                            lo: bf.lo,
+                            hi: bf.hi,
+                            is_single_bit: bf.is_single_bit,
+                            deref: false,
+                        };
+                        self.expr_volatile[id.0 as usize] = self.expr_volatile[base.0 as usize];
+                        if bf.is_single_bit {
+                            Ty::Bool
+                        } else {
+                            Ty::from_reg_width(bw)
+                        }
+                    } else {
+                        self.diags.error(
+                            "E0063",
+                            field_span,
+                            format!(
+                                "bitfield struct '{}' has no field '{}'",
+                                self.interner.resolve(st.name),
+                                self.interner.resolve(field)
+                            ),
+                        );
+                        Ty::Error
+                    }
+                } else if let Some(&field_idx) = st.field_index.get(&field) {
+                    let fty = st.fields[field_idx].1.clone();
+                    self.check_struct_field_vis(struct_idx, field_idx, field_span);
+                    self.expr_res[id.0 as usize] = ExprResolution::StructField {
+                        struct_idx,
+                        field_idx,
+                    };
+                    self.expr_volatile[id.0 as usize] = self.expr_volatile[base.0 as usize];
+                    fty
+                } else {
+                    self.diags.error(
+                        "E0063",
+                        field_span,
+                        format!(
+                            "struct '{}' has no field '{}'",
+                            self.interner.resolve(st.name),
+                            self.interner.resolve(field)
+                        ),
+                    );
+                    Ty::Error
+                }
+            }
+            Ty::Ptr { volatile, elem, .. } => match *elem {
+                Ty::Struct(struct_idx) => {
+                    let st = &self.structs[struct_idx];
+                    let is_vol = volatile || self.expr_volatile[base.0 as usize];
+                    if let Some(bw) = st.bitfield_width {
+                        if self.interner.resolve(field) == "raw" {
+                            self.check_struct_raw_vis(struct_idx, field_span);
+                            self.expr_res[id.0 as usize] = ExprResolution::DerefStructField {
+                                struct_idx,
+                                field_idx: 0,
+                            };
+                            self.expr_volatile[id.0 as usize] = is_vol;
+                            if is_vol && let Some(cur) = self.current_fn {
+                                self.fn_reads_volatile.insert(cur, true);
+                            }
+                            Ty::from_reg_width(bw)
+                        } else if let Some(&bf) = st.bitfields.get(&field) {
+                            self.check_struct_bitfield_vis(struct_idx, field, field_span);
+                            self.expr_res[id.0 as usize] = ExprResolution::StructBitfieldRead {
+                                struct_idx,
+                                width: bw,
+                                lo: bf.lo,
+                                hi: bf.hi,
+                                is_single_bit: bf.is_single_bit,
+                                deref: true,
+                            };
+                            self.expr_volatile[id.0 as usize] = is_vol;
+                            if is_vol && let Some(cur) = self.current_fn {
+                                self.fn_reads_volatile.insert(cur, true);
+                            }
+                            if bf.is_single_bit {
+                                Ty::Bool
+                            } else {
+                                Ty::from_reg_width(bw)
+                            }
+                        } else {
+                            self.diags.error(
+                                "E0063",
+                                field_span,
+                                format!(
+                                    "bitfield struct '{}' has no field '{}'",
+                                    self.interner.resolve(st.name),
+                                    self.interner.resolve(field)
+                                ),
+                            );
+                            Ty::Error
+                        }
+                    } else if let Some(&field_idx) = st.field_index.get(&field) {
+                        let fty = st.fields[field_idx].1.clone();
+                        self.check_struct_field_vis(struct_idx, field_idx, field_span);
+                        self.expr_res[id.0 as usize] = ExprResolution::DerefStructField {
+                            struct_idx,
+                            field_idx,
+                        };
+                        self.expr_volatile[id.0 as usize] = is_vol;
+                        if is_vol && let Some(cur) = self.current_fn {
+                            self.fn_reads_volatile.insert(cur, true);
+                        }
+                        fty
+                    } else {
+                        self.diags.error(
+                            "E0063",
+                            field_span,
+                            format!(
+                                "struct '{}' has no field '{}'",
+                                self.interner.resolve(st.name),
+                                self.interner.resolve(field)
+                            ),
+                        );
+                        Ty::Error
+                    }
+                }
+                Ty::Array { len, .. } if self.interner.resolve(field) == "len" => {
+                    self.expr_res[id.0 as usize] = ExprResolution::ConstInt(len as u128);
+                    Ty::Usize
+                }
+                other => {
+                    self.diags.error(
+                        "E0063",
+                        field_span,
+                        format!(
+                            "type '*{}' has no field '{}'",
+                            other.display(),
+                            self.interner.resolve(field)
+                        ),
+                    );
+                    Ty::Error
+                }
+            },
+            Ty::Error => Ty::Error,
+            other => {
+                self.diags.error(
+                    "E0063",
+                    field_span,
+                    format!(
+                        "type '{}' has no field '{}'",
+                        other.display(),
+                        self.interner.resolve(field)
+                    ),
+                );
+                Ty::Error
+            }
+        }
+    }
+
+    /// Resolves a method receiver expression in a single pass.
+    /// Returns `Some(place)` if addressable (recording `expr_types`, `expr_res`, and `expr_volatile`),
+    /// or `None` after type-checking the expression as an rvalue exactly once.
+    fn resolve_place_or_check_expr(&mut self, expr_id: ExprId) -> Option<ResolvedPlace> {
+        if self.is_mmio_expr(expr_id) {
+            let _ = self.check_expr(expr_id, None);
+            return None;
+        }
+        let node = self.ast.expr(expr_id);
+        let span = node.span;
+        match &node.kind {
+            ExprKind::Ident(sym) => {
+                if self.lookup_var(*sym).is_some() || self.lookup_static(None, *sym).is_some() {
+                    return self.resolve_place(expr_id, false);
+                }
+                let _ = self.check_expr(expr_id, None);
+                None
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Deref,
+                expr,
+            } => {
+                let ptr_ty = self.check_expr(*expr, None);
+                match ptr_ty {
+                    Ty::Ptr {
+                        mutable,
+                        volatile,
+                        elem,
+                    } => {
+                        let is_vol = volatile || self.expr_volatile[expr.0 as usize];
+                        self.expr_types[expr_id.0 as usize] = (*elem).clone();
+                        self.expr_volatile[expr_id.0 as usize] = is_vol;
+                        if is_vol && let Some(cur) = self.current_fn {
+                            self.fn_reads_volatile.insert(cur, true);
+                        }
+                        Some(ResolvedPlace {
+                            base: PlaceBase::Deref(*expr, (*elem).clone()),
+                            projs: Vec::new(),
+                            ty: (*elem).clone(),
+                            mutable,
+                            volatile: is_vol,
+                            is_local_root: false,
+                        })
+                    }
+                    Ty::Error => {
+                        self.expr_types[expr_id.0 as usize] = Ty::Error;
+                        None
+                    }
+                    other => {
+                        self.diags.error(
+                            "E0064",
+                            span,
+                            format!("cannot dereference non-pointer type '{}'", other.display()),
+                        );
+                        self.expr_types[expr_id.0 as usize] = Ty::Error;
+                        None
+                    }
+                }
+            }
+            ExprKind::Field {
+                base,
+                field,
+                field_span,
+            } => {
+                if let ExprKind::Ident(ns_sym) = self.ast.expr(*base).kind
+                    && let Some(target_mod) = self.resolve_ns_alias(ns_sym)
+                {
+                    if self.lookup_static(Some(target_mod), *field).is_some() {
+                        return self.resolve_place(expr_id, false);
+                    }
+                    let _ = self.check_expr(expr_id, None);
+                    return None;
+                }
+                let base_place = self.resolve_place_or_check_expr(*base);
+                if let Some(mut place) = base_place {
+                    match place.ty.clone() {
+                        Ty::Struct(struct_idx) => {
+                            let st = &self.structs[struct_idx];
+                            let field_hit = if st.bitfield_width.is_some() {
+                                (self.interner.resolve(*field) == "raw").then_some((0usize, true))
+                            } else {
+                                st.field_index.get(field).copied().map(|fi| (fi, false))
+                            };
+                            if let Some((field_idx, is_raw)) = field_hit {
+                                let field_ty = st.fields[field_idx].1.clone();
+                                if is_raw {
+                                    self.check_struct_raw_vis(struct_idx, *field_span);
+                                } else {
+                                    self.check_struct_field_vis(struct_idx, field_idx, *field_span);
+                                }
+                                place.projs.push(PlaceProj::Field {
+                                    struct_idx,
+                                    field_idx,
+                                    field_ty: field_ty.clone(),
+                                });
+                                place.ty = field_ty.clone();
+                                self.expr_types[expr_id.0 as usize] = field_ty;
+                                self.expr_res[expr_id.0 as usize] = ExprResolution::StructField {
+                                    struct_idx,
+                                    field_idx,
+                                };
+                                self.expr_volatile[expr_id.0 as usize] = place.volatile;
+                                return Some(place);
+                            }
+                        }
+                        Ty::Ptr {
+                            mutable,
+                            volatile,
+                            elem,
+                        } => {
+                            if let Ty::Struct(struct_idx) = *elem {
+                                let st = &self.structs[struct_idx];
+                                let field_hit = if st.bitfield_width.is_some() {
+                                    (self.interner.resolve(*field) == "raw")
+                                        .then_some((0usize, true))
+                                } else {
+                                    st.field_index.get(field).copied().map(|fi| (fi, false))
+                                };
+                                if let Some((field_idx, is_raw)) = field_hit {
+                                    let field_ty = st.fields[field_idx].1.clone();
+                                    if is_raw {
+                                        self.check_struct_raw_vis(struct_idx, *field_span);
+                                    } else {
+                                        self.check_struct_field_vis(
+                                            struct_idx,
+                                            field_idx,
+                                            *field_span,
+                                        );
+                                    }
+                                    if let PlaceBase::Static(sid) = place.base {
+                                        self.record_static_read(sid, span);
+                                    }
+                                    let is_vol = volatile
+                                        || place.volatile
+                                        || self.expr_volatile[base.0 as usize];
+                                    self.expr_types[expr_id.0 as usize] = field_ty.clone();
+                                    self.expr_res[expr_id.0 as usize] =
+                                        ExprResolution::DerefStructField {
+                                            struct_idx,
+                                            field_idx,
+                                        };
+                                    self.expr_volatile[expr_id.0 as usize] = is_vol;
+                                    if is_vol && let Some(cur) = self.current_fn {
+                                        self.fn_reads_volatile.insert(cur, true);
+                                    }
+                                    return Some(ResolvedPlace {
+                                        base: PlaceBase::Deref(*base, Ty::Struct(struct_idx)),
+                                        projs: vec![PlaceProj::Field {
+                                            struct_idx,
+                                            field_idx,
+                                            field_ty: field_ty.clone(),
+                                        }],
+                                        ty: field_ty,
+                                        mutable,
+                                        volatile: is_vol,
+                                        is_local_root: false,
+                                    });
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    if let PlaceBase::Static(sid) = place.base {
+                        self.record_static_read(sid, span);
+                    }
+                    let ty = self.check_field_with_base_ty(
+                        expr_id,
+                        *base,
+                        place.ty,
+                        *field,
+                        *field_span,
+                        None,
+                        span,
+                    );
+                    self.expr_types[expr_id.0 as usize] = ty;
+                    return None;
+                }
+
+                let base_ty = self.expr_types[base.0 as usize].clone();
+                if let Ty::Ptr {
+                    mutable,
+                    volatile,
+                    ref elem,
+                } = base_ty
+                    && let Ty::Struct(struct_idx) = **elem
+                {
+                    let st = &self.structs[struct_idx];
+                    let field_hit = if st.bitfield_width.is_some() {
+                        (self.interner.resolve(*field) == "raw").then_some((0usize, true))
+                    } else {
+                        st.field_index.get(field).copied().map(|fi| (fi, false))
+                    };
+                    if let Some((field_idx, is_raw)) = field_hit {
+                        let field_ty = st.fields[field_idx].1.clone();
+                        if is_raw {
+                            self.check_struct_raw_vis(struct_idx, *field_span);
+                        } else {
+                            self.check_struct_field_vis(struct_idx, field_idx, *field_span);
+                        }
+                        let is_vol = volatile || self.expr_volatile[base.0 as usize];
+                        self.expr_types[expr_id.0 as usize] = field_ty.clone();
+                        self.expr_res[expr_id.0 as usize] = ExprResolution::DerefStructField {
+                            struct_idx,
+                            field_idx,
+                        };
+                        self.expr_volatile[expr_id.0 as usize] = is_vol;
+                        if is_vol && let Some(cur) = self.current_fn {
+                            self.fn_reads_volatile.insert(cur, true);
+                        }
+                        return Some(ResolvedPlace {
+                            base: PlaceBase::Deref(*base, Ty::Struct(struct_idx)),
+                            projs: vec![PlaceProj::Field {
+                                struct_idx,
+                                field_idx,
+                                field_ty: field_ty.clone(),
+                            }],
+                            ty: field_ty,
+                            mutable,
+                            volatile: is_vol,
+                            is_local_root: false,
+                        });
+                    }
+                }
+
+                let ty = self.check_field_with_base_ty(
+                    expr_id,
+                    *base,
+                    base_ty,
+                    *field,
+                    *field_span,
+                    None,
+                    span,
+                );
+                self.expr_types[expr_id.0 as usize] = ty;
+                None
+            }
+            ExprKind::Index { base, index } => {
+                let idx_ty = self.check_expr(*index, Some(&Ty::Usize));
+                self.expect_assignable(&Ty::Usize, &idx_ty, self.ast.expr(*index).span);
+                let base_place = self.resolve_place_or_check_expr(*base);
+                let idx_vol = self.expr_volatile[index.0 as usize];
+                if let Some(mut place) = base_place {
+                    match place.ty.clone() {
+                        Ty::Array { elem, len } => {
+                            if let Some(cidx) = self.try_eval_const_int(*index, &Ty::Usize)
+                                && cidx >= len as u128
+                            {
+                                self.diags.error(
+                                    "E0502",
+                                    self.ast.expr(*index).span,
+                                    format!("array index {cidx} out of bounds for length {len}"),
+                                );
+                            }
+                            place.projs.push(PlaceProj::Index {
+                                index: *index,
+                                elem_ty: (*elem).clone(),
+                                len,
+                            });
+                            place.ty = (*elem).clone();
+                            self.expr_types[expr_id.0 as usize] = (*elem).clone();
+                            self.expr_volatile[expr_id.0 as usize] = place.volatile || idx_vol;
+                            return Some(place);
+                        }
+                        Ty::Slice {
+                            mutable,
+                            volatile,
+                            elem,
+                        } => {
+                            let is_vol = place.volatile || volatile;
+                            place.projs.push(PlaceProj::SliceIndex {
+                                index: *index,
+                                elem_ty: (*elem).clone(),
+                            });
+                            place.ty = (*elem).clone();
+                            place.mutable = mutable;
+                            place.volatile = is_vol;
+                            place.is_local_root = false;
+                            self.expr_types[expr_id.0 as usize] = (*elem).clone();
+                            self.expr_volatile[expr_id.0 as usize] = is_vol || idx_vol;
+                            if is_vol && let Some(cur) = self.current_fn {
+                                self.fn_reads_volatile.insert(cur, true);
+                            }
+                            return Some(place);
+                        }
+                        Ty::Ptr {
+                            mutable,
+                            volatile,
+                            elem,
+                        } => {
+                            let is_vol = place.volatile || volatile;
+                            place.projs.push(PlaceProj::PtrIndex {
+                                index: *index,
+                                elem_ty: (*elem).clone(),
+                            });
+                            place.ty = (*elem).clone();
+                            place.mutable = mutable;
+                            place.volatile = is_vol;
+                            place.is_local_root = false;
+                            self.expr_types[expr_id.0 as usize] = (*elem).clone();
+                            self.expr_volatile[expr_id.0 as usize] = is_vol || idx_vol;
+                            if is_vol && let Some(cur) = self.current_fn {
+                                self.fn_reads_volatile.insert(cur, true);
+                            }
+                            return Some(place);
+                        }
+                        Ty::Error => {
+                            self.expr_types[expr_id.0 as usize] = Ty::Error;
+                            return None;
+                        }
+                        other => {
+                            self.diags.error(
+                                "E0064",
+                                span,
+                                format!("cannot index into type '{}'", other.display()),
+                            );
+                            self.expr_types[expr_id.0 as usize] = Ty::Error;
+                            return None;
+                        }
+                    }
+                }
+                let base_ty = self.expr_types[base.0 as usize].clone();
+                let base_vol = self.expr_volatile[base.0 as usize];
+                match base_ty {
+                    Ty::Ptr {
+                        mutable,
+                        volatile,
+                        elem,
+                    } => {
+                        let is_vol = volatile || base_vol;
+                        self.expr_types[expr_id.0 as usize] = (*elem).clone();
+                        self.expr_volatile[expr_id.0 as usize] = is_vol || idx_vol;
+                        if is_vol && let Some(cur) = self.current_fn {
+                            self.fn_reads_volatile.insert(cur, true);
+                        }
+                        Some(ResolvedPlace {
+                            base: PlaceBase::PtrElem {
+                                ptr: *base,
+                                index: *index,
+                                elem_ty: (*elem).clone(),
+                            },
+                            projs: Vec::new(),
+                            ty: (*elem).clone(),
+                            mutable,
+                            volatile: is_vol,
+                            is_local_root: false,
+                        })
+                    }
+                    Ty::Slice {
+                        mutable,
+                        volatile,
+                        elem,
+                    } => {
+                        let is_vol = volatile || base_vol;
+                        self.expr_types[expr_id.0 as usize] = (*elem).clone();
+                        self.expr_volatile[expr_id.0 as usize] = is_vol || idx_vol;
+                        if is_vol && let Some(cur) = self.current_fn {
+                            self.fn_reads_volatile.insert(cur, true);
+                        }
+                        Some(ResolvedPlace {
+                            base: PlaceBase::SliceElem {
+                                slice: *base,
+                                index: *index,
+                                elem_ty: (*elem).clone(),
+                            },
+                            projs: Vec::new(),
+                            ty: (*elem).clone(),
+                            mutable,
+                            volatile: is_vol,
+                            is_local_root: false,
+                        })
+                    }
+                    Ty::Array { elem, len } => {
+                        if let Some(cidx) = self.try_eval_const_int(*index, &Ty::Usize)
+                            && cidx >= len as u128
+                        {
+                            self.diags.error(
+                                "E0502",
+                                self.ast.expr(*index).span,
+                                format!("array index {cidx} out of bounds for length {len}"),
+                            );
+                        }
+                        self.expr_types[expr_id.0 as usize] = (*elem).clone();
+                        self.expr_volatile[expr_id.0 as usize] = base_vol || idx_vol;
+                        None
+                    }
+                    Ty::Error => {
+                        self.expr_types[expr_id.0 as usize] = Ty::Error;
+                        None
+                    }
+                    other => {
+                        self.diags.error(
+                            "E0064",
+                            span,
+                            format!("cannot index into type '{}'", other.display()),
+                        );
+                        self.expr_types[expr_id.0 as usize] = Ty::Error;
+                        None
+                    }
+                }
+            }
+            _ => {
+                let _ = self.check_expr(expr_id, None);
+                None
+            }
         }
     }
 
@@ -12317,6 +12721,11 @@ impl<'a> Checker<'a> {
         match recv_kind {
             MethodReceiver::RefMut => {
                 if is_ptr {
+                    if let Some(ref p) = place_opt
+                        && let PlaceBase::Static(sid) = p.base
+                    {
+                        self.record_static_read(sid, span);
+                    }
                     if !ptr_mut {
                         self.diags.error(
                             "E0061",
@@ -12359,6 +12768,11 @@ impl<'a> Checker<'a> {
             }
             MethodReceiver::RefConst => {
                 if is_ptr {
+                    if let Some(ref p) = place_opt
+                        && let PlaceBase::Static(sid) = p.base
+                    {
+                        self.record_static_read(sid, span);
+                    }
                     if ptr_vol {
                         self.diags.error(
                             "E0073",
@@ -12403,6 +12817,13 @@ impl<'a> Checker<'a> {
             MethodReceiver::None => unreachable!(),
         }
 
+        let recv_vol = (recv_kind == MethodReceiver::Value || is_ptr)
+            && (place_opt.as_ref().is_some_and(|p| p.volatile)
+                || receiver_expr.is_some_and(|re| self.expr_volatile[re.0 as usize]));
+        if recv_vol && let Some(cur) = self.current_fn {
+            self.fn_reads_volatile.insert(cur, true);
+        }
+
         let sig = self.fn_sigs[fn_id].clone();
         self.call_targets.insert(id, fn_id);
         if let Some(cur) = self.current_fn {
@@ -12429,7 +12850,7 @@ impl<'a> Checker<'a> {
                 ),
             );
         }
-        let mut any_vol = false;
+        let mut any_vol = recv_vol;
         for (idx, &arg_id) in args.iter().enumerate() {
             let expected_ty = sig.params.get(idx + 1).map(|(_, t)| t);
             let aty = self.check_expr(arg_id, expected_ty);
@@ -13565,16 +13986,20 @@ impl<'a> Checker<'a> {
         None
     }
 
-    fn resolve_expr_atomic_place(
+    fn extract_atomic_place(
         &mut self,
+        place_opt: &Option<ResolvedPlace>,
         expr_id: ExprId,
+        span: Span,
     ) -> Option<(ResolvedPlace, AtomicKind)> {
-        if let Some(place) = self.try_resolve_place_no_err(expr_id) {
+        if let Some(place) = place_opt {
             match place.ty {
-                Ty::Atomic(ak) => return Some((place, ak)),
+                Ty::Atomic(ak) => return Some((place.clone(), ak)),
                 Ty::Ptr { ref elem, .. } => {
                     if let Ty::Atomic(ak) = **elem {
-                        let _ = self.check_expr(expr_id, None);
+                        if let PlaceBase::Static(sid) = place.base {
+                            self.record_static_read(sid, span);
+                        }
                         return Some((
                             ResolvedPlace {
                                 base: PlaceBase::Deref(expr_id, Ty::Atomic(ak)),
@@ -13590,6 +14015,20 @@ impl<'a> Checker<'a> {
                 }
                 _ => {}
             }
+        } else if let Ty::Ptr { ref elem, .. } = self.expr_types[expr_id.0 as usize]
+            && let Ty::Atomic(ak) = **elem
+        {
+            return Some((
+                ResolvedPlace {
+                    base: PlaceBase::Deref(expr_id, Ty::Atomic(ak)),
+                    projs: Vec::new(),
+                    ty: Ty::Atomic(ak),
+                    mutable: false,
+                    volatile: false,
+                    is_local_root: false,
+                },
+                ak,
+            ));
         }
         None
     }

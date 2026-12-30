@@ -2491,6 +2491,78 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    fn is_aggregate_ty(&self, ty: &Ty) -> bool {
+        matches!(ty, Ty::Array { .. } | Ty::Struct(_) | Ty::MaybeUninit(_))
+            || matches!(ty, Ty::Enum(i) if self.checked.enums[*i].is_tagged)
+    }
+
+    fn lower_read_place(&mut self, place: MirPlace, ty: Ty) -> Operand {
+        let lid = self.alloc_local(ty.clone());
+        if self.is_aggregate_ty(&ty) {
+            let dst = MirPlace {
+                base: MirPlaceBase::Local(lid),
+                projs: Vec::new(),
+                ty: ty.clone(),
+                volatile: false,
+            };
+            self.lower_copy_place_to_place(dst, place, &ty);
+        } else {
+            self.push_stmt(MirStmt::Assign(lid, Rvalue::PlaceRead(place)));
+        }
+        Operand::Local(lid, ty)
+    }
+
+    /// Lowers an expression into a `MirPlace`, materializing any non-place rvalue base
+    /// into a temporary local before applying chained field or array-index projections.
+    fn lower_place_or_materialize(&mut self, id: ExprId) -> MirPlace {
+        if let Some(place) = self.try_lower_expr_as_place(id) {
+            return place;
+        }
+        let ty = self.resolved_expr_ty(id);
+        match self.checked.expr_res[id.0 as usize] {
+            ExprResolution::StructField {
+                struct_idx,
+                field_idx,
+            } => {
+                let ExprKind::Field { base, .. } = self.ast.expr(id).kind else {
+                    unreachable!();
+                };
+                let mut bp = self.lower_place_or_materialize(base);
+                bp.projs.push(MirProj::Field {
+                    struct_idx,
+                    field_idx,
+                    field_ty: ty.clone(),
+                });
+                bp.ty = ty;
+                return bp;
+            }
+            ExprResolution::None => {
+                if let ExprKind::Index { base, index } = self.ast.expr(id).kind
+                    && let Ty::Array { elem, len } = self.resolved_expr_ty(base)
+                {
+                    let mut bp = self.lower_place_or_materialize(base);
+                    let idx_op = self.lower_expr(index);
+                    self.emit_bounds_check(&idx_op, Operand::IntConst(len as u128, Ty::Usize));
+                    bp.projs.push(MirProj::ArrayIndex {
+                        elem_ty: *elem,
+                        len,
+                        index: idx_op,
+                    });
+                    bp.ty = ty;
+                    return bp;
+                }
+            }
+            _ => {}
+        }
+        let lid = self.lower_expr_to_local(id);
+        MirPlace {
+            base: MirPlaceBase::Local(lid),
+            projs: Vec::new(),
+            ty,
+            volatile: false,
+        }
+    }
+
     fn place_endian(&self, place: &MirPlace) -> Option<Endianness> {
         for proj in place.projs.iter().rev() {
             if let MirProj::Field { struct_idx, .. } = proj {
@@ -3046,11 +3118,23 @@ impl<'a> FnBuilder<'a> {
                 self.lower_aggregate_into_place(dst, id);
             }
             _ => {
-                let is_agg = matches!(ty, Ty::Array { .. } | Ty::Struct(_) | Ty::MaybeUninit(_))
-                    || matches!(ty, Ty::Enum(i) if self.checked.enums[i].is_tagged);
-                if is_agg && let Some(src_place) = self.try_lower_expr_as_place(id) {
-                    self.lower_copy_place_to_place(dst, src_place, &ty);
-                    return;
+                if self.is_aggregate_ty(&ty) {
+                    if let Some(src_place) = self.try_lower_expr_as_place(id) {
+                        self.lower_copy_place_to_place(dst, src_place, &ty);
+                        return;
+                    }
+                    let can_materialize_proj =
+                        matches!(
+                            self.checked.expr_res[id.0 as usize],
+                            ExprResolution::StructField { .. }
+                                | ExprResolution::DerefStructField { .. }
+                        ) || (matches!(self.checked.expr_res[id.0 as usize], ExprResolution::None)
+                            && matches!(self.ast.expr(id).kind, ExprKind::Index { .. }));
+                    if can_materialize_proj {
+                        let src_place = self.lower_place_or_materialize(id);
+                        self.lower_copy_place_to_place(dst, src_place, &ty);
+                        return;
+                    }
                 }
                 let val = self.lower_expr(id);
                 if let MirPlaceBase::Local(lid) = dst.base
@@ -3844,7 +3928,8 @@ impl<'a> FnBuilder<'a> {
                         ty: reg_ty.clone(),
                         volatile,
                     }
-                } else if let Some(mut bp) = self.try_lower_expr_as_place(*base) {
+                } else {
+                    let mut bp = self.lower_place_or_materialize(*base);
                     bp.projs.push(MirProj::Field {
                         struct_idx,
                         field_idx: 0,
@@ -3852,18 +3937,6 @@ impl<'a> FnBuilder<'a> {
                     });
                     bp.ty = reg_ty.clone();
                     bp
-                } else {
-                    let sl = self.lower_expr_to_local(*base);
-                    MirPlace {
-                        base: MirPlaceBase::Local(sl),
-                        projs: vec![MirProj::Field {
-                            struct_idx,
-                            field_idx: 0,
-                            field_ty: reg_ty.clone(),
-                        }],
-                        ty: reg_ty.clone(),
-                        volatile: false,
-                    }
                 };
                 let raw_lid = self.alloc_local(reg_ty.clone());
                 self.push_stmt(MirStmt::Assign(raw_lid, Rvalue::PlaceRead(raw_place)));
@@ -4247,45 +4320,8 @@ impl<'a> FnBuilder<'a> {
             ExprResolution::Static(_)
             | ExprResolution::StructField { .. }
             | ExprResolution::DerefStructField { .. } => {
-                if let Some(place) = self.try_lower_expr_as_place(id) {
-                    let lid = self.alloc_local(ty.clone());
-                    if matches!(ty, Ty::Array { .. } | Ty::Struct(_)) {
-                        let dst = MirPlace {
-                            base: MirPlaceBase::Local(lid),
-                            projs: Vec::new(),
-                            ty: ty.clone(),
-                            volatile: false,
-                        };
-                        self.lower_copy_place_to_place(dst, place, &ty);
-                    } else {
-                        self.push_stmt(MirStmt::Assign(lid, Rvalue::PlaceRead(place)));
-                    }
-                    return Operand::Local(lid, ty);
-                }
-                // Fallback for field read on a non-place temporary struct expression
-                if let ExprResolution::StructField {
-                    struct_idx,
-                    field_idx,
-                } = self.checked.expr_res[id.0 as usize]
-                {
-                    let ExprKind::Field { base, .. } = self.ast.expr(id).kind else {
-                        unreachable!();
-                    };
-                    let base_local = self.lower_expr_to_local(base);
-                    let place = MirPlace {
-                        base: MirPlaceBase::Local(base_local),
-                        projs: vec![MirProj::Field {
-                            struct_idx,
-                            field_idx,
-                            field_ty: ty.clone(),
-                        }],
-                        ty: ty.clone(),
-                        volatile: false,
-                    };
-                    let lid = self.alloc_local(ty.clone());
-                    self.push_stmt(MirStmt::Assign(lid, Rvalue::PlaceRead(place)));
-                    return Operand::Local(lid, ty);
-                }
+                let place = self.lower_place_or_materialize(id);
+                return self.lower_read_place(place, ty);
             }
             ExprResolution::None | ExprResolution::BitfieldLit { .. } => {}
         }
@@ -4341,25 +4377,13 @@ impl<'a> FnBuilder<'a> {
             }
             ExprKind::Index { base, index } => {
                 if let Some(place) = self.try_lower_expr_as_place(id) {
-                    let lid = self.alloc_local(ty.clone());
-                    if matches!(ty, Ty::Array { .. } | Ty::Struct(_)) {
-                        let dst = MirPlace {
-                            base: MirPlaceBase::Local(lid),
-                            projs: Vec::new(),
-                            ty: ty.clone(),
-                            volatile: false,
-                        };
-                        self.lower_copy_place_to_place(dst, place, &ty);
-                    } else {
-                        self.push_stmt(MirStmt::Assign(lid, Rvalue::PlaceRead(place)));
-                    }
-                    return Operand::Local(lid, ty);
+                    return self.lower_read_place(place, ty);
                 }
                 let base_ty = self.resolved_expr_ty(*base);
-                let idx_op = self.lower_expr(*index);
-                let lid = self.alloc_local(ty.clone());
                 match base_ty {
                     Ty::Slice { volatile, .. } => {
+                        let idx_op = self.lower_expr(*index);
+                        let lid = self.alloc_local(ty.clone());
                         let slice_op = self.lower_expr(*base);
                         let slen = self.alloc_local(Ty::Usize);
                         self.push_stmt(MirStmt::Assign(slen, Rvalue::SliceLen(slice_op.clone())));
@@ -4373,25 +4397,14 @@ impl<'a> FnBuilder<'a> {
                                 volatile,
                             },
                         ));
+                        Operand::Local(lid, ty)
                     }
-                    Ty::Array { len, .. } => {
-                        let arr_local = self.lower_expr_to_local(*base);
-                        self.emit_bounds_check(&idx_op, Operand::IntConst(len as u128, Ty::Usize));
-                        let place = MirPlace {
-                            base: MirPlaceBase::Local(arr_local),
-                            projs: vec![MirProj::ArrayIndex {
-                                elem_ty: ty.clone(),
-                                len,
-                                index: idx_op,
-                            }],
-                            ty: ty.clone(),
-                            volatile: false,
-                        };
-                        self.push_stmt(MirStmt::Assign(lid, Rvalue::PlaceRead(place)));
+                    Ty::Array { .. } => {
+                        let place = self.lower_place_or_materialize(id);
+                        self.lower_read_place(place, ty)
                     }
                     other => panic!("cannot index into {other:?}"),
                 }
-                Operand::Local(lid, ty)
             }
             ExprKind::Slice { .. } => unreachable!("handled via ExprResolution::Slice"),
             ExprKind::MmioAt { .. } => unreachable!("handled via ExprResolution"),
@@ -4553,19 +4566,7 @@ impl<'a> FnBuilder<'a> {
                         ty: ty.clone(),
                         volatile,
                     };
-                    let lid = self.alloc_local(ty.clone());
-                    if matches!(ty, Ty::Array { .. } | Ty::Struct(_)) {
-                        let dst = MirPlace {
-                            base: MirPlaceBase::Local(lid),
-                            projs: Vec::new(),
-                            ty: ty.clone(),
-                            volatile: false,
-                        };
-                        self.lower_copy_place_to_place(dst, place, &ty);
-                    } else {
-                        self.push_stmt(MirStmt::Assign(lid, Rvalue::PlaceRead(place)));
-                    }
-                    Operand::Local(lid, ty)
+                    self.lower_read_place(place, ty)
                 }
                 UnaryOp::AddrOf | UnaryOp::AddrOfMut => {
                     unreachable!("handled via ExprResolution::AddrOf")

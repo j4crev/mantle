@@ -6646,3 +6646,276 @@ fn enum_discriminant_overflow_suppresses_cascading_e0041() {
         (2, 1)
     );
 }
+
+#[test]
+fn mir_field_method_calls_and_rvalue_field_chains() {
+    let ir = check_ok(
+        r#"
+enum ErrorCode: u8 {
+    Ok = 0,
+    Invalid = 1,
+}
+
+impl ErrorCode {
+    fn is_ok(self) -> bool {
+        return self == ErrorCode::Ok;
+    }
+
+    fn is_ok_ref(&self) -> bool {
+        return *self == ErrorCode::Ok;
+    }
+}
+
+@bitfield(u32)
+struct Flags {
+    enable: bit 0,
+    mode: bits 4..=7,
+}
+
+struct Inner {
+    status: ErrorCode,
+    val: u32,
+    buf: [u8; 32],
+}
+
+impl Inner {
+    fn sum(self) -> u32 {
+        return self.val + (self.buf[0] as u32);
+    }
+
+    fn bump(&mut self) {
+        self.val +%= 1;
+    }
+
+    fn read_val(&self) -> u32 {
+        return self.val;
+    }
+}
+
+struct DeriveResult {
+    status: ErrorCode,
+    inner: Inner,
+    data: []const u8,
+}
+
+struct Outer {
+    inner: Inner,
+    inner_ptr: *const Inner,
+    arr: [Inner; 2],
+    flags: Flags,
+}
+
+static GLOBAL_INNER: Inner = Inner {
+    status: ErrorCode::Ok,
+    val: 77,
+    buf: [3; 32],
+};
+
+fn make_res() -> DeriveResult {
+    return DeriveResult {
+        status: ErrorCode::Ok,
+        inner: GLOBAL_INNER,
+        data: "hello",
+    };
+}
+
+fn make_outer() -> Outer {
+    return Outer {
+        inner: GLOBAL_INNER,
+        inner_ptr: &GLOBAL_INNER,
+        arr: [GLOBAL_INNER, GLOBAL_INNER],
+        flags: Flags { enable: true, mode: 5 },
+    };
+}
+
+fn make_ptr(p: *const DeriveResult) -> *const DeriveResult {
+    return p;
+}
+
+fn test_all(
+    res_in: DeriveResult,
+    ptr: *const DeriveResult,
+    mptr: *DeriveResult,
+    vptr: *volatile DeriveResult,
+) -> u32 {
+    let mut res = res_in;
+    let a = res.status.is_ok();
+    let b = res.status.is_ok_ref();
+    let c = ptr.status.is_ok();
+    let d = ptr.status.is_ok_ref();
+    let e = (*ptr).status.is_ok();
+    res.inner.bump();
+    mptr.inner.bump();
+
+    let f = make_res().status;
+    let g = make_res().status.is_ok();
+    let h = make_outer().inner.val;
+    let i = make_outer().inner.status.is_ok();
+    let j = make_outer().inner.sum();
+    let k = make_outer().arr[1].status.is_ok();
+    let extracted: Inner = make_outer().inner;
+    let l = make_ptr(ptr).status.is_ok();
+    let m = make_ptr(ptr).status.is_ok_ref();
+    let n = make_outer().inner_ptr.status.is_ok_ref();
+    let slen = res.data.len + make_res().data.len;
+    let fl_en = make_outer().flags.enable;
+    let fl_raw = make_outer().flags.raw;
+
+    wait vptr.status.is_ok();
+
+    let mut total: u32 = h + j + extracted.read_val() + (slen as u32) + fl_raw;
+    if a && b && c && d && e && (f == ErrorCode::Ok) && g && i && k && l && m && n && fl_en {
+        total +%= 1;
+    }
+    return total;
+}
+"#,
+    );
+    assert!(
+        ir.contains("@ErrorCode__is_ok"),
+        "missing value method:\n{ir}"
+    );
+    assert!(
+        ir.contains("@ErrorCode__is_ok_ref"),
+        "missing ref method:\n{ir}"
+    );
+    assert!(
+        ir.contains("load volatile i8"),
+        "expected volatile load for wait vptr.status.is_ok():\n{ir}"
+    );
+    assert!(
+        !ir.contains("@llvm.memcpy") && !ir.contains("call void @memcpy"),
+        "rvalue struct field copy must not emit stealth memcpy:\n{ir}"
+    );
+
+    // Calling `&self` on a temporary rvalue field is still cleanly rejected with a single E0061.
+    let board = BoardProfile::riscv64_qemu_virt();
+    let diags_rvalue_ref = check_source(
+        "rvalue_ref_field.mantle",
+        r#"
+enum ErrorCode: u8 { Ok = 0 }
+impl ErrorCode { fn is_ok_ref(&self) -> bool { return *self == ErrorCode::Ok; } }
+struct Res { status: ErrorCode }
+fn make_res() -> Res { return Res { status: ErrorCode::Ok }; }
+fn bad() -> bool { return make_res().status.is_ok_ref(); }
+"#,
+        &board,
+    )
+    .expect_err("expected E0061 for &self on temporary rvalue field");
+    let e0061_count = diags_rvalue_ref
+        .items()
+        .iter()
+        .filter(|d| d.code == "E0061")
+        .count();
+    assert_eq!(e0061_count, 1, "diags: {:?}", diags_rvalue_ref.items());
+
+    // Calling `&self` on a `*volatile` pointer field is rejected with E0073.
+    check_err_code(
+        r#"
+enum ErrorCode: u8 { Ok = 0 }
+impl ErrorCode { fn is_ok_ref(&self) -> bool { return *self == ErrorCode::Ok; } }
+struct Res { status: ErrorCode }
+fn bad(p: *volatile Res) -> bool { return p.status.is_ok_ref(); }
+"#,
+        "E0073",
+    );
+
+    // Missing field as method receiver emits only a single E0063 (no duplicate diagnostics).
+    let diags_missing = check_source(
+        "missing_field_recv.mantle",
+        r#"
+struct Res { x: u32 }
+fn bad(r: Res) -> bool { return r.missing.is_ok(); }
+"#,
+        &board,
+    )
+    .expect_err("expected E0063 for missing field receiver");
+    let e0063_count = diags_missing
+        .items()
+        .iter()
+        .filter(|d| d.code == "E0063")
+        .count();
+    assert_eq!(e0063_count, 1, "diags: {:?}", diags_missing.items());
+
+    // Volatile pointer-field and index derefs feeding `&self` methods propagate volatility
+    // into `expr_volatile` and `fn_reads_volatile` (for both direct `wait` and polling helpers).
+    let vol_ir = check_ok(
+        r#"
+struct Inner {
+    val: u32,
+}
+
+impl Inner {
+    fn read_val(&self) -> u32 {
+        return self.val;
+    }
+}
+
+struct Outer {
+    inner_ptr: *const Inner,
+}
+
+fn get_vptr(vp: *volatile Outer) -> *volatile Outer {
+    return vp;
+}
+
+fn poll_field(vp: *volatile Outer) -> u32 {
+    return vp.inner_ptr.read_val();
+}
+
+fn poll_rvalue_field(vp: *volatile Outer) -> u32 {
+    return get_vptr(vp).inner_ptr.read_val();
+}
+
+fn poll_ptr_index(p: *volatile *const Inner) -> u32 {
+    return p[0].read_val();
+}
+
+fn poll_slice_index(s: []volatile *const Inner) -> u32 {
+    return s[0].read_val();
+}
+
+fn wait_all(
+    vp: *volatile Outer,
+    p: *volatile *const Inner,
+    s: []volatile *const Inner,
+) {
+    wait vp.inner_ptr.read_val() == 1;
+    wait get_vptr(vp).inner_ptr.read_val() == 1;
+    wait p[0].read_val() == 1;
+    wait s[0].read_val() == 1;
+    wait poll_field(vp) == 1;
+    wait poll_rvalue_field(vp) == 1;
+    wait poll_ptr_index(p) == 1;
+    wait poll_slice_index(s) == 1;
+}
+"#,
+    );
+    assert!(
+        vol_ir.contains("load volatile ptr"),
+        "expected volatile pointer loads:\n{vol_ir}"
+    );
+
+    // Non-volatile pointer-field `&self` method call must still fail `check_wait_volatility` (E0201).
+    check_err_code(
+        r#"
+struct Inner { val: u32 }
+impl Inner { fn read_val(&self) -> u32 { return self.val; } }
+struct Outer { inner_ptr: *const Inner }
+fn bad_wait(p: *const Outer) {
+    wait p.inner_ptr.read_val() == 1;
+}
+"#,
+        "E0201",
+    );
+    check_err_code(
+        r#"
+struct Inner { val: u32 }
+impl Inner { fn read_val(&self) -> u32 { return self.val; } }
+fn bad_wait_idx(p: *const *const Inner) {
+    wait p[0].read_val() == 1;
+}
+"#,
+        "E0201",
+    );
+}
