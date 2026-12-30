@@ -637,7 +637,7 @@ pub struct EnumVariant {
     pub name: SymbolId,
     pub name_span: Span,
     pub payload: Option<TypeId>,
-    pub value: Option<u128>,
+    pub value: Option<i128>,
     pub span: Span,
 }
 
@@ -946,10 +946,35 @@ pub struct PatInt {
 }
 
 #[derive(Debug, Clone)]
+pub enum RangeBound {
+    Int(PatInt, Span),
+    Const {
+        ns: Option<(SymbolId, Span)>,
+        name: SymbolId,
+        name_span: Span,
+        span: Span,
+    },
+}
+
+impl RangeBound {
+    pub fn span(&self) -> Span {
+        match self {
+            RangeBound::Int(_, s) | RangeBound::Const { span: s, .. } => *s,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum Pattern {
     Wildcard(Span),
     IntLit(PatInt, Span),
     BoolLit(bool, Span),
+    Const {
+        ns: Option<(SymbolId, Span)>,
+        name: SymbolId,
+        name_span: Span,
+        span: Span,
+    },
     EnumVariant {
         ns: Option<(SymbolId, Span)>,
         base: SymbolId,
@@ -960,8 +985,8 @@ pub enum Pattern {
         span: Span,
     },
     Range {
-        lo: PatInt,
-        hi: PatInt,
+        lo: RangeBound,
+        hi: RangeBound,
         span: Span,
     },
 }

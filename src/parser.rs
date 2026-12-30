@@ -151,6 +151,40 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_i128_lit(&mut self, what: &str) -> Option<(i128, Span)> {
+        let neg_tok = self.eat(TokenKind::Minus);
+        let tok = self.expect(TokenKind::IntLit, what)?;
+        let span = match neg_tok {
+            Some(m) => m.span.merge(tok.span),
+            None => tok.span,
+        };
+        match parse_int_literal(self.slice(tok)) {
+            Ok(v) => {
+                if neg_tok.is_some() {
+                    if v == i128::MIN.unsigned_abs() {
+                        Some((i128::MIN, span))
+                    } else if v <= i128::MAX as u128 {
+                        Some((-(v as i128), span))
+                    } else {
+                        self.diags
+                            .error("E0013", span, format!("{what} exceeds integer range"));
+                        None
+                    }
+                } else if v <= i128::MAX as u128 {
+                    Some((v as i128, span))
+                } else {
+                    self.diags
+                        .error("E0013", span, format!("{what} exceeds integer range"));
+                    None
+                }
+            }
+            Err(e) => {
+                self.diags.error("E0013", tok.span, e);
+                None
+            }
+        }
+    }
+
     fn parse_file(&mut self) {
         while !self.at_eof() {
             let mut attrs = Vec::new();
@@ -1187,9 +1221,9 @@ impl<'a> Parser<'a> {
                 None
             };
             let value = if self.eat(TokenKind::Eq).is_some() {
-                let (v, vs) = self.parse_u64_lit("variant discriminant")?;
+                let (v, vs) = self.parse_i128_lit("variant discriminant")?;
                 end_span = vs;
-                Some(v as u128)
+                Some(v)
             } else {
                 None
             };
@@ -2281,6 +2315,48 @@ impl<'a> Parser<'a> {
         ))
     }
 
+    fn parse_range_bound(&mut self) -> Option<RangeBound> {
+        let tok = self.cur();
+        match tok.kind {
+            TokenKind::IntLit | TokenKind::CharLit | TokenKind::Minus => {
+                let (pi, span) = self.parse_pat_int()?;
+                Some(RangeBound::Int(pi, span))
+            }
+            TokenKind::Ident if self.cur_text() != "_" => {
+                self.bump();
+                let first_sym = self.interner.intern(self.slice(tok));
+                if self.eat(TokenKind::Dot).is_some() {
+                    let (name, name_span) = self.expect_ident("constant name")?;
+                    let span = tok.span.merge(name_span);
+                    Some(RangeBound::Const {
+                        ns: Some((first_sym, tok.span)),
+                        name,
+                        name_span,
+                        span,
+                    })
+                } else {
+                    Some(RangeBound::Const {
+                        ns: None,
+                        name: first_sym,
+                        name_span: tok.span,
+                        span: tok.span,
+                    })
+                }
+            }
+            _ => {
+                self.diags.error(
+                    "E0010",
+                    tok.span,
+                    format!(
+                        "expected integer literal, char literal, or constant in range pattern, found '{}'",
+                        self.slice(tok)
+                    ),
+                );
+                None
+            }
+        }
+    }
+
     fn parse_pattern(&mut self) -> Option<Pattern> {
         let tok = self.cur();
         match tok.kind {
@@ -2295,9 +2371,10 @@ impl<'a> Parser<'a> {
             TokenKind::IntLit | TokenKind::CharLit | TokenKind::Minus => {
                 let (lo, lo_span) = self.parse_pat_int()?;
                 if self.eat(TokenKind::DotDotEq).is_some() {
-                    let (hi, hi_span) = self.parse_pat_int()?;
+                    let hi = self.parse_range_bound()?;
+                    let hi_span = hi.span();
                     Some(Pattern::Range {
-                        lo,
+                        lo: RangeBound::Int(lo, lo_span),
                         hi,
                         span: lo_span.merge(hi_span),
                     })
@@ -2313,29 +2390,53 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let first_sym = self.interner.intern(self.slice(tok));
                 if self.eat(TokenKind::Dot).is_some() {
-                    let (base, base_span) = self.expect_ident("enum name")?;
-                    self.expect(TokenKind::ColonColon, "'::'")?;
-                    let (member, member_span) = self.expect_ident("variant name")?;
-                    let mut end_span = member_span;
-                    let binding = if self.eat(TokenKind::LParen).is_some() {
-                        let (bname, bspan) = self.expect_ident("payload binding name or '_'")?;
-                        let rp = self.expect(TokenKind::RParen, "')'")?;
-                        end_span = rp.span;
-                        Some((bname, bspan))
+                    let (second, second_span) = self.expect_ident("constant or enum name")?;
+                    if self.eat(TokenKind::ColonColon).is_some() {
+                        let (member, member_span) = self.expect_ident("variant name")?;
+                        let mut end_span = member_span;
+                        let binding = if self.eat(TokenKind::LParen).is_some() {
+                            let (bname, bspan) =
+                                self.expect_ident("payload binding name or '_'")?;
+                            let rp = self.expect(TokenKind::RParen, "')'")?;
+                            end_span = rp.span;
+                            Some((bname, bspan))
+                        } else {
+                            None
+                        };
+                        Some(Pattern::EnumVariant {
+                            ns: Some((first_sym, tok.span)),
+                            base: second,
+                            base_span: second_span,
+                            member,
+                            member_span,
+                            binding,
+                            span: tok.span.merge(end_span),
+                        })
                     } else {
-                        None
-                    };
-                    Some(Pattern::EnumVariant {
-                        ns: Some((first_sym, tok.span)),
-                        base,
-                        base_span,
-                        member,
-                        member_span,
-                        binding,
-                        span: tok.span.merge(end_span),
-                    })
-                } else {
-                    self.expect(TokenKind::ColonColon, "'::'")?;
+                        let lo_span = tok.span.merge(second_span);
+                        if self.eat(TokenKind::DotDotEq).is_some() {
+                            let hi = self.parse_range_bound()?;
+                            let hi_span = hi.span();
+                            Some(Pattern::Range {
+                                lo: RangeBound::Const {
+                                    ns: Some((first_sym, tok.span)),
+                                    name: second,
+                                    name_span: second_span,
+                                    span: lo_span,
+                                },
+                                hi,
+                                span: lo_span.merge(hi_span),
+                            })
+                        } else {
+                            Some(Pattern::Const {
+                                ns: Some((first_sym, tok.span)),
+                                name: second,
+                                name_span: second_span,
+                                span: lo_span,
+                            })
+                        }
+                    }
+                } else if self.eat(TokenKind::ColonColon).is_some() {
                     let (member, member_span) = self.expect_ident("variant name")?;
                     let mut end_span = member_span;
                     let binding = if self.eat(TokenKind::LParen).is_some() {
@@ -2354,6 +2455,26 @@ impl<'a> Parser<'a> {
                         member_span,
                         binding,
                         span: tok.span.merge(end_span),
+                    })
+                } else if self.eat(TokenKind::DotDotEq).is_some() {
+                    let hi = self.parse_range_bound()?;
+                    let hi_span = hi.span();
+                    Some(Pattern::Range {
+                        lo: RangeBound::Const {
+                            ns: None,
+                            name: first_sym,
+                            name_span: tok.span,
+                            span: tok.span,
+                        },
+                        hi,
+                        span: tok.span.merge(hi_span),
+                    })
+                } else {
+                    Some(Pattern::Const {
+                        ns: None,
+                        name: first_sym,
+                        name_span: tok.span,
+                        span: tok.span,
                     })
                 }
             }
@@ -3238,6 +3359,7 @@ fn pattern_span(p: &Pattern) -> Span {
         Pattern::Wildcard(s)
         | Pattern::IntLit(_, s)
         | Pattern::BoolLit(_, s)
+        | Pattern::Const { span: s, .. }
         | Pattern::EnumVariant { span: s, .. }
         | Pattern::Range { span: s, .. } => *s,
     }

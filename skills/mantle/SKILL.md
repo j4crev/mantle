@@ -140,13 +140,16 @@ struct Header { kind: u8, len: u16 }
 struct PhysAddr { raw: usize }
 
 enum Mode: u8 { Off, Active = 3 }
+pub enum ErrorCode: i32 { Ok = 0, InvalidOp = -1, InvalidArg = -2 } // signed negative discriminants on signed backing types
+pub const OP_NOP: u16 = 0x0000;
 
-fn demo(h: *Header, n: usize) -> u8 {
+fn demo(h: *Header, n: usize, op: u16) -> u8 {
     h.len += 2;                                   // auto-deref on *Struct
     let slice: []const u8 = BUF[0..n];            // dynamic bounds trap via @llvm.trap()
     let mut hart: u64 = 0;
     asm("csrr {h}, mhartid", h = out(reg) hart);  // out(reg) defaults to early-clobber =&r
-    return match Mode::Active {
+    let tag: u8 = match op { OP_NOP => 0, _ => 1 }; // bare & `ns.CONST` integer const patterns + `LO..=HI`
+    return tag + match Mode::Active {
         Mode::Off => 0,
         Mode::Active => slice[0],
     };
@@ -203,7 +206,7 @@ Avoid these frequent first-try errors:
 - **DMA & linker symbols:** Use `*volatile T` / `*const volatile T` / `[]volatile T` (e.g. `(addr as *volatile u8)[0..64]`) for DMA descriptor rings and hardware buffers (never silently drops `volatile`). Use `extern symbol __bss_start;` (evaluates directly to `usize`, cannot be dereferenced or mutated — `E0119`) for linker-script addresses, and reserve `extern static` for actual external C/assembly data variables.
 - **IRQ-shared `static mut` race checking (`E0601` / `E0603` / `E0604`):** Any `static mut` shared between `Main` and `@irq` (or between two distinct `@irq` handlers) must be guarded with `critical { ... }`, converted to an atomic (`AtomicBool`/`AtomicU8`–`AtomicU64`/`AtomicUsize` with `.load([order])`, `.store(v[, order])`, `.swap(v[, order])`, `.cas(e, n[, succ[, fail]])`, `.add`/`.sub`/`.or`/`.and` using optional `Order::Relaxed|Acquire|Release|AcqRel|SeqCst`, plus `cpu_relax()` for spin loops, `cpu_wait()` for `wfi`/`hlt`, `tlb_invalidate()`/`tlb_invalidate_addr(vaddr)` for TLB flushes, and `dcache_clean`/`dcache_invalidate`/`dcache_clean_invalidate`/`icache_invalidate` for DMA/JIT caches), or opted out with `@allow(irq_race)`. Never put unbounded `wait` inside `critical` (`E0603`) or let `&mut SHARED` escape `critical` (`E0604`). On 32-bit `arm-cortex-m4`, `AtomicU64` is rejected (`E0605`).
 - **No `&mmio` (`E0114`) or returning `&local`/`local[..]` (`E0501`):** Raw pointers cannot alias MMIO registers, and stack references cannot be returned directly.
-- **Exhaustive `match` (`E0091` / `E0092`):** Every enum variant (or `_`) must be covered; duplicate/unreachable arms are compile errors.
+- **Exhaustive `match` (`E0091` / `E0092`):** Every enum variant (or `_`) must be covered; duplicate/unreachable arms are compile errors. Integer `match` arms accept bare `CONST` and `ns.CONST` integer constants (standalone and in `LO..=HI` ranges), rejecting non-const/non-integer/out-of-range patterns (`E0093` / `E0041`). Negative enum discriminants require an explicit signed backing type (`i8`–`i64`/`isize`, `E0041` on unsigned/default backing types; `E0036` on duplicate discriminants).
 - **Named & pinned `asm(...)` syntax:** Use `asm("la sp, __stack_top; tail kmain", options(noreturn));`, `asm("csrr {v}, mstatus", v = out(reg) val);`, and pinned ABI registers `asm("mret", in("a0") hartid, in("a1") dtb, options(noreturn));` / `in("a7")`/`lateout("a0")`/`inout("a1")` (no `: : :` GCC colons; `E0310` rejects pinned register conflicts).
 - **No non-`asm` code or `asm` operands inside `@naked` (`E0301`):** `@naked` functions may only contain operand-free `asm(...)` statements; put setup/logic in `kmain` and `tail kmain` from `_start`.
 - **`@entry` signature (`E0302`) & turnkey startup:** Must return `-> !` and accept `0..=4` single-register scalar/pointer/`@transparent` boot parameters (or zero parameters when combined with `@naked`). Write `@entry fn kmain() -> !` or `@entry fn boot(hartid: usize, dtb: *const u8) -> !` to let Mantle automatically emit `__mantle_reset` (sets `sp`, copies `.data` on Flash targets, zeroes `.bss`, preserves incoming boot ABI registers `a0..a3`/`x0..x3`/PVH `%ebx->%rdi`/`rdi..rcx`/`r0..r3` when parameters are declared, and jumps to `kmain`)—or combine `@entry @naked` for manual assembly boot. Set `[target] privilege = "supervisor"` (RISC-V `sstatus`/`sret`) or `"el2"` (AArch64 `CPTR_EL2`/`VBAR_EL2`/`tlbi alle2`) when targeting S-mode kernels or EL2 bootloaders/hypervisors. On Cortex-M (`arm-cortex-m4`, `arm-cortex-m4-qemu`), Mantle also generates `.vectors` at Flash origin from `@irq(vector = "systick" | "irq0" | N, priority = P)` (`E0306` rejects slots 0–1; `E0307` rejects duplicates).

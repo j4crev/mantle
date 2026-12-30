@@ -127,7 +127,7 @@ static_assert(size_of(PhysAddr) == size_of(usize));
 - Compile-time layout builtins `size_of(T)`, `align_of(T)`, `offset_of(S, field)` return target-accurate `usize` constants, and `static_assert(cond[, "msg"])` validates compile-time invariants at top level or inside functions (`E0504`).
 
 ### Enums (`enum`) — Integer-Backed & Tagged Sum Types
-Unit enums declare an explicit integer backing type, while tagged enums carry per-variant payloads lowered to `{ tag, payload }` with zero-`memcpy` explicit copies:
+Unit enums declare an explicit unsigned or signed integer backing type (including negative discriminants on signed backing types such as `i8`/`i16`/`i32`/`i64`/`isize`, with checked auto-increment, range validation `E0041`, and duplicate-discriminant checks `E0036`; unspecified backing types default to unsigned `u8`/`u16`), while tagged enums carry per-variant payloads lowered to `{ tag, payload }` with zero-`memcpy` explicit copies:
 
 ```rust
 enum Mode: u8 {
@@ -135,6 +135,12 @@ enum Mode: u8 {
     Read,       // 1
     Write = 4,  // 4
     Flush,      // 5
+}
+
+pub enum ErrorCode: i32 {
+    Ok = 0,
+    InvalidOp = -1,
+    InvalidArg = -2,
 }
 
 enum RxEvent {
@@ -285,13 +291,20 @@ extern fn asm_delay(cycles: u32);
 Link compiled `.o` / `.a` artifacts via `--link-obj <path>` (repeatable) or `[build] extra_objects` / `libs` in `mantle.toml`.
 
 ### Exhaustive `match`
-`match` works as both a statement and an expression on enums, `bool`, and integers, supporting OR patterns (`|`), inclusive ranges (`lo..=hi`), and wildcards (`_`):
+`match` works as both a statement and an expression on enums, `bool`, and integers, supporting OR patterns (`|`), integer `const` identifiers (bare `CONST` and module-qualified `ns.CONST`), inclusive ranges (`lo..=hi`, mixing literals and integer `const`s), and wildcards (`_`):
 
 ```rust
 let kind: u8 = match byte {
     '0'..='9' => 1,
     'a'..='z' | 'A'..='Z' => 2,
     _ => 0,
+};
+
+let status: i32 = match op {
+    OP_NOP => 0,
+    abi.OP_MEM_ALLOC => 1,
+    OP_MIN..=OP_MAX => 2,
+    _ => -1,
 };
 
 match mode {
@@ -302,6 +315,7 @@ match mode {
 ```
 
 - Missing enum variants, uncovered integer/bool cases (`E0091`), and duplicate/unreachable patterns (`E0092`) are compile errors.
+- Integer `const` patterns enforce module `pub` visibility (`E0085`), scrutinee integer range (`E0041`), and reject non-const or non-integer identifiers (`E0093`).
 - Lowers to native LLVM `switch` (jump tables / binary search), with compact range guards for wide integer ranges.
 
 ### Critical Sections (`critical { ... }`)

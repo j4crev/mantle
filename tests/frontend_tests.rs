@@ -6070,3 +6070,449 @@ fn cli_lsp_accepts_stdio_flag_and_handles_initialize_shutdown_exit() {
     assert_eq!(shutdown_resp.get("id"), Some(&JsonVal::Num(2)));
     assert_eq!(shutdown_resp.get("result"), Some(&JsonVal::Null));
 }
+
+#[test]
+fn signed_enum_discriminants_validation_ir_fmt_and_lsp() {
+    // 1. Positive cases: i8/i32/i64 signed enums with negative discriminants, auto-increment,
+    //    static init, comparisons, sign-extending casts, and exhaustive/wildcard match.
+    let src = r#"pub enum ErrorCode: i32 {
+    Ok = 0,
+    InvalidOp = -1,
+    InvalidArg = -2,
+}
+
+enum SmallErr: i8 {
+    Min = -128,
+    AfterMin,
+    NegOne = -1,
+    Zero,
+    Max = 127,
+}
+
+enum BigErr: i64 {
+    Min = -9223372036854775808,
+    AfterMin,
+    NegOne = -1,
+    Ok = 0,
+    Max = 9223372036854775807,
+}
+
+static DEFAULT_ERR: ErrorCode = ErrorCode::InvalidOp;
+
+fn widen_err(e: ErrorCode) -> i64 {
+    return e as i64;
+}
+
+fn widen_small(s: SmallErr) -> i32 {
+    return s as i32;
+}
+
+fn check_err(e: ErrorCode, s: SmallErr, b: BigErr) -> i64 {
+    let same: bool = e == DEFAULT_ERR;
+    let diff: bool = e != ErrorCode::Ok;
+    let m1: i32 = match e {
+        ErrorCode::Ok => 0,
+        ErrorCode::InvalidOp => -10,
+        ErrorCode::InvalidArg => -20,
+    };
+    let m2: i32 = match s {
+        SmallErr::Min => -128,
+        SmallErr::AfterMin => -127,
+        _ => widen_small(s),
+    };
+    let m3: i64 = match b {
+        BigErr::Min => -1,
+        BigErr::AfterMin => -2,
+        BigErr::NegOne => -3,
+        BigErr::Ok => 0,
+        BigErr::Max => 1,
+    };
+    if same && diff {
+        return widen_err(e) + (m1 as i64) + (m2 as i64) + m3;
+    }
+    return m3;
+}
+"#;
+    let ir = check_ok(src);
+    assert!(
+        ir.contains("sext i32") && ir.contains("to i64"),
+        "expected sign-extension for i32-backed enum cast to i64:\n{ir}"
+    );
+    assert!(
+        ir.contains("sext i8") && ir.contains("to i32"),
+        "expected sign-extension for i8-backed enum cast to i32:\n{ir}"
+    );
+    assert!(
+        ir.contains("switch i32") && ir.contains("switch i8") && ir.contains("switch i64"),
+        "expected signed-enum switches:\n{ir}"
+    );
+
+    // 2. Formatter round-trip preserves negative enum discriminants cleanly
+    let formatted = mantle::fmt::format_source(src).expect("format signed enum source");
+    assert_eq!(
+        formatted, src,
+        "formatted signed enum source should be canonical and idempotent"
+    );
+    assert_eq!(
+        mantle::fmt::format_source(&formatted).unwrap(),
+        formatted,
+        "formatter idempotency failed"
+    );
+
+    // 3. Negative diagnostics: unsigned backing types and default (unspecified) backing type
+    for backing in ["u8", "u16", "u32", "u64", "usize"] {
+        let bad = format!("enum Bad: {backing} {{ Neg = -1 }}");
+        check_err_code(&bad, "E0041");
+    }
+    check_err_code("enum DefaultUnsigned { Neg = -1 }", "E0041");
+
+    // 4. Out-of-range discriminants and auto-increment overflow
+    check_err_code("enum BadI8Low: i8 { A = -129 }", "E0041");
+    check_err_code("enum BadI8High: i8 { A = 128 }", "E0041");
+    check_err_code("enum BadI8Auto: i8 { Max = 127, Over }", "E0041");
+    check_err_code("enum BadI64Low: i64 { A = -9223372036854775809 }", "E0041");
+    check_err_code("enum BadI64High: i64 { A = 9223372036854775808 }", "E0041");
+    check_err_code(
+        "enum BadI64Auto: i64 { Max = 9223372036854775807, Over }",
+        "E0041",
+    );
+
+    // 5. Duplicate discriminants (explicit and via auto-increment from negative)
+    check_err_code("enum DupExplicit: i32 { A = -1, B = -1 }", "E0036");
+    check_err_code("enum DupAuto: i32 { Ok = 0, Neg = -1, Collide }", "E0036");
+    check_err_code("enum DupUnsigned: u8 { A = 2, B = 2 }", "E0036");
+
+    // 6. LSP `::` completion shows signed negative values cleanly
+    let mut server = mantle::lsp::LspServer::new(mantle::layout::BoardProfile::riscv64_qemu_virt());
+    let uri = "file:///signed_enum.mantle";
+    let lsp_src = "enum ErrorCode: i32 {\n    Ok = 0,\n    InvalidOp = -1,\n    InvalidArg = -2,\n}\nfn f() {\n    let e = ErrorCode::\n}\n";
+    let open = mantle::lsp::JsonVal::Obj(vec![
+        ("jsonrpc".into(), mantle::lsp::JsonVal::Str("2.0".into())),
+        (
+            "method".into(),
+            mantle::lsp::JsonVal::Str("textDocument/didOpen".into()),
+        ),
+        (
+            "params".into(),
+            mantle::lsp::JsonVal::Obj(vec![(
+                "textDocument".into(),
+                mantle::lsp::JsonVal::Obj(vec![
+                    ("uri".into(), mantle::lsp::JsonVal::Str(uri.into())),
+                    ("text".into(), mantle::lsp::JsonVal::Str(lsp_src.into())),
+                ]),
+            )]),
+        ),
+    ]);
+    let _ = server.handle_message(&open);
+    let comp_req = mantle::lsp::JsonVal::Obj(vec![
+        ("jsonrpc".into(), mantle::lsp::JsonVal::Str("2.0".into())),
+        ("id".into(), mantle::lsp::JsonVal::Num(1)),
+        (
+            "method".into(),
+            mantle::lsp::JsonVal::Str("textDocument/completion".into()),
+        ),
+        (
+            "params".into(),
+            mantle::lsp::JsonVal::Obj(vec![
+                (
+                    "textDocument".into(),
+                    mantle::lsp::JsonVal::Obj(vec![(
+                        "uri".into(),
+                        mantle::lsp::JsonVal::Str(uri.into()),
+                    )]),
+                ),
+                (
+                    "position".into(),
+                    mantle::lsp::JsonVal::Obj(vec![
+                        ("line".into(), mantle::lsp::JsonVal::Num(6)),
+                        ("character".into(), mantle::lsp::JsonVal::Num(23)),
+                    ]),
+                ),
+            ]),
+        ),
+    ]);
+    let (resps, _) = server.handle_message(&comp_req);
+    let comp_str = resps[0].serialize();
+    assert!(
+        comp_str.contains("InvalidOp")
+            && comp_str.contains("= -1")
+            && comp_str.contains("InvalidArg")
+            && comp_str.contains("= -2"),
+        "expected negative discriminant details in LSP completion: {comp_str}"
+    );
+}
+
+#[test]
+fn const_ident_match_patterns_cross_module_ranges_and_errors() {
+    let dir = std::env::temp_dir().join(format!("mantle_const_match_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let abi_src = r#"pub const OP_MEM_ALLOC: u16 = 0x0100;
+pub const OP_RANGE_LO: u16 = 0x0200;
+pub const OP_RANGE_HI: u16 = 0x020F;
+const PRIVATE_OP: u16 = 0x0300;
+
+pub enum AbiMode: u8 {
+    Slow = 0,
+    Fast = 1,
+}
+"#;
+    std::fs::write(dir.join("abi.mantle"), abi_src).unwrap();
+
+    // 1. Positive: bare consts, cross-module ns.CONST, mixed ranges, signed negative const ranges,
+    //    exhaustive const ranges on u8, partial overlap, generic const param, and enum patterns.
+    let ok_src = r#"import abi from "abi.mantle";
+
+pub const OP_NOP: u16 = 0x0000;
+const OP_MIN: u16 = 0x0010;
+const OP_MAX: u16 = OP_MIN + 7;
+const ERR_LO: i32 = -10;
+const ERR_HI: i32 = -1;
+const BYTE_LO: u8 = 0;
+const BYTE_MID: u8 = 127;
+const BYTE_HI: u8 = 255;
+
+fn match_generic<const K: usize>(x: usize) -> u8 {
+    return match x {
+        K => 1,
+        _ => 0,
+    };
+}
+
+fn dispatch(op: u16, err: i32, b: u8, mode: abi.AbiMode) -> i32 {
+    let a: i32 = match op {
+        OP_NOP => 0,
+        abi.OP_MEM_ALLOC => 1,
+        OP_MIN..=OP_MAX => 2,
+        0x0020..=0x0025 | abi.OP_RANGE_LO..=abi.OP_RANGE_HI => 3,
+        0x0001..=OP_MIN => 4,
+        _ => -1,
+    };
+    let e: i32 = match err {
+        ERR_LO..=ERR_HI => -1,
+        0 => 0,
+        1..=10 => 1,
+        _ => 2,
+    };
+    let c: i32 = match b {
+        BYTE_LO..=BYTE_MID => 10,
+        128..=BYTE_HI => 20,
+    };
+    let m: i32 = match mode {
+        abi.AbiMode::Slow => 1,
+        abi.AbiMode::Fast => 2,
+    };
+    return a + e + c + m + (match_generic::<7>(7) as i32);
+}
+"#;
+    let ok_path = dir.join("ok.mantle");
+    std::fs::write(&ok_path, ok_src).unwrap();
+    let board = mantle::layout::BoardProfile::riscv64_qemu_virt();
+    mantle::driver::check_file(&ok_path, &board).expect("valid const match patterns should pass");
+
+    // 2. Formatter round-trip on const match patterns & ranges
+    let formatted = mantle::fmt::format_source(ok_src).expect("format const match source");
+    assert_eq!(
+        formatted, ok_src,
+        "const match source should format cleanly"
+    );
+    assert_eq!(
+        mantle::fmt::format_source(&formatted).unwrap(),
+        formatted,
+        "formatter idempotency failed"
+    );
+
+    // 3. Cross-module visibility error (E0085) & unknown cross-module const (E0060) & unknown ns (E0081)
+    let cross_bad_cases = [
+        (
+            "import abi from \"abi.mantle\";\nfn f(op: u16) -> u8 { return match op { abi.PRIVATE_OP => 1, _ => 0 }; }\n",
+            "E0085",
+        ),
+        (
+            "import abi from \"abi.mantle\";\nfn f(op: u16) -> u8 { return match op { abi.MISSING => 1, _ => 0 }; }\n",
+            "E0060",
+        ),
+        (
+            "fn f(op: u16) -> u8 { return match op { ghost.OP_NOP => 1, _ => 0 }; }\n",
+            "E0081",
+        ),
+        (
+            "import abi from \"abi.mantle\";\nfn f(op: u16) -> u8 { return match op { 0..=abi.PRIVATE_OP => 1, _ => 0 }; }\n",
+            "E0085",
+        ),
+    ];
+    for (i, (src, code)) in cross_bad_cases.iter().enumerate() {
+        let p = dir.join(format!("cross_bad_{i}.mantle"));
+        std::fs::write(&p, src).unwrap();
+        let err = mantle::driver::check_file(&p, &board)
+            .expect_err(&format!("case {i} should fail with {code}"));
+        assert!(err.contains(code), "case {i} expected {code}, got:\n{err}");
+    }
+
+    // 4. Local negative diagnostics: non-const identifiers, non-integer consts, out-of-range,
+    //    duplicates/overlaps, inverted ranges, and mismatched scrutinee types
+    check_err_code(
+        "fn f(x: u32) -> u8 { let y: u32 = 1; return match x { y => 1, _ => 0 }; }",
+        "E0093",
+    );
+    check_err_code(
+        "static S: u32 = 1;\nfn f(x: u32) -> u8 { return match x { S => 1, _ => 0 }; }",
+        "E0093",
+    );
+    check_err_code(
+        "mmio Uart @ 0x1000_0000 { r: ro u32 @ 0x0 }\nfn f(x: u32) -> u8 { return match x { Uart => 1, _ => 0 }; }",
+        "E0093",
+    );
+    check_err_code(
+        "mmio Uart { r: ro u32 @ 0x0 }\nconst U0: Uart = Uart @ 0x1000_0000;\nfn f(x: u64) -> u8 { return match x { U0 => 1, _ => 0 }; }",
+        "E0093",
+    );
+    check_err_code(
+        "struct Foo { a: u8 }\nfn f(x: u32) -> u8 { return match x { Foo => 1, _ => 0 }; }",
+        "E0093",
+    );
+    check_err_code(
+        "enum Mode: u8 { A }\nfn f(x: u8) -> u8 { return match x { Mode => 1, _ => 0 }; }",
+        "E0093",
+    );
+    check_err_code(
+        "fn helper() -> u8 { return 1; }\nfn f(x: u8) -> u8 { return match x { helper => 1, _ => 0 }; }",
+        "E0093",
+    );
+    check_err_code(
+        "fn f(x: u8) -> u8 { return match x { NO_SUCH_CONST => 1, _ => 0 }; }",
+        "E0060",
+    );
+    // Out-of-range const against scrutinee type
+    check_err_code(
+        "const BIG: u16 = 300;\nfn f(x: u8) -> u8 { return match x { BIG => 1, _ => 0 }; }",
+        "E0041",
+    );
+    check_err_code(
+        "const NEG: i8 = -1;\nfn f(x: u16) -> u8 { return match x { NEG => 1, _ => 0 }; }",
+        "E0041",
+    );
+    check_err_code(
+        "const BIG: u16 = 300;\nfn f(x: u8) -> u8 { return match x { 0..=BIG => 1, _ => 0 }; }",
+        "E0041",
+    );
+    // Duplicate / unreachable / overlap const arms
+    check_err_code(
+        "const A: u16 = 5;\nconst B: u16 = 5;\nfn f(x: u16) -> u8 { return match x { A => 1, B => 2, _ => 0 }; }",
+        "E0092",
+    );
+    check_err_code(
+        "const LO: u16 = 10;\nconst HI: u16 = 20;\nconst MID: u16 = 15;\nfn f(x: u16) -> u8 { return match x { LO..=HI => 1, MID => 2, _ => 0 }; }",
+        "E0092",
+    );
+    check_err_code(
+        "const LO: u8 = 0;\nconst HI: u8 = 255;\nfn f(x: u8) -> u8 { return match x { LO..=HI => 1, _ => 2 }; }",
+        "E0092",
+    );
+    // Inverted range with consts
+    check_err_code(
+        "const LO: u16 = 20;\nconst HI: u16 = 10;\nfn f(x: u16) -> u8 { return match x { LO..=HI => 1, _ => 0 }; }",
+        "E0093",
+    );
+    // Const pattern against non-integer scrutinee
+    check_err_code(
+        "const ONE: u8 = 1;\nfn f(b: bool) -> u8 { return match b { ONE => 1, _ => 0 }; }",
+        "E0093",
+    );
+
+    // 5. LSP hover, goto-definition, and semantic tokens on const inside match arm
+    let mut server = mantle::lsp::LspServer::new(mantle::layout::BoardProfile::riscv64_qemu_virt());
+    let uri = "file:///const_match.mantle";
+    let lsp_src = "const OP_NOP: u16 = 0;\nfn f(op: u16) -> u8 {\n    return match op {\n        OP_NOP => 1,\n        _ => 0,\n    };\n}\n";
+    let open = mantle::lsp::JsonVal::Obj(vec![
+        ("jsonrpc".into(), mantle::lsp::JsonVal::Str("2.0".into())),
+        (
+            "method".into(),
+            mantle::lsp::JsonVal::Str("textDocument/didOpen".into()),
+        ),
+        (
+            "params".into(),
+            mantle::lsp::JsonVal::Obj(vec![(
+                "textDocument".into(),
+                mantle::lsp::JsonVal::Obj(vec![
+                    ("uri".into(), mantle::lsp::JsonVal::Str(uri.into())),
+                    ("text".into(), mantle::lsp::JsonVal::Str(lsp_src.into())),
+                ]),
+            )]),
+        ),
+    ]);
+    let _ = server.handle_message(&open);
+
+    // Hover on `OP_NOP` at line 3, char 10
+    let hover_req = mantle::lsp::JsonVal::Obj(vec![
+        ("jsonrpc".into(), mantle::lsp::JsonVal::Str("2.0".into())),
+        ("id".into(), mantle::lsp::JsonVal::Num(1)),
+        (
+            "method".into(),
+            mantle::lsp::JsonVal::Str("textDocument/hover".into()),
+        ),
+        (
+            "params".into(),
+            mantle::lsp::JsonVal::Obj(vec![
+                (
+                    "textDocument".into(),
+                    mantle::lsp::JsonVal::Obj(vec![(
+                        "uri".into(),
+                        mantle::lsp::JsonVal::Str(uri.into()),
+                    )]),
+                ),
+                (
+                    "position".into(),
+                    mantle::lsp::JsonVal::Obj(vec![
+                        ("line".into(), mantle::lsp::JsonVal::Num(3)),
+                        ("character".into(), mantle::lsp::JsonVal::Num(10)),
+                    ]),
+                ),
+            ]),
+        ),
+    ]);
+    let (hres, _) = server.handle_message(&hover_req);
+    assert!(
+        hres[0].serialize().contains("const OP_NOP"),
+        "expected const hover in match arm: {}",
+        hres[0].serialize()
+    );
+
+    // Goto-definition on `OP_NOP` at line 3, char 10 -> line 0
+    let def_req = mantle::lsp::JsonVal::Obj(vec![
+        ("jsonrpc".into(), mantle::lsp::JsonVal::Str("2.0".into())),
+        ("id".into(), mantle::lsp::JsonVal::Num(2)),
+        (
+            "method".into(),
+            mantle::lsp::JsonVal::Str("textDocument/definition".into()),
+        ),
+        (
+            "params".into(),
+            mantle::lsp::JsonVal::Obj(vec![
+                (
+                    "textDocument".into(),
+                    mantle::lsp::JsonVal::Obj(vec![(
+                        "uri".into(),
+                        mantle::lsp::JsonVal::Str(uri.into()),
+                    )]),
+                ),
+                (
+                    "position".into(),
+                    mantle::lsp::JsonVal::Obj(vec![
+                        ("line".into(), mantle::lsp::JsonVal::Num(3)),
+                        ("character".into(), mantle::lsp::JsonVal::Num(10)),
+                    ]),
+                ),
+            ]),
+        ),
+    ]);
+    let (dres, _) = server.handle_message(&def_req);
+    assert!(
+        dres[0].serialize().contains("\"line\":0"),
+        "expected goto-def on match pattern const to jump to line 0: {}",
+        dres[0].serialize()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

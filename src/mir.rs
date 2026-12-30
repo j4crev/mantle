@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::ast::*;
 use crate::diag::Span;
@@ -3111,6 +3111,7 @@ impl<'a> FnBuilder<'a> {
         let merge_bb = self.new_block();
 
         let mut switch_targets: Vec<(u128, BlockId)> = Vec::new();
+        let mut seen_switch_vals: HashSet<u128> = HashSet::new();
         let mut large_ranges: Vec<(i128, i128, bool, BlockId)> = Vec::new();
         let mut wildcard_bb: Option<BlockId> = None;
 
@@ -3124,7 +3125,9 @@ impl<'a> FnBuilder<'a> {
                         }
                     }
                     ResolvedPattern::Value(v) => {
-                        switch_targets.push((*v, target_bb));
+                        if seen_switch_vals.insert(*v) {
+                            switch_targets.push((*v, target_bb));
+                        }
                     }
                     ResolvedPattern::Range { lo, hi, signed } => {
                         let span_len = (*hi - *lo) + 1;
@@ -3136,7 +3139,10 @@ impl<'a> FnBuilder<'a> {
                                 (1u128 << bits) - 1
                             };
                             for v in *lo..=*hi {
-                                switch_targets.push(((v as u128) & mask, target_bb));
+                                let raw = (v as u128) & mask;
+                                if seen_switch_vals.insert(raw) {
+                                    switch_targets.push((raw, target_bb));
+                                }
                             }
                         } else {
                             large_ranges.push((*lo, *hi, *signed, target_bb));
