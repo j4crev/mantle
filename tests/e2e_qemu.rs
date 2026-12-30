@@ -5588,3 +5588,187 @@ fn e2e_two_stage_bootloader_example_live_virtio_disk_and_tests() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_signed_enum_discriminants_and_const_match_dispatch() {
+    let dir = temp_build_dir("signed_enum_const_match_e2e");
+    fs::write(
+        dir.join("abi.mantle"),
+        r#"pub const OP_MEM_ALLOC: u16 = 0x0100;
+pub const OP_MEM_FREE: u16 = 0x0101;
+pub const OP_IO_LO: u16 = 0x0200;
+pub const OP_IO_HI: u16 = 0x023F;
+
+pub enum ErrorCode: i32 {
+    Ok = 0,
+    InvalidOp = -1,
+    InvalidArg = -2,
+    Fault = -128,
+}
+"#,
+    )
+    .unwrap();
+
+    let src = dir.join("main_test.mantle");
+    fs::write(
+        &src,
+        r#"import abi from "abi.mantle";
+
+pub const OP_NOP: u16 = 0x0000;
+const OP_MIN: u16 = 0x0010;
+const OP_MAX: u16 = 0x0014;
+const ERR_RANGE_LO: i32 = -50;
+const ERR_RANGE_HI: i32 = -10;
+
+enum SmallErr: i8 {
+    Min = -128,
+    AfterMin,
+    NegOne = -1,
+    Zero,
+    Max = 127,
+}
+
+enum BigErr: i64 {
+    Min = -9223372036854775808,
+    AfterMin,
+    NegOne = -1,
+    Ok = 0,
+}
+
+static STATIC_ERR: abi.ErrorCode = abi.ErrorCode::InvalidArg;
+
+fn widen_err(e: abi.ErrorCode) -> i64 {
+    return e as i64;
+}
+
+fn widen_small(s: SmallErr) -> i64 {
+    return s as i64;
+}
+
+fn classify_err(e: abi.ErrorCode) -> i32 {
+    return match e {
+        abi.ErrorCode::Ok => 100,
+        abi.ErrorCode::InvalidOp => -10,
+        abi.ErrorCode::InvalidArg => -20,
+        abi.ErrorCode::Fault => -30,
+    };
+}
+
+fn classify_err_wild(e: abi.ErrorCode) -> i32 {
+    return match e {
+        abi.ErrorCode::Ok => 0,
+        abi.ErrorCode::InvalidOp => 1,
+        _ => 9,
+    };
+}
+
+fn dispatch_op(op: u16) -> i32 {
+    return match op {
+        OP_NOP => 0,
+        abi.OP_MEM_ALLOC => 1,
+        abi.OP_MEM_FREE => 2,
+        OP_MIN..=OP_MAX => 3,
+        0x0001..=OP_MIN => 4,
+        abi.OP_IO_LO..=abi.OP_IO_HI => 5,
+        _ => -1,
+    };
+}
+
+fn classify_signed(code: i32) -> i32 {
+    return match code {
+        ERR_RANGE_LO..=ERR_RANGE_HI => -100,
+        -9..=-1 => -10,
+        0 => 0,
+        _ => 1,
+    };
+}
+
+@test
+fn test_signed_enum_casts_comparisons_and_match() {
+    // Sign-extension from i32 -> i64 and i8 -> i32/i64
+    assert_eq(abi.ErrorCode::Ok as i32, 0);
+    assert_eq(abi.ErrorCode::InvalidOp as i32, -1);
+    assert_eq(abi.ErrorCode::InvalidArg as i32, -2);
+    assert_eq(abi.ErrorCode::Fault as i32, -128);
+    assert_eq(widen_err(abi.ErrorCode::InvalidOp), -1);
+    assert_eq(widen_err(abi.ErrorCode::InvalidArg), -2);
+    assert_eq(widen_err(abi.ErrorCode::Fault), -128);
+
+    assert_eq(SmallErr::Min as i32, -128);
+    assert_eq(SmallErr::AfterMin as i32, -127);
+    assert_eq(SmallErr::NegOne as i32, -1);
+    assert_eq(SmallErr::Zero as i32, 0);
+    assert_eq(SmallErr::Max as i32, 127);
+    assert_eq(widen_small(SmallErr::Min), -128);
+    assert_eq(widen_small(SmallErr::NegOne), -1);
+
+    // i64::MIN and auto-increment from i64::MIN
+    assert_eq(BigErr::Min as i64, -9223372036854775808);
+    assert_eq(BigErr::AfterMin as i64, -9223372036854775807);
+    assert_eq(BigErr::NegOne as i64, -1);
+    assert_eq(BigErr::Ok as i64, 0);
+
+    // Equality/inequality and static init
+    assert(STATIC_ERR == abi.ErrorCode::InvalidArg);
+    assert(STATIC_ERR != abi.ErrorCode::Ok);
+    assert(STATIC_ERR != abi.ErrorCode::InvalidOp);
+
+    // Match dispatch (exhaustive and wildcard)
+    assert_eq(classify_err(abi.ErrorCode::Ok), 100);
+    assert_eq(classify_err(abi.ErrorCode::InvalidOp), -10);
+    assert_eq(classify_err(abi.ErrorCode::InvalidArg), -20);
+    assert_eq(classify_err(abi.ErrorCode::Fault), -30);
+    assert_eq(classify_err_wild(abi.ErrorCode::Ok), 0);
+    assert_eq(classify_err_wild(abi.ErrorCode::InvalidOp), 1);
+    assert_eq(classify_err_wild(abi.ErrorCode::Fault), 9);
+
+    let big_res: i32 = match BigErr::Min {
+        BigErr::Min => -77,
+        BigErr::AfterMin => -76,
+        _ => 0,
+    };
+    assert_eq(big_res, -77);
+}
+
+@test
+fn test_const_match_dispatch_and_ranges() {
+    assert_eq(dispatch_op(0x0000), 0);
+    assert_eq(dispatch_op(0x0100), 1);
+    assert_eq(dispatch_op(0x0101), 2);
+    // OP_MIN (0x10) hits `OP_MIN..=OP_MAX` (earlier arm), while 0x0005 hits `0x0001..=OP_MIN`
+    assert_eq(dispatch_op(0x0010), 3);
+    assert_eq(dispatch_op(0x0014), 3);
+    assert_eq(dispatch_op(0x0001), 4);
+    assert_eq(dispatch_op(0x000F), 4);
+    // Large cross-module const range (64 values -> range check chain)
+    assert_eq(dispatch_op(0x0200), 5);
+    assert_eq(dispatch_op(0x0220), 5);
+    assert_eq(dispatch_op(0x023F), 5);
+    assert_eq(dispatch_op(0x0240), -1);
+
+    // Signed negative const ranges (both large and small)
+    assert_eq(classify_signed(-50), -100);
+    assert_eq(classify_signed(-25), -100);
+    assert_eq(classify_signed(-10), -100);
+    assert_eq(classify_signed(-9), -10);
+    assert_eq(classify_signed(-1), -10);
+    assert_eq(classify_signed(0), 0);
+    assert_eq(classify_signed(-51), 1);
+    assert_eq(classify_signed(42), 1);
+}
+"#,
+    )
+    .unwrap();
+
+    let opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("build"),
+        ..CompileOptions::default()
+    };
+    let report = mantle::driver::test_file(&src, &opts)
+        .expect("signed enum & const match QEMU tests failed");
+    assert_eq!(report.passed, 2, "stdout:\n{}", report.raw_stdout);
+    assert_eq!(report.failed, 0, "stdout:\n{}", report.raw_stdout);
+    let _ = fs::remove_dir_all(&dir);
+}

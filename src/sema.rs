@@ -467,7 +467,7 @@ pub struct ResolvedEnum {
     pub is_tagged: bool,
     pub payload_size: u64,
     pub payload_align: u64,
-    pub variants: HashMap<SymbolId, u128>,
+    pub variants: HashMap<SymbolId, i128>,
     pub variant_payloads: HashMap<SymbolId, Ty>,
 }
 
@@ -2722,9 +2722,12 @@ impl<'a> Checker<'a> {
             Ty::U8
         };
 
+        let (min_v, max_v) =
+            ty_int_bounds(&backing_ty, self.ptr_bits).unwrap_or((0, u8::MAX as i128));
         let mut variants = HashMap::new();
+        let mut seen_values: HashMap<i128, SymbolId> = HashMap::new();
         let mut variant_payloads = HashMap::new();
-        let mut next_val: u128 = 0;
+        let mut next_val: Option<i128> = Some(0);
         for v in &e.variants {
             if variants.contains_key(&v.name) {
                 self.diags.error(
@@ -2738,8 +2741,38 @@ impl<'a> Checker<'a> {
                 );
                 continue;
             }
-            let val = v.value.unwrap_or(next_val);
-            if !self.int_fits(val, &backing_ty) {
+            let Some(val) = v.value.or(next_val) else {
+                self.diags.error(
+                    "E0041",
+                    v.span,
+                    format!(
+                        "enum variant '{}::{}' discriminant overflows '{}'",
+                        self.interner.resolve(e.name),
+                        self.interner.resolve(v.name),
+                        backing_ty.display()
+                    ),
+                );
+                continue;
+            };
+            let in_range = if val < 0 && !backing_ty.is_signed() {
+                let msg = if e.backing_ty.is_none() {
+                    format!(
+                        "negative discriminant {val} on enum variant '{}::{}' requires an explicit signed backing type (default backing type is '{}')",
+                        self.interner.resolve(e.name),
+                        self.interner.resolve(v.name),
+                        backing_ty.display()
+                    )
+                } else {
+                    format!(
+                        "negative discriminant {val} on enum variant '{}::{}' is not allowed for unsigned backing type '{}'",
+                        self.interner.resolve(e.name),
+                        self.interner.resolve(v.name),
+                        backing_ty.display()
+                    )
+                };
+                self.diags.error("E0041", v.span, msg);
+                false
+            } else if val < min_v || val > max_v {
                 self.diags.error(
                     "E0041",
                     v.span,
@@ -2750,13 +2783,33 @@ impl<'a> Checker<'a> {
                         backing_ty.display()
                     ),
                 );
+                false
+            } else {
+                true
+            };
+            if in_range {
+                if let Some(&prev_sym) = seen_values.get(&val) {
+                    self.diags.error(
+                        "E0036",
+                        v.span,
+                        format!(
+                            "duplicate discriminant {val} for variant '{}::{}' (already assigned to '{}::{}')",
+                            self.interner.resolve(e.name),
+                            self.interner.resolve(v.name),
+                            self.interner.resolve(e.name),
+                            self.interner.resolve(prev_sym)
+                        ),
+                    );
+                } else {
+                    seen_values.insert(val, v.name);
+                }
             }
             if let Some(p_ty_id) = v.payload {
                 let pty = self.resolve_type(p_ty_id);
                 variant_payloads.insert(v.name, pty);
             }
             variants.insert(v.name, val);
-            next_val = val.saturating_add(1);
+            next_val = val.checked_add(1);
         }
         self.enums[idx].backing_ty = backing_ty;
         self.enums[idx].is_tagged = is_tagged;
@@ -4235,7 +4288,8 @@ impl<'a> Checker<'a> {
                         );
                         return None;
                     };
-                    Some(ConstValue::Int(val, Ty::Enum(found_idx)))
+                    let raw = i128_to_raw_bits(val, &en.backing_ty, self.ptr_bits);
+                    Some(ConstValue::Int(raw, Ty::Enum(found_idx)))
                 } else {
                     self.diags.error(
                         "E0042",
@@ -6934,7 +6988,8 @@ impl<'a> Checker<'a> {
         // Helper closure-style check for tagged enum variant constructor `Enum::Variant(payload)`
         let resolve_enum_variant_ctor = |this: &mut Self, enum_idx: usize| -> Option<Ty> {
             let ename = this.enums[enum_idx].name;
-            let &tag = this.enums[enum_idx].variants.get(&member)?;
+            let &val = this.enums[enum_idx].variants.get(&member)?;
+            let tag = i128_to_raw_bits(val, &this.enums[enum_idx].backing_ty, this.ptr_bits);
             let Some(payload_ty) = this.enums[enum_idx].variant_payloads.get(&member).cloned()
             else {
                 this.diags.error(
@@ -11128,8 +11183,8 @@ impl<'a> Checker<'a> {
                     return Ty::Error;
                 }
                 // Identify Result(Ok/Err) vs Option(Some/None) by variant names
-                let mut ok_var: Option<(u128, Ty)> = None;
-                let mut err_var: Option<(u128, Option<Ty>, bool)> = None; // (tag, payload, is_result)
+                let mut ok_var: Option<(i128, Ty)> = None;
+                let mut err_var: Option<(i128, Option<Ty>, bool)> = None; // (tag, payload, is_result)
                 for (&vsym, &vtag) in &src_en.variants {
                     match self.interner.resolve(vsym) {
                         "Ok" => {
@@ -11153,7 +11208,7 @@ impl<'a> Checker<'a> {
                         _ => {}
                     }
                 }
-                let (Some((ok_tag, ok_ty)), Some((_, err_payload_ty, is_result))) =
+                let (Some((ok_val, ok_ty)), Some((_, err_payload_ty, is_result))) =
                     (ok_var, err_var)
                 else {
                     self.diags.error(
@@ -11166,6 +11221,7 @@ impl<'a> Checker<'a> {
                     );
                     return Ty::Error;
                 };
+                let ok_tag = i128_to_raw_bits(ok_val, &src_en.backing_ty, self.ptr_bits);
                 let Ty::Enum(ret_eidx) = self.current_ret_ty.clone() else {
                     self.diags.error(
                         "E0079",
@@ -11186,7 +11242,7 @@ impl<'a> Checker<'a> {
                         None
                     }
                 });
-                let Some((ret_err_tag, ret_err_payload)) = ret_err_match else {
+                let Some((ret_err_val, ret_err_payload)) = ret_err_match else {
                     self.diags.error(
                         "E0079",
                         span,
@@ -11197,6 +11253,7 @@ impl<'a> Checker<'a> {
                     );
                     return Ty::Error;
                 };
+                let ret_err_tag = i128_to_raw_bits(ret_err_val, &ret_en.backing_ty, self.ptr_bits);
                 if ret_err_payload != err_payload_ty {
                     self.diags.error(
                         "E0079",
@@ -11331,9 +11388,10 @@ impl<'a> Checker<'a> {
                     );
                     return Ty::Error;
                 }
+                let raw = i128_to_raw_bits(val, &en.backing_ty, self.ptr_bits);
                 self.expr_res[id.0 as usize] = ExprResolution::EnumVariant {
                     enum_idx,
-                    value: val,
+                    value: raw,
                 };
                 Ty::Enum(enum_idx)
             }
@@ -12724,7 +12782,7 @@ impl<'a> Checker<'a> {
 
         let mut resolved_arms = Vec::with_capacity(arms.len());
         let mut seen_wildcard = false;
-        let mut covered_enum: HashSet<u128> = HashSet::new();
+        let mut covered_enum: HashSet<i128> = HashSet::new();
         let mut covered_bool = [false, false];
         let mut covered_intervals: Vec<(i128, i128)> = Vec::new();
 
@@ -12738,6 +12796,7 @@ impl<'a> Checker<'a> {
                     Pattern::Wildcard(s)
                     | Pattern::IntLit(_, s)
                     | Pattern::BoolLit(_, s)
+                    | Pattern::Const { span: s, .. }
                     | Pattern::EnumVariant { span: s, .. }
                     | Pattern::Range { span: s, .. } => *s,
                 };
@@ -12933,7 +12992,70 @@ impl<'a> Checker<'a> {
                                 ),
                             );
                         }
-                        r_pats.push(ResolvedPattern::Value(val));
+                        r_pats.push(ResolvedPattern::Value(i128_to_raw_bits(
+                            val,
+                            &en.backing_ty,
+                            self.ptr_bits,
+                        )));
+                    }
+                    Pattern::Const {
+                        ns,
+                        name,
+                        name_span,
+                        ..
+                    } => {
+                        let Some((min_v, max_v)) = int_bounds else {
+                            if scrut_ty != Ty::Error {
+                                let scrut_disp = match scrut_ty {
+                                    Ty::Enum(idx) => {
+                                        self.interner.resolve(self.enums[idx].name).to_owned()
+                                    }
+                                    _ => scrut_ty.display(),
+                                };
+                                self.diags.error(
+                                    "E0093",
+                                    pspan,
+                                    format!(
+                                        "integer constant pattern does not match scrutinee type '{scrut_disp}'"
+                                    ),
+                                );
+                            }
+                            continue;
+                        };
+                        let Some(val_i128) =
+                            self.resolve_pattern_const(*ns, *name, *name_span, pspan)
+                        else {
+                            continue;
+                        };
+                        if val_i128 < min_v || val_i128 > max_v {
+                            self.diags.error(
+                                "E0041",
+                                pspan,
+                                format!(
+                                    "pattern constant '{}' value {val_i128} does not fit in type '{}'",
+                                    self.interner.resolve(*name),
+                                    scrut_ty.display()
+                                ),
+                            );
+                            continue;
+                        }
+                        if intervals_cover(&covered_intervals, val_i128, val_i128) && !seen_wildcard
+                        {
+                            self.diags.error(
+                                "E0092",
+                                pspan,
+                                format!(
+                                    "unreachable/duplicate match pattern '{}' (= {val_i128})",
+                                    self.interner.resolve(*name)
+                                ),
+                            );
+                        }
+                        insert_interval(&mut covered_intervals, val_i128, val_i128);
+                        r_pats.push(ResolvedPattern::Value(i128_to_raw_bits(
+                            val_i128,
+                            &scrut_ty,
+                            self.ptr_bits,
+                        )));
                     }
                     Pattern::IntLit(pi, _) => {
                         let Some((min_v, max_v)) = int_bounds else {
@@ -12989,23 +13111,14 @@ impl<'a> Checker<'a> {
                             }
                             continue;
                         };
-                        let Some(lo_i) = pat_int_to_i128(*lo, min_v, max_v) else {
-                            self.diags.error(
-                                "E0041",
-                                pspan,
-                                format!(
-                                    "range start does not fit in type '{}'",
-                                    scrut_ty.display()
-                                ),
-                            );
+                        let Some(lo_i) =
+                            self.resolve_range_bound(lo, min_v, max_v, &scrut_ty, "start")
+                        else {
                             continue;
                         };
-                        let Some(hi_i) = pat_int_to_i128(*hi, min_v, max_v) else {
-                            self.diags.error(
-                                "E0041",
-                                pspan,
-                                format!("range end does not fit in type '{}'", scrut_ty.display()),
-                            );
+                        let Some(hi_i) =
+                            self.resolve_range_bound(hi, min_v, max_v, &scrut_ty, "end")
+                        else {
                             continue;
                         };
                         if lo_i > hi_i {
@@ -13104,6 +13217,189 @@ impl<'a> Checker<'a> {
         ResolvedMatch {
             scrutinee_ty: scrut_ty,
             arms: resolved_arms,
+        }
+    }
+
+    fn resolve_pattern_const(
+        &mut self,
+        ns: Option<(SymbolId, Span)>,
+        name: SymbolId,
+        name_span: Span,
+        full_span: Span,
+    ) -> Option<i128> {
+        let target_mod = match ns {
+            Some((ns_sym, ns_span)) => match self.resolve_ns_alias(ns_sym) {
+                Some(m) => Some(m),
+                None => {
+                    self.diags.error(
+                        "E0081",
+                        ns_span,
+                        format!(
+                            "unknown import namespace '{}'",
+                            self.interner.resolve(ns_sym)
+                        ),
+                    );
+                    return None;
+                }
+            },
+            None => None,
+        };
+        if target_mod.is_none()
+            && let Some(&v) = self.active_const_params.get(&name)
+        {
+            return Some(v as i128);
+        }
+        if let Some((cty, cval)) = self.lookup_const_checked(target_mod, name, name_span) {
+            if !cty.is_int() || cty == Ty::IntLit {
+                self.diags.error(
+                    "E0093",
+                    full_span,
+                    format!(
+                        "match pattern constant '{}' has non-integer type '{}'",
+                        self.interner.resolve(name),
+                        cty.display()
+                    ),
+                );
+                return None;
+            }
+            let val_i128 = if cty.is_signed() {
+                let bits = cty.int_bits_for(self.ptr_bits).unwrap_or(64);
+                raw_bits_to_i128(cval, bits)
+            } else {
+                cval as i128
+            };
+            return Some(val_i128);
+        }
+
+        let mods = self.candidate_mods(target_mod);
+        if mods
+            .iter()
+            .any(|m| self.const_decls_by_mod.contains_key(&(*m, name)))
+        {
+            // Const exists but failed evaluation earlier; avoid cascading errors.
+            return None;
+        }
+        let ident = self.interner.resolve(name);
+        if target_mod.is_none() && self.lookup_var(name).is_some() {
+            self.diags.error(
+                "E0093",
+                full_span,
+                format!(
+                    "match pattern '{ident}' refers to a local variable; only compile-time integer 'const' identifiers are allowed in match patterns"
+                ),
+            );
+        } else if mods
+            .iter()
+            .any(|m| self.static_by_mod.contains_key(&(*m, name)))
+        {
+            self.diags.error(
+                "E0093",
+                full_span,
+                format!("match pattern '{ident}' refers to a 'static', not a compile-time integer 'const'"),
+            );
+        } else if mods
+            .iter()
+            .any(|m| self.extern_symbol_by_mod.contains_key(&(*m, name)))
+        {
+            self.diags.error(
+                "E0093",
+                full_span,
+                format!(
+                    "match pattern '{ident}' refers to an 'extern symbol', not a compile-time integer 'const'"
+                ),
+            );
+        } else if mods
+            .iter()
+            .any(|m| self.mmio_by_mod.contains_key(&(*m, name)))
+        {
+            self.diags.error(
+                "E0093",
+                full_span,
+                format!("match pattern '{ident}' refers to an 'mmio' block, not a compile-time integer 'const'"),
+            );
+        } else if mods.iter().any(|m| {
+            self.struct_by_mod.contains_key(&(*m, name))
+                || self.generic_structs.contains_key(&(*m, name))
+        }) {
+            self.diags.error(
+                "E0093",
+                full_span,
+                format!("match pattern '{ident}' refers to a 'struct', not a compile-time integer 'const'"),
+            );
+        } else if mods.iter().any(|m| {
+            self.enum_by_mod.contains_key(&(*m, name))
+                || self.generic_enums.contains_key(&(*m, name))
+        }) {
+            self.diags.error(
+                "E0093",
+                full_span,
+                format!("match pattern '{ident}' refers to an 'enum' type (use '{ident}::Variant' to match a variant)"),
+            );
+        } else if mods.iter().any(|m| {
+            self.fn_by_mod.contains_key(&(*m, name)) || self.generic_fns.contains_key(&(*m, name))
+        }) {
+            self.diags.error(
+                "E0093",
+                full_span,
+                format!("match pattern '{ident}' refers to a function, not a compile-time integer 'const'"),
+            );
+        } else if target_mod.is_some() {
+            self.diags.error(
+                "E0060",
+                name_span,
+                format!("imported module has no constant '{ident}'"),
+            );
+        } else {
+            self.diags.error(
+                "E0060",
+                name_span,
+                format!("unknown constant '{ident}' in match pattern"),
+            );
+        }
+        None
+    }
+
+    fn resolve_range_bound(
+        &mut self,
+        bound: &RangeBound,
+        min_v: i128,
+        max_v: i128,
+        scrut_ty: &Ty,
+        side: &str,
+    ) -> Option<i128> {
+        match bound {
+            RangeBound::Int(pi, bspan) => {
+                let Some(v) = pat_int_to_i128(*pi, min_v, max_v) else {
+                    self.diags.error(
+                        "E0041",
+                        *bspan,
+                        format!("range {side} does not fit in type '{}'", scrut_ty.display()),
+                    );
+                    return None;
+                };
+                Some(v)
+            }
+            RangeBound::Const {
+                ns,
+                name,
+                name_span,
+                span,
+            } => {
+                let val_i128 = self.resolve_pattern_const(*ns, *name, *name_span, *span)?;
+                if val_i128 < min_v || val_i128 > max_v {
+                    self.diags.error(
+                        "E0041",
+                        *span,
+                        format!(
+                            "range {side} constant '{}' value {val_i128} does not fit in type '{}'",
+                            self.interner.resolve(*name),
+                            scrut_ty.display()
+                        ),
+                    );
+                    return None;
+                }
+                Some(val_i128)
+            }
         }
     }
 
