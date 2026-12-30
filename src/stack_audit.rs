@@ -487,7 +487,7 @@ fn compute_stack_usage(
         for bb in &f.blocks {
             for stmt in &bb.stmts {
                 match stmt {
-                    MirStmt::CallVoid { callee, .. } => {
+                    MirStmt::CallVoid { callee, .. } | MirStmt::CallSret { callee, .. } => {
                         if !callees.contains(callee) {
                             callees.push(callee.clone());
                         }

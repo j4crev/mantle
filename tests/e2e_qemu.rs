@@ -6220,3 +6220,385 @@ fn test_always_fails() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_large_aggregate_sret_nrvo_and_aliasing_in_qemu() {
+    let dir = temp_build_dir("e2e_large_agg_sret");
+    let src_path = dir.join("agg_sret.mantle");
+    let src = r#"
+struct Node {
+    kind: u8,
+    split_dir: u8,
+    flags: u16,
+    parent: i32,
+    left: i32,
+    right: i32,
+    window_id: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    ratio_num: u16,
+    ratio_den: u16,
+}
+
+impl Node {
+    fn empty() -> Node {
+        return Node {
+            kind: 1,
+            split_dir: 2,
+            flags: 3,
+            parent: -1,
+            left: -2,
+            right: -3,
+            window_id: 0,
+            x: 10,
+            y: 20,
+            w: 800,
+            h: 600,
+            ratio_num: 1,
+            ratio_den: 2,
+        };
+    }
+}
+
+struct Workspace {
+    nodes: [Node; 32],
+    root: i32,
+    focused: i32,
+    count: u32,
+    active: bool,
+}
+
+impl Workspace {
+    fn empty() -> Workspace {
+        return Workspace {
+            nodes: [Node::empty(); 32],
+            root: -1,
+            focused: -1,
+            count: 0,
+            active: false,
+        };
+    }
+}
+
+struct LayoutManager {
+    workspaces: [Workspace; 9],
+    current: u32,
+    next_win: u32,
+}
+
+impl LayoutManager {
+    fn new() -> LayoutManager {
+        return LayoutManager {
+            workspaces: [Workspace::empty(); 9],
+            current: 0,
+            next_win: 1,
+        };
+    }
+
+    fn new_nrvo(cur: u32, seed_win: u32) -> LayoutManager {
+        let mut lm = LayoutManager::new();
+        lm.current = cur;
+        lm.next_win = seed_win;
+        lm.workspaces[cur as usize].active = true;
+        lm.workspaces[cur as usize].nodes[17].window_id = seed_win + 100;
+        return lm;
+    }
+
+    fn with_bumped(&self) -> LayoutManager {
+        let mut out = LayoutManager::new();
+        out.current = (self.current + 1) % 9;
+        out.next_win = self.next_win + 10;
+        out.workspaces[out.current as usize].nodes[0].window_id =
+            self.workspaces[self.current as usize].nodes[17].window_id + 1;
+        return out;
+    }
+}
+
+struct BigPair {
+    vals: [u64; 8],
+    tag: u32,
+}
+
+impl BigPair {
+    fn make(base: u64, tag: u32) -> BigPair {
+        return BigPair {
+            vals: [base, base + 1, base + 2, base + 3, base + 4, base + 5, base + 6, base + 7],
+            tag: tag,
+        };
+    }
+
+    fn checksum(&self) -> u64 {
+        let mut s: u64 = self.tag as u64;
+        for i in 0..8 {
+            s += self.vals[i];
+        }
+        return s;
+    }
+}
+
+@packed
+struct PackedWrap {
+    pad: u8,
+    big: BigPair,
+}
+
+enum BigResult {
+    Ok(BigPair),
+    Err(u32),
+}
+
+fn try_big(ok: bool, seed: u64) -> BigResult {
+    if ok {
+        return BigResult::Ok(BigPair::make(seed, 5));
+    }
+    return BigResult::Err(99);
+}
+
+fn propagate_big(ok: bool, seed: u64) -> BigResult {
+    let bp = try_big(ok, seed)?;
+    return BigResult::Ok(BigPair::make(bp.vals[7], bp.tag + 1));
+}
+
+fn addr_taken_big(seed: u64) -> BigPair {
+    return BigPair::make(seed, 42);
+}
+
+@test
+fn test_large_nested_struct_sret_and_nrvo() {
+    let lm = LayoutManager::new();
+    assert_eq(lm.current, 0);
+    assert_eq(lm.next_win, 1);
+    assert_eq(lm.workspaces[0].root, -1);
+    assert_eq(lm.workspaces[4].nodes[17].w, 800);
+    assert_eq(lm.workspaces[4].nodes[17].h, 600);
+    assert_eq(lm.workspaces[8].nodes[31].parent, -1);
+    assert_eq(lm.workspaces[8].nodes[31].ratio_den, 2);
+
+    let mut nrvo = LayoutManager::new_nrvo(3, 50);
+    assert_eq(nrvo.current, 3);
+    assert_eq(nrvo.next_win, 50);
+    assert(nrvo.workspaces[3].active);
+    assert(!nrvo.workspaces[2].active);
+    assert_eq(nrvo.workspaces[3].nodes[17].window_id, 150);
+
+    // Self-aliasing reassignment (`nrvo = nrvo.with_bumped()`) must not corrupt `self` while constructing result.
+    nrvo = nrvo.with_bumped();
+    assert_eq(nrvo.current, 4);
+    assert_eq(nrvo.next_win, 60);
+    assert_eq(nrvo.workspaces[4].nodes[0].window_id, 151);
+}
+
+@test
+fn test_sret_if_match_try_packed_and_fn_ptr() {
+    let picked = if true { BigPair::make(10, 1) } else { BigPair::make(0, 0) };
+    assert_eq(picked.vals[0], 10);
+    assert_eq(picked.vals[7], 17);
+    assert_eq(picked.tag, 1);
+
+    let ok_res = propagate_big(true, 100);
+    let ok_sum: u64 = match ok_res {
+        BigResult::Ok(bp) => bp.checksum(),
+        BigResult::Err(_) => 0,
+    };
+    // bp.vals = [107..114], sum = 884, tag = 6 -> 890
+    assert_eq(ok_sum, 890);
+
+    let err_res = propagate_big(false, 100);
+    let err_code: u32 = match err_res {
+        BigResult::Ok(_) => 0,
+        BigResult::Err(c) => c,
+    };
+    assert_eq(err_code, 99);
+
+    let pw = PackedWrap { pad: 7, big: BigPair::make(20, 3) };
+    assert_eq(pw.pad, 7);
+    assert_eq(pw.big.vals[0], 20);
+    assert_eq(pw.big.vals[7], 27);
+    assert_eq(pw.big.tag, 3);
+
+    // Address-taken function returning a large aggregate keeps indirect-call ABI compatibility.
+    let fp: fn(u64) -> BigPair = addr_taken_big;
+    let from_fp = fp(30);
+    assert_eq(from_fp.vals[0], 30);
+    assert_eq(from_fp.vals[7], 37);
+    assert_eq(from_fp.tag, 42);
+}
+"#;
+    fs::write(&src_path, src).unwrap();
+
+    let opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("test_build"),
+        ..CompileOptions::default()
+    };
+    let report =
+        mantle::driver::test_file(&src_path, &opts).expect("QEMU test failed for large agg sret");
+    assert_eq!(report.passed, 2, "stdout:\n{}", report.raw_stdout);
+    assert_eq!(report.failed, 0, "stdout:\n{}", report.raw_stdout);
+
+    // Verify tiny `.stack_sizes`, compact `.text`, and zero banned runtime symbols on a standalone
+    // binary across riscv64, x86_64, aarch64, and arm-cortex-m4.
+    let bin_path = dir.join("agg_bin.mantle");
+    let bin_src = format!(
+        "{}\nmmio Uart @ 0x1000_0000 {{ thr: wo u8 @ 0x00, lsr: ro u8 @ 0x05 }}\n@entry fn kmain() -> ! {{\n    let lm = LayoutManager::new_nrvo(2, 7);\n    let i = (Uart.lsr as usize) & 7;\n    Uart.thr = (lm.workspaces[i].nodes[17].ratio_den as u8) +% (lm.next_win as u8);\n    loop {{}}\n}}\n",
+        src.split("@test").next().unwrap()
+    );
+    fs::write(&bin_path, &bin_src).unwrap();
+
+    for board in [
+        BoardProfile::riscv64_qemu_virt(),
+        BoardProfile::x86_64_freestanding(),
+        BoardProfile::aarch64_qemu_virt(),
+        BoardProfile::arm_cortex_m4(),
+    ] {
+        let b_name = board.name.clone();
+        let b_opts = CompileOptions {
+            board,
+            opt: OptLevel::O2,
+            build_dir: dir.join(format!("bin_{b_name}")),
+            ..CompileOptions::default()
+        };
+        let built = build_file(&bin_path, &b_opts)
+            .unwrap_or_else(|e| panic!("cross-target sret build failed for {b_name}: {e}"));
+        let mantle::stack_audit::StackUsage::Bounded { max_bytes, .. } = built.audit.stack else {
+            panic!("expected bounded stack usage on {b_name}");
+        };
+        assert!(
+            max_bytes < 16_384,
+            "expected compact stack (<16 KiB) for ~11.4 KiB struct on {b_name}, got {max_bytes} B"
+        );
+        assert!(
+            built.audit.text_bytes < 4_096,
+            "expected compact .text (<4 KiB) on {b_name}, got {} B",
+            built.audit.text_bytes
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_rvalue_self_ref_method_calls_in_qemu() {
+    let dir = temp_build_dir("e2e_rvalue_self_ref");
+    let src_path = dir.join("rvalue_self.mantle");
+    let src = r#"
+struct Field {
+    val: u64,
+}
+
+impl Field {
+    fn as_u64(&self) -> u64 {
+        return self.val;
+    }
+
+    fn scaled(&self, factor: u64) -> u64 {
+        return self.val * factor;
+    }
+}
+
+struct Record {
+    base: u64,
+}
+
+impl Record {
+    fn find(&self, key: []const u8) -> Field {
+        return Field { val: self.base + key.len as u64 };
+    }
+}
+
+struct Outer {
+    seed: u64,
+}
+
+impl Outer {
+    fn inner(&self) -> Field {
+        return Field { val: self.seed + 5 };
+    }
+}
+
+struct BigData {
+    words: [u64; 8],
+}
+
+impl BigData {
+    fn make(start: u64) -> BigData {
+        return BigData {
+            words: [start, start + 1, start + 2, start + 3, start + 4, start + 5, start + 6, start + 7],
+        };
+    }
+
+    fn sum(&self) -> u64 {
+        let mut s: u64 = 0;
+        for i in 0..8 {
+            s += self.words[i];
+        }
+        return s;
+    }
+}
+
+@packed
+struct PackedHolder {
+    pad: u8,
+    f: Field,
+}
+
+enum Code: u8 {
+    Ok = 0,
+    Fail = 1,
+}
+
+impl Code {
+    fn is_ok_ref(&self) -> bool {
+        return *self == Code::Ok;
+    }
+}
+
+fn make_outer(seed: u64) -> Outer {
+    return Outer { seed: seed };
+}
+
+fn make_arr() -> [Field; 3] {
+    return [Field { val: 10 }, Field { val: 20 }, Field { val: 30 }];
+}
+
+fn make_packed(v: u64) -> PackedHolder {
+    return PackedHolder { pad: 1, f: Field { val: v } };
+}
+
+@test
+fn test_rvalue_self_ref_chains_in_qemu() {
+    let rr = Record { base: 100 };
+    assert_eq(rr.find("alpha").as_u64(), 105);
+    assert_eq(rr.find("xy").scaled(4), 408);
+    assert_eq(make_outer(10).inner().scaled(3), 45);
+    assert_eq((Field { val: 42 }).as_u64(), 42);
+    assert(Code::Ok.is_ok_ref());
+    assert(!Code::Fail.is_ok_ref());
+    assert_eq(make_arr()[2].as_u64(), 30);
+    assert_eq((if true { Field { val: 11 } } else { Field { val: 99 } }).as_u64(), 11);
+
+    // Large sret temporary rvalue directly feeding `&self`.
+    assert_eq(BigData::make(10).sum(), 108);
+
+    // Packed rvalue field feeding `&self` (copied to aligned temp slot safely).
+    assert_eq(make_packed(777).f.as_u64(), 777);
+}
+"#;
+    fs::write(&src_path, src).unwrap();
+
+    let opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("test_build"),
+        ..CompileOptions::default()
+    };
+    let report =
+        mantle::driver::test_file(&src_path, &opts).expect("QEMU test failed for rvalue &self");
+    assert_eq!(report.passed, 1, "stdout:\n{}", report.raw_stdout);
+    assert_eq!(report.failed, 0, "stdout:\n{}", report.raw_stdout);
+
+    let _ = fs::remove_dir_all(&dir);
+}
