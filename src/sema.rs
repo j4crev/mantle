@@ -2722,12 +2722,18 @@ impl<'a> Checker<'a> {
             Ty::U8
         };
 
+        enum NextDisc {
+            Value(i128),
+            OverflowPending,
+            Suppressed,
+        }
+
         let (min_v, max_v) =
             ty_int_bounds(&backing_ty, self.ptr_bits).unwrap_or((0, u8::MAX as i128));
         let mut variants = HashMap::new();
         let mut seen_values: HashMap<i128, SymbolId> = HashMap::new();
         let mut variant_payloads = HashMap::new();
-        let mut next_val: Option<i128> = Some(0);
+        let mut next_disc = NextDisc::Value(0);
         for v in &e.variants {
             if variants.contains_key(&v.name) {
                 self.diags.error(
@@ -2741,18 +2747,39 @@ impl<'a> Checker<'a> {
                 );
                 continue;
             }
-            let Some(val) = v.value.or(next_val) else {
-                self.diags.error(
-                    "E0041",
-                    v.span,
-                    format!(
-                        "enum variant '{}::{}' discriminant overflows '{}'",
-                        self.interner.resolve(e.name),
-                        self.interner.resolve(v.name),
-                        backing_ty.display()
-                    ),
-                );
-                continue;
+            let val = if let Some(explicit_val) = v.value {
+                explicit_val
+            } else {
+                match next_disc {
+                    NextDisc::Value(next) => next,
+                    NextDisc::OverflowPending => {
+                        self.diags.error(
+                            "E0041",
+                            v.span,
+                            format!(
+                                "enum variant '{}::{}' discriminant overflows '{}'",
+                                self.interner.resolve(e.name),
+                                self.interner.resolve(v.name),
+                                backing_ty.display()
+                            ),
+                        );
+                        next_disc = NextDisc::Suppressed;
+                        if let Some(p_ty_id) = v.payload {
+                            let pty = self.resolve_type(p_ty_id);
+                            variant_payloads.insert(v.name, pty);
+                        }
+                        variants.insert(v.name, max_v);
+                        continue;
+                    }
+                    NextDisc::Suppressed => {
+                        if let Some(p_ty_id) = v.payload {
+                            let pty = self.resolve_type(p_ty_id);
+                            variant_payloads.insert(v.name, pty);
+                        }
+                        variants.insert(v.name, max_v);
+                        continue;
+                    }
+                }
             };
             let in_range = if val < 0 && !backing_ty.is_signed() {
                 let msg = if e.backing_ty.is_none() {
@@ -2809,7 +2836,14 @@ impl<'a> Checker<'a> {
                 variant_payloads.insert(v.name, pty);
             }
             variants.insert(v.name, val);
-            next_val = val.checked_add(1);
+            next_disc = if val > max_v {
+                NextDisc::Suppressed
+            } else {
+                match val.checked_add(1) {
+                    Some(next) => NextDisc::Value(next),
+                    None => NextDisc::OverflowPending,
+                }
+            };
         }
         self.enums[idx].backing_ty = backing_ty;
         self.enums[idx].is_tagged = is_tagged;

@@ -5772,3 +5772,135 @@ fn test_const_match_dispatch_and_ranges() {
     assert_eq!(report.failed, 0, "stdout:\n{}", report.raw_stdout);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_match_large_range_partial_overlap_first_arm_wins_in_qemu() {
+    let dir = temp_build_dir("match_overlap");
+    let src = dir.join("main.mantle");
+    fs::write(
+        &src,
+        r#"
+fn classify_u32(x: u32) -> i32 {
+    return match x {
+        0..=100 => 1,
+        95..=105 => 2,
+        _ => 3,
+    };
+}
+
+fn classify_i32(x: i32) -> i32 {
+    return match x {
+        -100..=0 => 1,
+        -5..=5 => 2,
+        _ => 3,
+    };
+}
+
+fn classify_i8(x: i8) -> i32 {
+    return match x {
+        -100..=0 => 1,
+        -5..=5 => 2,
+        _ => 3,
+    };
+}
+
+fn classify_i8_all_neg(x: i8) -> i32 {
+    return match x {
+        -100..=-10 => 1,
+        -15..=-5 => 2,
+        _ => 3,
+    };
+}
+
+fn classify_isize(x: isize) -> i32 {
+    return match x {
+        -100..=0 => 1,
+        -5..=5 => 2,
+        _ => 3,
+    };
+}
+
+fn classify_interleaved(x: u32) -> i32 {
+    return match x {
+        0..=5 => 1,
+        0..=100 => 2,
+        95..=105 => 3,
+        _ => 4,
+    };
+}
+
+@test
+fn test_unsigned_partial_overlap_first_arm_wins() {
+    assert_eq(classify_u32(0), 1);
+    assert_eq(classify_u32(50), 1);
+    assert_eq(classify_u32(94), 1);
+    assert_eq(classify_u32(95), 1);
+    assert_eq(classify_u32(98), 1);
+    assert_eq(classify_u32(100), 1);
+    assert_eq(classify_u32(101), 2);
+    assert_eq(classify_u32(105), 2);
+    assert_eq(classify_u32(106), 3);
+
+    assert_eq(classify_interleaved(0), 1);
+    assert_eq(classify_interleaved(5), 1);
+    assert_eq(classify_interleaved(6), 2);
+    assert_eq(classify_interleaved(95), 2);
+    assert_eq(classify_interleaved(100), 2);
+    assert_eq(classify_interleaved(101), 3);
+    assert_eq(classify_interleaved(105), 3);
+    assert_eq(classify_interleaved(106), 4);
+}
+
+@test
+fn test_signed_partial_overlap_first_arm_wins() {
+    assert_eq(classify_i32(-101), 3);
+    assert_eq(classify_i32(-100), 1);
+    assert_eq(classify_i32(-50), 1);
+    assert_eq(classify_i32(-5), 1);
+    assert_eq(classify_i32(-1), 1);
+    assert_eq(classify_i32(0), 1);
+    assert_eq(classify_i32(1), 2);
+    assert_eq(classify_i32(5), 2);
+    assert_eq(classify_i32(6), 3);
+
+    assert_eq(classify_i8(-128), 3);
+    assert_eq(classify_i8(-100), 1);
+    assert_eq(classify_i8(-5), 1);
+    assert_eq(classify_i8(0), 1);
+    assert_eq(classify_i8(1), 2);
+    assert_eq(classify_i8(5), 2);
+    assert_eq(classify_i8(6), 3);
+    assert_eq(classify_i8(127), 3);
+
+    assert_eq(classify_i8_all_neg(-101), 3);
+    assert_eq(classify_i8_all_neg(-100), 1);
+    assert_eq(classify_i8_all_neg(-15), 1);
+    assert_eq(classify_i8_all_neg(-10), 1);
+    assert_eq(classify_i8_all_neg(-9), 2);
+    assert_eq(classify_i8_all_neg(-5), 2);
+    assert_eq(classify_i8_all_neg(-4), 3);
+
+    assert_eq(classify_isize(-101), 3);
+    assert_eq(classify_isize(-100), 1);
+    assert_eq(classify_isize(-5), 1);
+    assert_eq(classify_isize(0), 1);
+    assert_eq(classify_isize(1), 2);
+    assert_eq(classify_isize(5), 2);
+    assert_eq(classify_isize(6), 3);
+}
+"#,
+    )
+    .unwrap();
+
+    let opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("build"),
+        ..CompileOptions::default()
+    };
+    let report = mantle::driver::test_file(&src, &opts)
+        .expect("match range partial-overlap QEMU tests failed");
+    assert_eq!(report.passed, 2, "stdout:\n{}", report.raw_stdout);
+    assert_eq!(report.failed, 0, "stdout:\n{}", report.raw_stdout);
+    let _ = fs::remove_dir_all(&dir);
+}
