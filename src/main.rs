@@ -18,15 +18,17 @@ use mantle::qemu;
 use mantle::stack_audit::{StackUsage, format_size_json, format_size_report};
 use mantle::svd::svd_to_mantle;
 
-fn write_stdout_fmt(args: fmt::Arguments<'_>) {
+/// Writes formatted output to stdout. Returns `false` if stdout closed (`BrokenPipe`),
+/// or exits with status `1` on any other I/O error.
+fn write_stdout_fmt(args: fmt::Arguments<'_>) -> bool {
     let mut out = io::stdout().lock();
-    let res = out.write_fmt(args).and_then(|()| out.flush());
-    if let Err(e) = res {
-        if e.kind() == io::ErrorKind::BrokenPipe {
-            process::exit(0);
+    match out.write_fmt(args).and_then(|()| out.flush()) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => false,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "error: failed writing to stdout: {e}");
+            process::exit(1);
         }
-        let _ = writeln!(io::stderr(), "error: failed writing to stdout: {e}");
-        process::exit(1);
     }
 }
 
@@ -109,7 +111,7 @@ OPTIONS:
 }
 
 fn print_usage() {
-    out_println!("{}", usage_text());
+    let _ = out_println!("{}", usage_text());
 }
 
 fn print_usage_err() {
@@ -123,7 +125,7 @@ fn main() {
         return;
     }
     if matches!(args[0].as_str(), "-V" | "--version" | "version") {
-        out_println!("mantle {}", env!("CARGO_PKG_VERSION"));
+        let _ = out_println!("mantle {}", env!("CARGO_PKG_VERSION"));
         return;
     }
 
@@ -379,8 +381,9 @@ fn main() {
             if opts.emit_ll {
                 match check_file_with_options(&file, &opts) {
                     Ok(out) => {
-                        out_println!("{}", out.llvm_ir);
-                        err_println!("ok: '{}' passed all Mantle checks", file.display());
+                        if out_println!("{}", out.llvm_ir) {
+                            err_println!("ok: '{}' passed all Mantle checks", file.display());
+                        }
                     }
                     Err(err) => {
                         err_print!("{err}");
@@ -458,9 +461,9 @@ fn main() {
         "size" => match build_file(&file, &opts) {
             Ok(out) => {
                 if cli_json {
-                    out_print!("{}", format_size_json(&opts.board, &out.audit));
+                    let _ = out_print!("{}", format_size_json(&opts.board, &out.audit));
                 } else {
-                    out_print!("{}", format_size_report(&opts.board, &out.audit));
+                    let _ = out_print!("{}", format_size_report(&opts.board, &out.audit));
                 }
             }
             Err(err) => {
@@ -470,7 +473,9 @@ fn main() {
         },
         "disasm" => match build_file(&file, &opts) {
             Ok(out) => match disasm_elf(&out.elf_path, opts.debug_info) {
-                Ok(text) => out_print!("{text}"),
+                Ok(text) => {
+                    let _ = out_print!("{text}");
+                }
                 Err(err) => {
                     err_println!("error: {err}");
                     process::exit(1);
@@ -483,22 +488,27 @@ fn main() {
         },
         "test" => match test_file_filtered(&file, &opts, cli_filter.as_deref()) {
             Ok(report) => {
-                out_println!("running {} tests", report.cases.len());
+                let mut stdout_open = out_println!("running {} tests", report.cases.len());
                 for c in &report.cases {
-                    if c.passed {
-                        out_println!("test {} ... ok", c.name);
-                    } else if let Some(detail) = &c.detail {
-                        out_println!("test {} ... FAILED ({detail})", c.name);
-                    } else {
-                        out_println!("test {} ... FAILED", c.name);
+                    if !stdout_open {
+                        break;
                     }
+                    stdout_open = if c.passed {
+                        out_println!("test {} ... ok", c.name)
+                    } else if let Some(detail) = &c.detail {
+                        out_println!("test {} ... FAILED ({detail})", c.name)
+                    } else {
+                        out_println!("test {} ... FAILED", c.name)
+                    };
                 }
-                out_println!(
-                    "\ntest result: {}. {} passed; {} failed",
-                    if report.failed == 0 { "ok" } else { "FAILED" },
-                    report.passed,
-                    report.failed
-                );
+                if stdout_open {
+                    let _ = out_println!(
+                        "\ntest result: {}. {} passed; {} failed",
+                        if report.failed == 0 { "ok" } else { "FAILED" },
+                        report.passed,
+                        report.failed
+                    );
+                }
                 if report.failed > 0 {
                     process::exit(1);
                 }
@@ -564,7 +574,7 @@ fn run_svd_cmd(args: &[String]) {
                 }
                 err_println!("generated '{}'", out_path.display());
             } else {
-                out_print!("{generated}");
+                let _ = out_print!("{generated}");
             }
         }
         Err(e) => {

@@ -6045,6 +6045,11 @@ fn test_field_method_calls_on_locals_and_pointers() {
     assert(pass_ptr(p).status.is_ok());
     assert(pass_ptr(p).status.is_ok_ref());
     assert_eq(pass_ptr(p).inner.read_val(), 32);
+    let sub = pass_ptr(p).label[1..4];
+    assert_eq(sub.len, 3);
+    assert_eq(sub[0], 97);
+    assert_eq(sub[1], 110);
+    assert_eq(sub[2], 116);
 
     let bad = make_res(false);
     let bp: *const DeriveResult = &bad;
@@ -6177,6 +6182,41 @@ fn kmain() -> ! {
     assert_broken_pipe_clean(&["size", "--json", src_str], true);
     assert_broken_pipe_clean(&["check", src_str, "--emit-ll"], true);
     assert_broken_pipe_clean(&["build", src_str, "--emit-ll"], false);
+
+    // Failing `mantle test` must still exit 1 (not 0) when stdout hits BrokenPipe, without panicking.
+    let failing_test_src = dir.join("failing_test.mantle");
+    fs::write(
+        &failing_test_src,
+        r#"
+@test
+fn test_always_fails() {
+    assert_eq(1, 2);
+}
+"#,
+    )
+    .unwrap();
+    let (reader, writer) = std::io::pipe().expect("failed to create OS pipe");
+    drop(reader);
+    let child = Command::new(bin)
+        .args(["test", failing_test_src.to_str().unwrap()])
+        .stdout(Stdio::from(writer))
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn mantle test");
+    let out = child
+        .wait_with_output()
+        .expect("failed to wait for mantle test");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "expected exit code 1 for failing `mantle test` on BrokenPipe, got {:?}, stderr:\n{stderr}",
+        out.status
+    );
+    assert!(
+        !stderr.contains("panicked") && !stderr.contains("Broken pipe"),
+        "failing `mantle test` panicked on BrokenPipe, stderr:\n{stderr}"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

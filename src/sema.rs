@@ -8772,6 +8772,8 @@ impl<'a> Checker<'a> {
                         });
                         place.ty = field_ty.clone();
                         self.expr_types[expr_id.0 as usize] = field_ty;
+                        // Non-place `*Struct` bases (e.g. `make_ptr().field`) are unwrapped to `Ty::Struct`
+                        // by `try_resolve_place_or_ptr`, so check the base expr's type to choose the resolution.
                         self.expr_res[expr_id.0 as usize] =
                             if matches!(self.expr_types[base.0 as usize], Ty::Ptr { .. }) {
                                 ExprResolution::DerefStructField {
@@ -12030,6 +12032,9 @@ impl<'a> Checker<'a> {
                         let is_vol = volatile || self.expr_volatile[expr.0 as usize];
                         self.expr_types[expr_id.0 as usize] = (*elem).clone();
                         self.expr_volatile[expr_id.0 as usize] = is_vol;
+                        if is_vol && let Some(cur) = self.current_fn {
+                            self.fn_reads_volatile.insert(cur, true);
+                        }
                         Some(ResolvedPlace {
                             base: PlaceBase::Deref(*expr, (*elem).clone()),
                             projs: Vec::new(),
@@ -12127,7 +12132,9 @@ impl<'a> Checker<'a> {
                                     if let PlaceBase::Static(sid) = place.base {
                                         self.record_static_read(sid, span);
                                     }
-                                    let is_vol = volatile || self.expr_volatile[base.0 as usize];
+                                    let is_vol = volatile
+                                        || place.volatile
+                                        || self.expr_volatile[base.0 as usize];
                                     self.expr_types[expr_id.0 as usize] = field_ty.clone();
                                     self.expr_res[expr_id.0 as usize] =
                                         ExprResolution::DerefStructField {
@@ -12135,6 +12142,9 @@ impl<'a> Checker<'a> {
                                             field_idx,
                                         };
                                     self.expr_volatile[expr_id.0 as usize] = is_vol;
+                                    if is_vol && let Some(cur) = self.current_fn {
+                                        self.fn_reads_volatile.insert(cur, true);
+                                    }
                                     return Some(ResolvedPlace {
                                         base: PlaceBase::Deref(*base, Ty::Struct(struct_idx)),
                                         projs: vec![PlaceProj::Field {
@@ -12196,6 +12206,9 @@ impl<'a> Checker<'a> {
                             field_idx,
                         };
                         self.expr_volatile[expr_id.0 as usize] = is_vol;
+                        if is_vol && let Some(cur) = self.current_fn {
+                            self.fn_reads_volatile.insert(cur, true);
+                        }
                         return Some(ResolvedPlace {
                             base: PlaceBase::Deref(*base, Ty::Struct(struct_idx)),
                             projs: vec![PlaceProj::Field {
@@ -12266,6 +12279,9 @@ impl<'a> Checker<'a> {
                             place.is_local_root = false;
                             self.expr_types[expr_id.0 as usize] = (*elem).clone();
                             self.expr_volatile[expr_id.0 as usize] = is_vol || idx_vol;
+                            if is_vol && let Some(cur) = self.current_fn {
+                                self.fn_reads_volatile.insert(cur, true);
+                            }
                             return Some(place);
                         }
                         Ty::Ptr {
@@ -12284,6 +12300,9 @@ impl<'a> Checker<'a> {
                             place.is_local_root = false;
                             self.expr_types[expr_id.0 as usize] = (*elem).clone();
                             self.expr_volatile[expr_id.0 as usize] = is_vol || idx_vol;
+                            if is_vol && let Some(cur) = self.current_fn {
+                                self.fn_reads_volatile.insert(cur, true);
+                            }
                             return Some(place);
                         }
                         Ty::Error => {
@@ -12312,6 +12331,9 @@ impl<'a> Checker<'a> {
                         let is_vol = volatile || base_vol;
                         self.expr_types[expr_id.0 as usize] = (*elem).clone();
                         self.expr_volatile[expr_id.0 as usize] = is_vol || idx_vol;
+                        if is_vol && let Some(cur) = self.current_fn {
+                            self.fn_reads_volatile.insert(cur, true);
+                        }
                         Some(ResolvedPlace {
                             base: PlaceBase::PtrElem {
                                 ptr: *base,
@@ -12333,6 +12355,9 @@ impl<'a> Checker<'a> {
                         let is_vol = volatile || base_vol;
                         self.expr_types[expr_id.0 as usize] = (*elem).clone();
                         self.expr_volatile[expr_id.0 as usize] = is_vol || idx_vol;
+                        if is_vol && let Some(cur) = self.current_fn {
+                            self.fn_reads_volatile.insert(cur, true);
+                        }
                         Some(ResolvedPlace {
                             base: PlaceBase::SliceElem {
                                 slice: *base,
@@ -12792,7 +12817,7 @@ impl<'a> Checker<'a> {
             MethodReceiver::None => unreachable!(),
         }
 
-        let recv_vol = (recv_kind == MethodReceiver::Value)
+        let recv_vol = (recv_kind == MethodReceiver::Value || is_ptr)
             && (place_opt.as_ref().is_some_and(|p| p.volatile)
                 || receiver_expr.is_some_and(|re| self.expr_volatile[re.0 as usize]));
         if recv_vol && let Some(cur) = self.current_fn {

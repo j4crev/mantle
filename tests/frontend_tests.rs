@@ -6836,4 +6836,86 @@ fn bad(r: Res) -> bool { return r.missing.is_ok(); }
         .filter(|d| d.code == "E0063")
         .count();
     assert_eq!(e0063_count, 1, "diags: {:?}", diags_missing.items());
+
+    // Volatile pointer-field and index derefs feeding `&self` methods propagate volatility
+    // into `expr_volatile` and `fn_reads_volatile` (for both direct `wait` and polling helpers).
+    let vol_ir = check_ok(
+        r#"
+struct Inner {
+    val: u32,
+}
+
+impl Inner {
+    fn read_val(&self) -> u32 {
+        return self.val;
+    }
+}
+
+struct Outer {
+    inner_ptr: *const Inner,
+}
+
+fn get_vptr(vp: *volatile Outer) -> *volatile Outer {
+    return vp;
+}
+
+fn poll_field(vp: *volatile Outer) -> u32 {
+    return vp.inner_ptr.read_val();
+}
+
+fn poll_rvalue_field(vp: *volatile Outer) -> u32 {
+    return get_vptr(vp).inner_ptr.read_val();
+}
+
+fn poll_ptr_index(p: *volatile *const Inner) -> u32 {
+    return p[0].read_val();
+}
+
+fn poll_slice_index(s: []volatile *const Inner) -> u32 {
+    return s[0].read_val();
+}
+
+fn wait_all(
+    vp: *volatile Outer,
+    p: *volatile *const Inner,
+    s: []volatile *const Inner,
+) {
+    wait vp.inner_ptr.read_val() == 1;
+    wait get_vptr(vp).inner_ptr.read_val() == 1;
+    wait p[0].read_val() == 1;
+    wait s[0].read_val() == 1;
+    wait poll_field(vp) == 1;
+    wait poll_rvalue_field(vp) == 1;
+    wait poll_ptr_index(p) == 1;
+    wait poll_slice_index(s) == 1;
+}
+"#,
+    );
+    assert!(
+        vol_ir.contains("load volatile ptr"),
+        "expected volatile pointer loads:\n{vol_ir}"
+    );
+
+    // Non-volatile pointer-field `&self` method call must still fail `check_wait_volatility` (E0201).
+    check_err_code(
+        r#"
+struct Inner { val: u32 }
+impl Inner { fn read_val(&self) -> u32 { return self.val; } }
+struct Outer { inner_ptr: *const Inner }
+fn bad_wait(p: *const Outer) {
+    wait p.inner_ptr.read_val() == 1;
+}
+"#,
+        "E0201",
+    );
+    check_err_code(
+        r#"
+struct Inner { val: u32 }
+impl Inner { fn read_val(&self) -> u32 { return self.val; } }
+fn bad_wait_idx(p: *const *const Inner) {
+    wait p[0].read_val() == 1;
+}
+"#,
+        "E0201",
+    );
 }

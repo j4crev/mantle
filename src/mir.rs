@@ -2536,27 +2536,6 @@ impl<'a> FnBuilder<'a> {
                 bp.ty = ty;
                 return bp;
             }
-            ExprResolution::DerefStructField {
-                struct_idx,
-                field_idx,
-            } => {
-                let ExprKind::Field { base, .. } = self.ast.expr(id).kind else {
-                    unreachable!();
-                };
-                let volatile =
-                    matches!(self.resolved_expr_ty(base), Ty::Ptr { volatile: true, .. });
-                let ptr_op = self.lower_expr(base);
-                return MirPlace {
-                    base: MirPlaceBase::Ptr(ptr_op),
-                    projs: vec![MirProj::Field {
-                        struct_idx,
-                        field_idx,
-                        field_ty: ty.clone(),
-                    }],
-                    ty,
-                    volatile,
-                };
-            }
             ExprResolution::None => {
                 if let ExprKind::Index { base, index } = self.ast.expr(id).kind
                     && let Ty::Array { elem, len } = self.resolved_expr_ty(base)
