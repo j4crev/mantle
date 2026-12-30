@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -19,6 +20,20 @@ use crate::project::resolve_import_path;
 use crate::qemu;
 use crate::sema::check_with_full_options;
 use crate::stack_audit::{ElfAuditReport, audit_elf64};
+
+fn write_stdout_quiet(text: &str) -> Result<(), String> {
+    let mut out = io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(format!("failed writing to stdout: {e}")),
+    }
+}
+
+fn write_stderr_quiet(text: &str) {
+    let mut err = io::stderr().lock();
+    let _ = err.write_all(text.as_bytes()).and_then(|()| err.flush());
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OptLevel {
@@ -214,7 +229,7 @@ pub fn check_file_frontend_only(path: &Path, opts: &CompileOptions) -> Result<Di
         return Err(diags.render_all_with_files(&files));
     }
     if diags.has_warnings() {
-        eprint!("{}", diags.render_all_with_files(&files));
+        write_stderr_quiet(&diags.render_all_with_files(&files));
     }
     Ok(diags)
 }
@@ -262,7 +277,7 @@ fn check_file_inner(
         return Err(diags.render_all_with_files(&files));
     }
     if diags.has_warnings() {
-        eprint!("{}", diags.render_all_with_files(&files));
+        write_stderr_quiet(&diags.render_all_with_files(&files));
     }
 
     let mir = lower(&ast, &checked, &interner);
@@ -430,12 +445,16 @@ pub fn build_file(path: &Path, opts: &CompileOptions) -> Result<BuildOutput, Str
     }
 
     if opts.emit_ll {
-        println!("--- {} ---\n{}", ll_path.display(), checked.llvm_ir);
+        write_stdout_quiet(&format!(
+            "--- {} ---\n{}\n",
+            ll_path.display(),
+            checked.llvm_ir
+        ))?;
     }
     if opts.emit_ld
         && let Ok(ld_text) = fs::read_to_string(&ld_path)
     {
-        println!("--- {} ---\n{}", ld_path.display(), ld_text);
+        write_stdout_quiet(&format!("--- {} ---\n{}\n", ld_path.display(), ld_text))?;
     }
 
     if !cache_hit {
@@ -633,7 +652,7 @@ pub fn test_file_filtered(
         return Err(diags.render_all_with_files(&files));
     }
     if diags.has_warnings() {
-        eprint!("{}", diags.render_all_with_files(&files));
+        write_stderr_quiet(&diags.render_all_with_files(&files));
     }
 
     let mir = lower(&ast, &checked, &interner);
@@ -717,12 +736,12 @@ pub fn test_file_filtered(
     }
 
     if opts.emit_ll {
-        println!("--- {} ---\n{}", ll_path.display(), llvm_ir);
+        write_stdout_quiet(&format!("--- {} ---\n{}\n", ll_path.display(), llvm_ir))?;
     }
     if opts.emit_ld
         && let Ok(ld_text) = fs::read_to_string(&ld_path)
     {
-        println!("--- {} ---\n{}", ld_path.display(), ld_text);
+        write_stdout_quiet(&format!("--- {} ---\n{}\n", ld_path.display(), ld_text))?;
     }
 
     if !cache_hit {

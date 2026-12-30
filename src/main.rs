@@ -1,5 +1,7 @@
 use std::env;
+use std::fmt;
 use std::fs;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process;
 
@@ -16,8 +18,49 @@ use mantle::qemu;
 use mantle::stack_audit::{StackUsage, format_size_json, format_size_report};
 use mantle::svd::svd_to_mantle;
 
-fn print_usage() {
-    eprintln!(
+fn write_stdout_fmt(args: fmt::Arguments<'_>) {
+    let mut out = io::stdout().lock();
+    let res = out.write_fmt(args).and_then(|()| out.flush());
+    if let Err(e) = res {
+        if e.kind() == io::ErrorKind::BrokenPipe {
+            process::exit(0);
+        }
+        let _ = writeln!(io::stderr(), "error: failed writing to stdout: {e}");
+        process::exit(1);
+    }
+}
+
+fn write_stderr_fmt(args: fmt::Arguments<'_>) {
+    let mut err = io::stderr().lock();
+    let _ = err.write_fmt(args).and_then(|()| err.flush());
+}
+
+macro_rules! out_print {
+    ($($arg:tt)*) => {
+        write_stdout_fmt(format_args!($($arg)*))
+    };
+}
+
+macro_rules! out_println {
+    ($($arg:tt)*) => {
+        write_stdout_fmt(format_args!("{}\n", format_args!($($arg)*)))
+    };
+}
+
+macro_rules! err_print {
+    ($($arg:tt)*) => {
+        write_stderr_fmt(format_args!($($arg)*))
+    };
+}
+
+macro_rules! err_println {
+    ($($arg:tt)*) => {
+        write_stderr_fmt(format_args!("{}\n", format_args!($($arg)*)))
+    };
+}
+
+fn usage_text() -> String {
+    format!(
         r#"mantle — bare-metal systems programming language
 
 USAGE:
@@ -62,7 +105,15 @@ OPTIONS:
     -V, --version       Print version information
     -h, --help          Show this help message"#,
         boards = BoardProfile::supported_names()
-    );
+    )
+}
+
+fn print_usage() {
+    out_println!("{}", usage_text());
+}
+
+fn print_usage_err() {
+    err_println!("{}", usage_text());
 }
 
 fn main() {
@@ -72,7 +123,7 @@ fn main() {
         return;
     }
     if matches!(args[0].as_str(), "-V" | "--version" | "version") {
-        println!("mantle {}", env!("CARGO_PKG_VERSION"));
+        out_println!("mantle {}", env!("CARGO_PKG_VERSION"));
         return;
     }
 
@@ -102,8 +153,8 @@ fn main() {
         return;
     }
     if !matches!(cmd, "check" | "build" | "run" | "test" | "size" | "disasm") {
-        eprintln!("error: unknown command '{cmd}'\n");
-        print_usage();
+        err_println!("error: unknown command '{cmd}'\n");
+        print_usage_err();
         process::exit(2);
     }
 
@@ -128,13 +179,13 @@ fn main() {
             "--board" => {
                 i += 1;
                 let Some(name) = args.get(i) else {
-                    eprintln!("error: --board requires a value");
+                    err_println!("error: --board requires a value");
                     process::exit(2);
                 };
                 match BoardProfile::from_name(name) {
                     Some(b) => cli_board = Some(b),
                     None => {
-                        eprintln!(
+                        err_println!(
                             "error: unknown board '{name}' (supported: {})",
                             BoardProfile::supported_names()
                         );
@@ -145,7 +196,7 @@ fn main() {
             "--privilege" => {
                 i += 1;
                 let Some(val) = args.get(i) else {
-                    eprintln!(
+                    err_println!(
                         "error: --privilege requires a value (machine, supervisor, el1, el2)"
                     );
                     process::exit(2);
@@ -153,7 +204,7 @@ fn main() {
                 match PrivilegeMode::parse(val) {
                     Some(p) => cli_privilege = Some(p),
                     None => {
-                        eprintln!(
+                        err_println!(
                             "error: invalid --privilege '{val}' (expected machine, supervisor, el1, el2, or default)"
                         );
                         process::exit(2);
@@ -163,13 +214,13 @@ fn main() {
             "--opt" => {
                 i += 1;
                 let Some(val) = args.get(i) else {
-                    eprintln!("error: --opt requires a value (0, 2, or z)");
+                    err_println!("error: --opt requires a value (0, 2, or z)");
                     process::exit(2);
                 };
                 match OptLevel::parse(val) {
                     Some(o) => cli_opt = Some(o),
                     None => {
-                        eprintln!("error: invalid --opt '{val}' (expected 0, 2, or z)");
+                        err_println!("error: invalid --opt '{val}' (expected 0, 2, or z)");
                         process::exit(2);
                     }
                 }
@@ -177,13 +228,13 @@ fn main() {
             "--format" => {
                 i += 1;
                 let Some(val) = args.get(i) else {
-                    eprintln!("error: --format requires a value (elf, bin, or hex)");
+                    err_println!("error: --format requires a value (elf, bin, or hex)");
                     process::exit(2);
                 };
                 match OutputFormat::parse(val) {
                     Some(f) => cli_format = Some(f),
                     None => {
-                        eprintln!("error: invalid --format '{val}' (expected elf, bin, or hex)");
+                        err_println!("error: invalid --format '{val}' (expected elf, bin, or hex)");
                         process::exit(2);
                     }
                 }
@@ -199,7 +250,7 @@ fn main() {
             "--linker-script" => {
                 i += 1;
                 let Some(p) = args.get(i) else {
-                    eprintln!("error: --linker-script requires a path");
+                    err_println!("error: --linker-script requires a path");
                     process::exit(2);
                 };
                 cli_linker_script = Some(PathBuf::from(p));
@@ -207,7 +258,7 @@ fn main() {
             "--link-obj" => {
                 i += 1;
                 let Some(p) = args.get(i) else {
-                    eprintln!("error: --link-obj requires a path");
+                    err_println!("error: --link-obj requires a path");
                     process::exit(2);
                 };
                 cli_extra_objects.push(PathBuf::from(p));
@@ -215,7 +266,7 @@ fn main() {
             "--filter" => {
                 i += 1;
                 let Some(f) = args.get(i) else {
-                    eprintln!("error: --filter requires a pattern");
+                    err_println!("error: --filter requires a pattern");
                     process::exit(2);
                 };
                 cli_filter = Some(f.clone());
@@ -223,7 +274,7 @@ fn main() {
             "-o" => {
                 i += 1;
                 let Some(p) = args.get(i) else {
-                    eprintln!("error: -o requires an output path");
+                    err_println!("error: -o requires an output path");
                     process::exit(2);
                 };
                 cli_output = Some(PathBuf::from(p));
@@ -233,12 +284,12 @@ fn main() {
                 return;
             }
             other if other.starts_with('-') => {
-                eprintln!("error: unknown option '{other}'");
+                err_println!("error: unknown option '{other}'");
                 process::exit(2);
             }
             path => {
                 if input.is_some() {
-                    eprintln!("error: unexpected extra argument '{path}'");
+                    err_println!("error: unexpected extra argument '{path}'");
                     process::exit(2);
                 }
                 input = Some(PathBuf::from(path));
@@ -252,7 +303,7 @@ fn main() {
         None => {
             let manifest_path = PathBuf::from("mantle.toml");
             if !manifest_path.is_file() {
-                eprintln!(
+                err_println!(
                     "error: missing input file (<file.mantle>) and no 'mantle.toml' in current directory"
                 );
                 process::exit(2);
@@ -263,7 +314,7 @@ fn main() {
                     (m.entry, o)
                 }
                 Err(e) => {
-                    eprintln!("error: {e}");
+                    err_println!("error: {e}");
                     process::exit(1);
                 }
             }
@@ -276,7 +327,7 @@ fn main() {
                     (m.entry, o)
                 }
                 Err(e) => {
-                    eprintln!("error: {e}");
+                    err_println!("error: {e}");
                     process::exit(1);
                 }
             }
@@ -288,7 +339,7 @@ fn main() {
                     (m.entry, o)
                 }
                 Err(e) => {
-                    eprintln!("error: {e}");
+                    err_println!("error: {e}");
                     process::exit(1);
                 }
             }
@@ -303,7 +354,7 @@ fn main() {
         opts.board.privilege = p;
     }
     if let Err(e) = opts.board.validate_privilege() {
-        eprintln!("error: {e}");
+        err_println!("error: {e}");
         process::exit(2);
     }
     if let Some(o) = cli_opt {
@@ -328,21 +379,21 @@ fn main() {
             if opts.emit_ll {
                 match check_file_with_options(&file, &opts) {
                     Ok(out) => {
-                        println!("{}", out.llvm_ir);
-                        eprintln!("ok: '{}' passed all Mantle checks", file.display());
+                        out_println!("{}", out.llvm_ir);
+                        err_println!("ok: '{}' passed all Mantle checks", file.display());
                     }
                     Err(err) => {
-                        eprint!("{err}");
+                        err_print!("{err}");
                         process::exit(1);
                     }
                 }
             } else {
                 match check_file_frontend_only(&file, &opts) {
                     Ok(_) => {
-                        eprintln!("ok: '{}' passed all Mantle checks", file.display());
+                        err_println!("ok: '{}' passed all Mantle checks", file.display());
                     }
                     Err(err) => {
-                        eprint!("{err}");
+                        err_print!("{err}");
                         process::exit(1);
                     }
                 }
@@ -369,7 +420,7 @@ fn main() {
                     }
                     StackUsage::Unbounded { .. } => "stack unbounded (@allow(recursion))".into(),
                 };
-                eprintln!(
+                err_println!(
                     "built '{}' (.text {} B, output {} B, entry 0x{:08x}, {})",
                     out.artifact_path.display(),
                     out.audit.text_bytes,
@@ -379,14 +430,14 @@ fn main() {
                 );
             }
             Err(err) => {
-                eprintln!("{err}");
+                err_println!("{err}");
                 process::exit(1);
             }
         },
         "run" => match build_file(&file, &opts) {
             Ok(out) => {
                 if cli_gdb {
-                    eprintln!(
+                    err_println!(
                         "GDB stub listening on tcp::1234 — connect with:\n  gdb {} -ex 'target remote :1234'",
                         out.elf_path.display()
                     );
@@ -394,55 +445,55 @@ fn main() {
                 match qemu::run_interactive_gdb(&opts.board, &out.elf_path, cli_gdb) {
                     Ok(code) => process::exit(code),
                     Err(err) => {
-                        eprintln!("error: {err}");
+                        err_println!("error: {err}");
                         process::exit(1);
                     }
                 }
             }
             Err(err) => {
-                eprintln!("{err}");
+                err_println!("{err}");
                 process::exit(1);
             }
         },
         "size" => match build_file(&file, &opts) {
             Ok(out) => {
                 if cli_json {
-                    print!("{}", format_size_json(&opts.board, &out.audit));
+                    out_print!("{}", format_size_json(&opts.board, &out.audit));
                 } else {
-                    print!("{}", format_size_report(&opts.board, &out.audit));
+                    out_print!("{}", format_size_report(&opts.board, &out.audit));
                 }
             }
             Err(err) => {
-                eprintln!("{err}");
+                err_println!("{err}");
                 process::exit(1);
             }
         },
         "disasm" => match build_file(&file, &opts) {
             Ok(out) => match disasm_elf(&out.elf_path, opts.debug_info) {
-                Ok(text) => print!("{text}"),
+                Ok(text) => out_print!("{text}"),
                 Err(err) => {
-                    eprintln!("error: {err}");
+                    err_println!("error: {err}");
                     process::exit(1);
                 }
             },
             Err(err) => {
-                eprintln!("{err}");
+                err_println!("{err}");
                 process::exit(1);
             }
         },
         "test" => match test_file_filtered(&file, &opts, cli_filter.as_deref()) {
             Ok(report) => {
-                println!("running {} tests", report.cases.len());
+                out_println!("running {} tests", report.cases.len());
                 for c in &report.cases {
                     if c.passed {
-                        println!("test {} ... ok", c.name);
+                        out_println!("test {} ... ok", c.name);
                     } else if let Some(detail) = &c.detail {
-                        println!("test {} ... FAILED ({detail})", c.name);
+                        out_println!("test {} ... FAILED ({detail})", c.name);
                     } else {
-                        println!("test {} ... FAILED", c.name);
+                        out_println!("test {} ... FAILED", c.name);
                     }
                 }
-                println!(
+                out_println!(
                     "\ntest result: {}. {} passed; {} failed",
                     if report.failed == 0 { "ok" } else { "FAILED" },
                     report.passed,
@@ -453,7 +504,7 @@ fn main() {
                 }
             }
             Err(err) => {
-                eprintln!("error: {err}");
+                err_println!("error: {err}");
                 process::exit(1);
             }
         },
@@ -470,7 +521,7 @@ fn run_svd_cmd(args: &[String]) {
             "-o" => {
                 i += 1;
                 let Some(p) = args.get(i) else {
-                    eprintln!("error: -o requires an output path");
+                    err_println!("error: -o requires an output path");
                     process::exit(2);
                 };
                 output = Some(PathBuf::from(p));
@@ -480,12 +531,12 @@ fn run_svd_cmd(args: &[String]) {
                 return;
             }
             other if other.starts_with('-') => {
-                eprintln!("error: unknown option '{other}'");
+                err_println!("error: unknown option '{other}'");
                 process::exit(2);
             }
             p => {
                 if input.is_some() {
-                    eprintln!("error: unexpected extra argument '{p}'");
+                    err_println!("error: unexpected extra argument '{p}'");
                     process::exit(2);
                 }
                 input = Some(PathBuf::from(p));
@@ -494,13 +545,13 @@ fn run_svd_cmd(args: &[String]) {
         i += 1;
     }
     let Some(svd_path) = input else {
-        eprintln!("error: missing SVD input file (<file.svd>)");
+        err_println!("error: missing SVD input file (<file.svd>)");
         process::exit(2);
     };
     let xml = match fs::read_to_string(&svd_path) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("error: failed to read '{}': {e}", svd_path.display());
+            err_println!("error: failed to read '{}': {e}", svd_path.display());
             process::exit(1);
         }
     };
@@ -508,16 +559,16 @@ fn run_svd_cmd(args: &[String]) {
         Ok(generated) => {
             if let Some(out_path) = output {
                 if let Err(e) = fs::write(&out_path, generated) {
-                    eprintln!("error: failed to write '{}': {e}", out_path.display());
+                    err_println!("error: failed to write '{}': {e}", out_path.display());
                     process::exit(1);
                 }
-                eprintln!("generated '{}'", out_path.display());
+                err_println!("generated '{}'", out_path.display());
             } else {
-                print!("{generated}");
+                out_print!("{generated}");
             }
         }
         Err(e) => {
-            eprintln!("error: {e}");
+            err_println!("error: {e}");
             process::exit(1);
         }
     }
@@ -553,7 +604,7 @@ fn run_fmt_cmd(args: &[String]) {
                 return;
             }
             other if other.starts_with('-') => {
-                eprintln!("error: unknown option '{other}'");
+                err_println!("error: unknown option '{other}'");
                 process::exit(2);
             }
             p => targets.push(PathBuf::from(p)),
@@ -570,13 +621,13 @@ fn run_fmt_cmd(args: &[String]) {
         } else if t.is_dir() {
             collect_mantle_files(t, &mut files);
         } else {
-            eprintln!("error: path '{}' not found", t.display());
+            err_println!("error: path '{}' not found", t.display());
             process::exit(1);
         }
     }
     files.sort();
     if files.is_empty() {
-        eprintln!("no '.mantle' files found");
+        err_println!("no '.mantle' files found");
         return;
     }
 
@@ -585,7 +636,7 @@ fn run_fmt_cmd(args: &[String]) {
         let src = match fs::read_to_string(path) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("error: failed to read '{}': {e}", path.display());
+                err_println!("error: failed to read '{}': {e}", path.display());
                 process::exit(1);
             }
         };
@@ -594,15 +645,15 @@ fn run_fmt_cmd(args: &[String]) {
                 if formatted != src {
                     unformatted += 1;
                     if check_only {
-                        eprintln!("would reformat '{}'", path.display());
+                        err_println!("would reformat '{}'", path.display());
                     } else if let Err(e) = fs::write(path, formatted) {
-                        eprintln!("error: failed to write '{}': {e}", path.display());
+                        err_println!("error: failed to write '{}': {e}", path.display());
                         process::exit(1);
                     }
                 }
             }
             Err(e) => {
-                eprintln!("error formatting '{}':\n{e}", path.display());
+                err_println!("error formatting '{}':\n{e}", path.display());
                 process::exit(1);
             }
         }
@@ -620,13 +671,13 @@ fn run_lsp_cmd(args: &[String]) {
             "--board" => {
                 i += 1;
                 let Some(name) = args.get(i) else {
-                    eprintln!("error: --board requires a value");
+                    err_println!("error: --board requires a value");
                     process::exit(2);
                 };
                 match BoardProfile::from_name(name) {
                     Some(b) => board = b,
                     None => {
-                        eprintln!(
+                        err_println!(
                             "error: unknown board '{name}' (supported: {})",
                             BoardProfile::supported_names()
                         );
@@ -640,14 +691,17 @@ fn run_lsp_cmd(args: &[String]) {
                 return;
             }
             other => {
-                eprintln!("error: unknown option '{other}'");
+                err_println!("error: unknown option '{other}'");
                 process::exit(2);
             }
         }
         i += 1;
     }
     if let Err(e) = lsp::run_stdio(board) {
-        eprintln!("lsp error: {e}");
+        if e.kind() == io::ErrorKind::BrokenPipe {
+            return;
+        }
+        err_println!("lsp error: {e}");
         process::exit(1);
     }
 }
@@ -661,13 +715,13 @@ fn run_init_or_new_cmd(is_new: bool, args: &[String]) {
             "--board" => {
                 i += 1;
                 let Some(bname) = args.get(i) else {
-                    eprintln!("error: --board requires a value");
+                    err_println!("error: --board requires a value");
                     process::exit(2);
                 };
                 match BoardProfile::from_name(bname) {
                     Some(b) => board = b,
                     None => {
-                        eprintln!(
+                        err_println!(
                             "error: unknown board '{bname}' (supported: {})",
                             BoardProfile::supported_names()
                         );
@@ -680,12 +734,12 @@ fn run_init_or_new_cmd(is_new: bool, args: &[String]) {
                 return;
             }
             other if other.starts_with('-') => {
-                eprintln!("error: unknown option '{other}'");
+                err_println!("error: unknown option '{other}'");
                 process::exit(2);
             }
             pos => {
                 if name_arg.is_some() {
-                    eprintln!("error: unexpected extra argument '{pos}'");
+                    err_println!("error: unexpected extra argument '{pos}'");
                     process::exit(2);
                 }
                 name_arg = Some(pos.to_owned());
@@ -696,7 +750,7 @@ fn run_init_or_new_cmd(is_new: bool, args: &[String]) {
 
     let (dir, pkg_name) = if is_new {
         let Some(n) = name_arg else {
-            eprintln!("error: 'mantle new' requires a project name (e.g. 'mantle new blinky')");
+            err_println!("error: 'mantle new' requires a project name (e.g. 'mantle new blinky')");
             process::exit(2);
         };
         let d = PathBuf::from(&n);
@@ -718,10 +772,10 @@ fn run_init_or_new_cmd(is_new: bool, args: &[String]) {
     };
 
     if let Err(e) = scaffold_project(&dir, &pkg_name, &board) {
-        eprintln!("error: {e}");
+        err_println!("error: {e}");
         process::exit(1);
     }
-    eprintln!(
+    err_println!(
         "created Mantle project '{pkg_name}' in '{}' (board: {})",
         dir.display(),
         board.name
@@ -737,12 +791,12 @@ fn run_clean_cmd(args: &[String]) {
                 return;
             }
             other if other.starts_with('-') => {
-                eprintln!("error: unknown option '{other}'");
+                err_println!("error: unknown option '{other}'");
                 process::exit(2);
             }
             p => {
                 if target.is_some() {
-                    eprintln!("error: unexpected extra argument '{p}'");
+                    err_println!("error: unexpected extra argument '{p}'");
                     process::exit(2);
                 }
                 target = Some(PathBuf::from(p));
@@ -750,9 +804,9 @@ fn run_clean_cmd(args: &[String]) {
         }
     }
     match clean_project(target.as_deref()) {
-        Ok(dir) => eprintln!("cleaned '{}'", dir.display()),
+        Ok(dir) => err_println!("cleaned '{}'", dir.display()),
         Err(e) => {
-            eprintln!("error: {e}");
+            err_println!("error: {e}");
             process::exit(1);
         }
     }

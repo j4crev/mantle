@@ -5904,3 +5904,279 @@ fn test_signed_partial_overlap_first_arm_wins() {
     assert_eq!(report.failed, 0, "stdout:\n{}", report.raw_stdout);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_mir_field_method_calls_and_rvalue_field_chains() {
+    let dir = temp_build_dir("mir_field_method_and_rvalue");
+    let src = dir.join("field_methods.mantle");
+    fs::write(
+        &src,
+        r#"
+enum ErrorCode: u8 {
+    Ok = 0,
+    Denied = 1,
+    Overflow = 2,
+}
+
+impl ErrorCode {
+    fn is_ok(self) -> bool {
+        return self == ErrorCode::Ok;
+    }
+
+    fn is_ok_ref(&self) -> bool {
+        return *self == ErrorCode::Ok;
+    }
+
+    fn code_u32(self) -> u32 {
+        return match self {
+            ErrorCode::Ok => 0,
+            ErrorCode::Denied => 1,
+            ErrorCode::Overflow => 2,
+        };
+    }
+}
+
+enum Outcome {
+    Empty,
+    Ready(u32),
+}
+
+impl Outcome {
+    fn unwrap_or(self, fallback: u32) -> u32 {
+        return match self {
+            Outcome::Empty => fallback,
+            Outcome::Ready(v) => v,
+        };
+    }
+}
+
+@bitfield(u32)
+struct Flags {
+    enable: bit 0,
+    level: bits 4..=7,
+}
+
+struct Inner {
+    status: ErrorCode,
+    val: u32,
+}
+
+impl Inner {
+    fn sum_with(self, extra: u32) -> u32 {
+        return self.val + extra + self.status.code_u32();
+    }
+
+    fn read_val(&self) -> u32 {
+        return self.val;
+    }
+
+    fn bump(&mut self, delta: u32) {
+        self.val +%= delta;
+    }
+}
+
+struct DeriveResult {
+    status: ErrorCode,
+    inner: Inner,
+    outcome: Outcome,
+    label: []const u8,
+}
+
+struct Outer {
+    inner: Inner,
+    inner_ptr: *const Inner,
+    arr: [Inner; 2],
+    flags: Flags,
+}
+
+static STATIC_INNER: Inner = Inner {
+    status: ErrorCode::Ok,
+    val: 42,
+};
+
+fn make_res(ok: bool) -> DeriveResult {
+    let st = if ok { ErrorCode::Ok } else { ErrorCode::Denied };
+    let out = if ok { Outcome::Ready(99) } else { Outcome::Empty };
+    return DeriveResult {
+        status: st,
+        inner: Inner { status: st, val: 15 },
+        outcome: out,
+        label: "mantle",
+    };
+}
+
+fn make_outer(seed: u32) -> Outer {
+    return Outer {
+        inner: Inner { status: ErrorCode::Ok, val: seed },
+        inner_ptr: &STATIC_INNER,
+        arr: [
+            Inner { status: ErrorCode::Denied, val: seed + 1 },
+            Inner { status: ErrorCode::Ok, val: seed + 2 },
+        ],
+        flags: Flags { enable: true, level: 9 },
+    };
+}
+
+fn pass_ptr(p: *const DeriveResult) -> *const DeriveResult {
+    return p;
+}
+
+@test
+fn test_field_method_calls_on_locals_and_pointers() {
+    let mut res = make_res(true);
+    let p: *const DeriveResult = &res;
+    let mp: *DeriveResult = &mut res;
+
+    assert(res.status.is_ok());
+    assert(res.status.is_ok_ref());
+    assert(p.status.is_ok());
+    assert(p.status.is_ok_ref());
+    assert((*p).status.is_ok());
+    assert_eq(p.inner.read_val(), 15);
+    assert_eq(res.inner.sum_with(5), 20);
+    assert_eq(res.outcome.unwrap_or(0), 99);
+    assert_eq(res.label.len, 6);
+
+    res.inner.bump(10);
+    assert_eq(res.inner.read_val(), 25);
+    mp.inner.bump(7);
+    assert_eq(p.inner.read_val(), 32);
+
+    assert(pass_ptr(p).status.is_ok());
+    assert(pass_ptr(p).status.is_ok_ref());
+    assert_eq(pass_ptr(p).inner.read_val(), 32);
+
+    let bad = make_res(false);
+    let bp: *const DeriveResult = &bad;
+    assert(!bad.status.is_ok());
+    assert(!bad.status.is_ok_ref());
+    assert(!bp.status.is_ok());
+    assert(!bp.status.is_ok_ref());
+    assert_eq(bad.outcome.unwrap_or(7), 7);
+}
+
+@test
+fn test_rvalue_field_access_and_chained_methods() {
+    assert(make_res(true).status == ErrorCode::Ok);
+    assert(make_res(false).status == ErrorCode::Denied);
+    assert(make_res(true).status.is_ok());
+    assert(!make_res(false).status.is_ok());
+    assert_eq(make_res(true).outcome.unwrap_or(0), 99);
+    assert_eq(make_res(false).outcome.unwrap_or(123), 123);
+    assert_eq(make_res(true).label.len, 6);
+
+    assert_eq(make_outer(100).inner.val, 100);
+    assert(make_outer(100).inner.status.is_ok());
+    assert_eq(make_outer(100).inner.sum_with(23), 123);
+    assert(!make_outer(100).arr[0].status.is_ok());
+    assert(make_outer(100).arr[1].status.is_ok());
+    assert_eq(make_outer(100).arr[1].val, 102);
+
+    let copied: Inner = make_outer(55).inner;
+    assert_eq(copied.read_val(), 55);
+    assert(copied.status.is_ok_ref());
+
+    assert(make_outer(1).inner_ptr.status.is_ok());
+    assert(make_outer(1).inner_ptr.status.is_ok_ref());
+    assert_eq(make_outer(1).inner_ptr.read_val(), 42);
+    assert(make_outer(1).flags.enable);
+    assert_eq(make_outer(1).flags.level, 9);
+}
+"#,
+    )
+    .unwrap();
+
+    let opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("build"),
+        ..CompileOptions::default()
+    };
+    let report = mantle::driver::test_file(&src, &opts)
+        .expect("MIR field method and rvalue QEMU tests failed");
+    assert_eq!(report.passed, 2, "stdout:\n{}", report.raw_stdout);
+    assert_eq!(report.failed, 0, "stdout:\n{}", report.raw_stdout);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_exits_quietly_on_broken_pipe() {
+    use std::process::{Command, Stdio};
+
+    let bin = env!("CARGO_BIN_EXE_mantle");
+
+    // Verify normal `--help` prints usage to stdout and succeeds.
+    let help_out = Command::new(bin)
+        .arg("--help")
+        .output()
+        .expect("failed to execute mantle --help");
+    assert!(
+        help_out.status.success(),
+        "`mantle --help` failed: {}",
+        String::from_utf8_lossy(&help_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&help_out.stdout).contains("USAGE:"),
+        "expected USAGE on stdout:\n{}",
+        String::from_utf8_lossy(&help_out.stdout)
+    );
+
+    let assert_broken_pipe_clean = |args: &[&str], expect_empty_stderr: bool| {
+        let (reader, writer) = std::io::pipe().expect("failed to create OS pipe");
+        // Close read end before spawn so the very first stdout write deterministically hits EPIPE.
+        drop(reader);
+        let child = Command::new(bin)
+            .args(args)
+            .stdout(Stdio::from(writer))
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("failed to spawn mantle binary");
+        let out = child
+            .wait_with_output()
+            .expect("failed to wait for mantle binary");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "`mantle {}` failed on BrokenPipe with status {:?}, stderr:\n{stderr}",
+            args.join(" "),
+            out.status
+        );
+        assert!(
+            !stderr.contains("panicked") && !stderr.contains("Broken pipe"),
+            "`mantle {}` panicked on BrokenPipe, stderr:\n{stderr}",
+            args.join(" ")
+        );
+        if expect_empty_stderr {
+            assert!(
+                stderr.is_empty(),
+                "`mantle {}` printed unexpected stderr on BrokenPipe:\n{stderr}",
+                args.join(" ")
+            );
+        }
+    };
+
+    assert_broken_pipe_clean(&["--help"], true);
+    assert_broken_pipe_clean(&["--version"], true);
+
+    // Prepare a small temp file for `size`, `size --json`, `check --emit-ll`, and `build --emit-ll`.
+    let dir = temp_build_dir("cli_broken_pipe");
+    let src = dir.join("app.mantle");
+    fs::write(
+        &src,
+        r#"
+@entry
+fn kmain() -> ! {
+    loop {}
+}
+"#,
+    )
+    .unwrap();
+    let src_str = src.to_str().unwrap();
+
+    assert_broken_pipe_clean(&["size", src_str], true);
+    assert_broken_pipe_clean(&["size", "--json", src_str], true);
+    assert_broken_pipe_clean(&["check", src_str, "--emit-ll"], true);
+    assert_broken_pipe_clean(&["build", src_str, "--emit-ll"], false);
+
+    let _ = fs::remove_dir_all(&dir);
+}
