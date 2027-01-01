@@ -389,7 +389,10 @@ impl LspServer {
                         "serverInfo".into(),
                         JsonVal::Obj(vec![
                             ("name".into(), JsonVal::Str("mantle-lsp".into())),
-                            ("version".into(), JsonVal::Str("0.1.0".into())),
+                            (
+                                "version".into(),
+                                JsonVal::Str(env!("CARGO_PKG_VERSION").into()),
+                            ),
                         ]),
                     ),
                 ]);
