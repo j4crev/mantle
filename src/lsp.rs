@@ -568,12 +568,41 @@ impl LspServer {
         bool,
         HashMap<String, PathBuf>,
     ) {
+        let canon_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let mut cur = path.parent();
         while let Some(dir) = cur {
             let candidate = dir.join("mantle.toml");
             if candidate.is_file()
                 && let Ok(m) = load_manifest(&candidate)
             {
+                if let Some(ref test) = m.test {
+                    let canon_test =
+                        std::fs::canonicalize(&test.entry).unwrap_or_else(|_| test.entry.clone());
+                    let canon_main =
+                        std::fs::canonicalize(&m.entry).unwrap_or_else(|_| m.entry.clone());
+                    let in_test_dir = test
+                        .entry
+                        .parent()
+                        .and_then(|tp| {
+                            let ctp =
+                                std::fs::canonicalize(tp).unwrap_or_else(|_| tp.to_path_buf());
+                            let croot = std::fs::canonicalize(&m.root_dir)
+                                .unwrap_or_else(|_| m.root_dir.clone());
+                            (ctp != croot && canon_main.parent() != Some(ctp.as_path()))
+                                .then_some(ctp)
+                        })
+                        .is_some_and(|ctp| canon_path.starts_with(ctp));
+                    if canon_path == canon_test || in_test_dir {
+                        let custom_ld =
+                            test.linker_script.is_some() || !test.extra_objects.is_empty();
+                        return (
+                            test.board.clone(),
+                            Some(m.root_dir),
+                            custom_ld,
+                            test.package_roots.clone(),
+                        );
+                    }
+                }
                 let custom_ld = m.linker_script.is_some() || !m.extra_objects.is_empty();
                 return (m.board, Some(m.root_dir), custom_ld, m.package_roots);
             }

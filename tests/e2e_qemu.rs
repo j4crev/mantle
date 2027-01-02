@@ -6959,3 +6959,590 @@ fn kmain() -> ! {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_cli_test_override_board_swap_cli_precedence_and_cache_isolation() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_mantle");
+    let dir = temp_build_dir("e2e_test_override");
+    let abi_dir = dir.join("abi");
+    let kit_dir = dir.join("testkit");
+    let pkg_dir = dir.join("user/netd");
+    fs::create_dir_all(&abi_dir).unwrap();
+    fs::create_dir_all(&kit_dir).unwrap();
+    fs::create_dir_all(pkg_dir.join("tests")).unwrap();
+
+    // Shared ABI package + test-only helper package
+    fs::write(
+        abi_dir.join("abi.mantle"),
+        "pub const PORT_BASE: u32 = 8080;\npub fn add_port(off: u32) -> u32 { return PORT_BASE + off; }\n",
+    )
+    .unwrap();
+    fs::write(
+        kit_dir.join("kit.mantle"),
+        "pub fn double(x: u32) -> u32 { return x * 2; }\n",
+    )
+    .unwrap();
+
+    // Custom Ring-3-like linker script for x86_64-freestanding at 0x0040_0000
+    fs::write(
+        dir.join("user/link.ld"),
+        r#"OUTPUT_ARCH(i386:x86-64)
+ENTRY(__mantle_reset)
+MEMORY {
+    RAM (rwx) : ORIGIN = 0x00400000, LENGTH = 4M
+}
+SECTIONS {
+    .text : { *(.text.reset) *(.text .text.*) } > RAM
+    .rodata : { *(.rodata .rodata.*) } > RAM
+    .data : { *(.data .data.*) } > RAM
+    .bss (NOLOAD) : {
+        __bss_start = .;
+        *(.bss .bss.*)
+        *(COMMON)
+        __bss_end = .;
+    } > RAM
+    . = ALIGN(16);
+    .stack (NOLOAD) : {
+        __stack_bottom = .;
+        . += 0x10000;
+        __stack_top = .;
+    } > RAM
+    /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) }
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        pkg_dir.join("main.mantle"),
+        r#"import abi from "abi/abi.mantle";
+
+static mut LAST: u32 = 0;
+
+@entry
+fn kmain() -> ! {
+    LAST = abi.add_port(1);
+    loop {
+        cpu_wait();
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        pkg_dir.join("tests/tests.mantle"),
+        r#"import abi from "abi/abi.mantle";
+import kit from "testkit/kit.mantle";
+
+@test
+fn test_abi_port() {
+    assert_eq(abi.add_port(20), 8100);
+}
+
+@test
+fn test_kit_double() {
+    assert_eq(kit.double(21), 42);
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        pkg_dir.join("mantle.toml"),
+        r#"[package]
+name = "rix-netd"
+entry = "main.mantle"
+
+[target]
+board = "x86_64-freestanding"
+opt = "2"
+
+[memory]
+ram = { origin = 0x0040_0000, length = "4M" }
+stack = "64K"
+linker_script = "../link.ld"
+
+[dependencies]
+abi = { path = "../../abi" }
+
+[test]
+entry = "tests/tests.mantle"
+board = "x86_64-pvh"
+ram = { origin = 0x0010_0000, length = "64M" }
+stack = "64K"
+
+[test.dependencies]
+testkit = { path = "../../testkit" }
+"#,
+    )
+    .unwrap();
+
+    let pkg_str = pkg_dir.to_str().unwrap();
+
+    // 1. `mantle build <pkg>` ignores `[test]` and links main.mantle at 0x0040_0000 with ../link.ld
+    let build_out = Command::new(bin)
+        .args(["build", pkg_str])
+        .output()
+        .expect("run mantle build");
+    let build_stderr = String::from_utf8_lossy(&build_out.stderr);
+    assert!(
+        build_out.status.success(),
+        "mantle build failed:\n{build_stderr}"
+    );
+    assert!(
+        build_stderr.contains("entry 0x004000"),
+        "expected custom linker script entry in 0x0040_0000 region, got:\n{build_stderr}"
+    );
+    let main_elf = pkg_dir.join(".mantle/build/main.elf");
+    let main_elf_bytes_before = fs::read(&main_elf).expect("main.elf exists");
+
+    // 2. `mantle check <pkg>` and `mantle size <pkg>` ignore `[test]`
+    let check_out = Command::new(bin)
+        .args(["check", pkg_str])
+        .output()
+        .expect("run mantle check");
+    assert!(
+        check_out.status.success(),
+        "mantle check failed:\n{}",
+        String::from_utf8_lossy(&check_out.stderr)
+    );
+    let size_out = Command::new(bin)
+        .args(["size", "--json", pkg_str])
+        .output()
+        .expect("run mantle size");
+    assert!(size_out.status.success());
+    let size_stdout = String::from_utf8_lossy(&size_out.stdout);
+    assert!(
+        size_stdout.contains("\"board\": \"x86_64-freestanding\""),
+        "mantle size should use base board, got:\n{size_stdout}"
+    );
+
+    // 3. `mantle test <pkg>` uses `[test]` (x86_64-pvh in QEMU, drops ../link.ld, uses tests/tests.mantle + testkit)
+    let test_out = Command::new(bin)
+        .args(["test", pkg_str])
+        .output()
+        .expect("run mantle test");
+    let test_stdout = String::from_utf8_lossy(&test_out.stdout);
+    let test_stderr = String::from_utf8_lossy(&test_out.stderr);
+    assert!(
+        test_out.status.success(),
+        "mantle test with [test] override failed:\nstdout:\n{test_stdout}\nstderr:\n{test_stderr}"
+    );
+    assert!(
+        test_stdout.contains("test test_abi_port ... ok")
+            && test_stdout.contains("test test_kit_double ... ok")
+            && test_stdout.contains("2 passed; 0 failed"),
+        "unexpected test output:\n{test_stdout}"
+    );
+
+    // 4. Cache & artifact isolation: main.elf untouched, test artifacts under .mantle/build/test/
+    let main_elf_bytes_after = fs::read(&main_elf).expect("main.elf still exists");
+    assert_eq!(
+        main_elf_bytes_before, main_elf_bytes_after,
+        "mantle test must not clobber .mantle/build/main.elf"
+    );
+    assert!(
+        pkg_dir.join(".mantle/build/test/tests_test.elf").is_file(),
+        "expected isolated test ELF under .mantle/build/test/"
+    );
+
+    // 5. CLI precedence over `[test]`: --host, --board, --opt, --filter
+    let host_out = Command::new(bin)
+        .args(["test", "--host", pkg_str, "--filter", "kit_double"])
+        .output()
+        .expect("run mantle test --host");
+    let host_stdout = String::from_utf8_lossy(&host_out.stdout);
+    assert!(
+        host_out.status.success(),
+        "mantle test --host failed:\nstdout:\n{host_stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&host_out.stderr)
+    );
+    assert!(
+        host_stdout.contains("running 1 tests")
+            && host_stdout.contains("test test_kit_double ... ok"),
+        "unexpected --host --filter output:\n{host_stdout}"
+    );
+
+    let rv_out = Command::new(bin)
+        .args([
+            "test",
+            pkg_str,
+            "--board",
+            "riscv64-qemu-virt",
+            "--opt",
+            "0",
+        ])
+        .output()
+        .expect("run mantle test --board riscv64-qemu-virt");
+    let rv_stdout = String::from_utf8_lossy(&rv_out.stdout);
+    assert!(
+        rv_out.status.success(),
+        "mantle test --board override failed:\nstdout:\n{rv_stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&rv_out.stderr)
+    );
+    assert!(
+        rv_stdout.contains("2 passed; 0 failed"),
+        "unexpected riscv64 override output:\n{rv_stdout}"
+    );
+
+    // 6. Portable POSIX-relative mantle.lock
+    let lock = fs::read_to_string(pkg_dir.join("mantle.lock")).expect("mantle.lock exists");
+    assert!(lock.contains("source = \"path:../../abi\""));
+    assert!(lock.contains("source = \"path:../../testkit\""));
+    assert!(!lock.contains(dir.to_str().unwrap()));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_cli_workspace_parallel_check_build_test_size_clean_and_broken_pipe() {
+    use std::process::{Command, Stdio};
+
+    let bin = env!("CARGO_BIN_EXE_mantle");
+    let dir = temp_build_dir("e2e_workspace");
+
+    // Member 1: abi (library-only, NO @test functions)
+    let abi_dir = dir.join("abi");
+    fs::create_dir_all(&abi_dir).unwrap();
+    fs::write(
+        abi_dir.join("mantle.toml"),
+        "[package]\nname = \"rix-abi\"\nentry = \"lib.mantle\"\n[target]\nboard = \"riscv64-qemu-virt\"\n",
+    )
+    .unwrap();
+    fs::write(
+        abi_dir.join("types.mantle"),
+        "pub fn inc(x: u32) -> u32 { return x + 1; }\n",
+    )
+    .unwrap();
+    fs::write(
+        abi_dir.join("lib.mantle"),
+        "import types from \"types.mantle\";\n@entry\nfn kmain() -> ! { let _ = types.inc(1); loop { cpu_wait(); } }\n",
+    )
+    .unwrap();
+
+    // Member 2: kernel (has @test directly)
+    let kern_dir = dir.join("kernel");
+    fs::create_dir_all(&kern_dir).unwrap();
+    fs::write(
+        kern_dir.join("mantle.toml"),
+        "[package]\nname = \"rix-kernel\"\nentry = \"main.mantle\"\n[target]\nboard = \"riscv64-qemu-virt\"\n[dependencies]\nabi = { path = \"../abi\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        kern_dir.join("main.mantle"),
+        "import abi from \"abi/types.mantle\";\n@test\nfn test_kern_inc() { assert_eq(abi.inc(9), 10); }\n@entry\nfn kmain() -> ! { loop { cpu_wait(); } }\n",
+    )
+    .unwrap();
+
+    // Member 3: user/netd (x86_64-freestanding with [test] override on x86_64-pvh)
+    let netd_dir = dir.join("user/netd");
+    fs::create_dir_all(netd_dir.join("tests")).unwrap();
+    fs::write(
+        netd_dir.join("mantle.toml"),
+        r#"[package]
+name = "rix-netd"
+entry = "main.mantle"
+
+[target]
+board = "x86_64-freestanding"
+
+[dependencies]
+abi = { path = "../../abi" }
+
+[test]
+entry = "tests/tests.mantle"
+board = "x86_64-pvh"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        netd_dir.join("main.mantle"),
+        "import abi from \"abi/types.mantle\";\n@entry\nfn kmain() -> ! { let _ = abi.inc(2); loop { cpu_wait(); } }\n",
+    )
+    .unwrap();
+    fs::write(
+        netd_dir.join("tests/tests.mantle"),
+        "import abi from \"abi/types.mantle\";\n@test\nfn test_netd_inc() { assert_eq(abi.inc(41), 42); }\n",
+    )
+    .unwrap();
+
+    // Member 4: user/calc (discovered via trailing glob `user/*`)
+    let calc_dir = dir.join("user/calc");
+    fs::create_dir_all(&calc_dir).unwrap();
+    fs::write(
+        calc_dir.join("mantle.toml"),
+        "[package]\nname = \"rix-calc\"\nentry = \"main.mantle\"\n[target]\nboard = \"riscv64-qemu-virt\"\n",
+    )
+    .unwrap();
+    fs::write(
+        calc_dir.join("main.mantle"),
+        "@test\nfn test_calc_mul() { assert_eq(6 * 7, 42); }\n@entry\nfn kmain() -> ! { loop { cpu_wait(); } }\n",
+    )
+    .unwrap();
+
+    // Root workspace manifest
+    fs::write(
+        dir.join("mantle.toml"),
+        r#"[workspace]
+members = [
+    "abi",
+    "kernel",
+    "user/*",
+]
+"#,
+    )
+    .unwrap();
+
+    let ws_str = dir.to_str().unwrap();
+
+    // 1. Parallel `mantle check` with `-j 2`: deterministic member order
+    let check_out = Command::new(bin)
+        .args(["check", ws_str, "-j", "2"])
+        .output()
+        .expect("workspace check");
+    let check_err = String::from_utf8_lossy(&check_out.stderr);
+    assert!(
+        check_out.status.success(),
+        "workspace check failed:\n{check_err}"
+    );
+    let p_abi = check_err.find("ok: rix-abi (abi)").expect("abi line");
+    let p_kern = check_err
+        .find("ok: rix-kernel (kernel)")
+        .expect("kernel line");
+    let p_calc = check_err
+        .find("ok: rix-calc (user/calc)")
+        .expect("calc line");
+    let p_netd = check_err
+        .find("ok: rix-netd (user/netd)")
+        .expect("netd line");
+    assert!(
+        p_abi < p_kern && p_kern < p_calc && p_calc < p_netd,
+        "non-deterministic order:\n{check_err}"
+    );
+    assert!(check_err.contains("workspace check: 4 ok, 0 failed (4 members)"));
+
+    // 2. Parallel `mantle build` with `--jobs 2`
+    let build_out = Command::new(bin)
+        .args(["build", ws_str, "--jobs", "2"])
+        .output()
+        .expect("workspace build");
+    let build_err = String::from_utf8_lossy(&build_out.stderr);
+    assert!(
+        build_out.status.success(),
+        "workspace build failed:\n{build_err}"
+    );
+    assert!(build_err.contains("workspace build: 4 ok, 0 failed (4 members)"));
+    assert!(abi_dir.join(".mantle/build/lib.elf").is_file());
+    assert!(netd_dir.join(".mantle/build/main.elf").is_file());
+
+    // 3. Parallel `mantle test` with `-j 2`: skips `rix-abi` cleanly, runs QEMU tests including `[test]` override on `rix-netd`
+    let test_out = Command::new(bin)
+        .args(["test", ws_str, "-j", "2"])
+        .output()
+        .expect("workspace test");
+    let test_stdout = String::from_utf8_lossy(&test_out.stdout);
+    let test_stderr = String::from_utf8_lossy(&test_out.stderr);
+    assert!(
+        test_out.status.success(),
+        "workspace test failed:\nstdout:\n{test_stdout}\nstderr:\n{test_stderr}"
+    );
+    assert!(test_stdout.contains("=== rix-abi (abi) — skipped (no @test functions) ==="));
+    assert!(test_stdout.contains("test test_kern_inc ... ok"));
+    assert!(test_stdout.contains("test test_calc_mul ... ok"));
+    assert!(test_stdout.contains("test test_netd_inc ... ok"));
+    assert!(
+        test_stdout
+            .contains("workspace test result: ok. 3 passed; 0 failed; 1 skipped (4 members)")
+    );
+
+    // 4. Workspace `mantle test --filter` + `--host`
+    let flt_out = Command::new(bin)
+        .args(["test", "--host", ws_str, "--filter", "netd_inc", "-j2"])
+        .output()
+        .expect("workspace test --host --filter");
+    let flt_stdout = String::from_utf8_lossy(&flt_out.stdout);
+    assert!(
+        flt_out.status.success(),
+        "workspace test --host --filter failed:\nstdout:\n{flt_stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&flt_out.stderr)
+    );
+    assert!(flt_stdout.contains("test test_netd_inc ... ok"));
+    assert!(
+        flt_stdout.contains("workspace test result: ok. 1 passed; 0 failed; 3 skipped (4 members)")
+    );
+
+    // Unmatched `--filter` across whole workspace must exit non-zero
+    let miss_out = Command::new(bin)
+        .args(["test", ws_str, "--filter", "definitely_missing_test"])
+        .output()
+        .expect("workspace test unmatched filter");
+    assert_eq!(miss_out.status.code(), Some(1));
+
+    // 5. Workspace `mantle size --json -j 2`: valid JSON with all 4 members in order
+    let size_out = Command::new(bin)
+        .args(["size", "--json", ws_str, "-j", "2"])
+        .output()
+        .expect("workspace size --json");
+    let size_stdout = String::from_utf8_lossy(&size_out.stdout);
+    assert!(
+        size_out.status.success(),
+        "workspace size --json failed:\n{}",
+        String::from_utf8_lossy(&size_out.stderr)
+    );
+    assert!(size_stdout.trim_start().starts_with('{') && size_stdout.trim_end().ends_with('}'));
+    assert!(size_stdout.contains("\"members\": ["));
+    assert!(size_stdout.contains("\"name\": \"rix-abi\""));
+    assert!(size_stdout.contains("\"name\": \"rix-netd\""));
+    assert!(size_stdout.contains("\"path\": \"user/netd\""));
+    assert!(size_stdout.contains("\"board\": \"x86_64-freestanding\""));
+    // Validate JSON strictly with python3 if available on PATH
+    if let Ok(py) = Command::new("python3")
+        .args([
+            "-c",
+            "import json, sys; d = json.load(sys.stdin); assert [m['name'] for m in d['members']] == ['rix-abi', 'rix-kernel', 'rix-calc', 'rix-netd']; assert all('text_bytes' in m['size'] for m in d['members'])",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        use std::io::Write;
+        let mut child = py;
+        child.stdin.take().unwrap().write_all(size_stdout.as_bytes()).unwrap();
+        let py_out = child.wait_with_output().unwrap();
+        assert!(
+            py_out.status.success(),
+            "workspace size --json produced invalid JSON:\n{size_stdout}\npython3 stderr:\n{}",
+            String::from_utf8_lossy(&py_out.stderr)
+        );
+    }
+
+    // 6. `--workspace` and `-p` / `--member` from inside a member directory
+    let from_member_ws = Command::new(bin)
+        .current_dir(&netd_dir)
+        .args(["check", "--workspace", "-j", "2"])
+        .output()
+        .expect("check --workspace from member");
+    assert!(
+        from_member_ws.status.success(),
+        "check --workspace from member failed:\n{}",
+        String::from_utf8_lossy(&from_member_ws.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&from_member_ws.stderr)
+            .contains("workspace check: 4 ok, 0 failed (4 members)")
+    );
+
+    let single_member = Command::new(bin)
+        .current_dir(&netd_dir)
+        .args(["test", "-p", "rix-calc", "--host"])
+        .output()
+        .expect("test -p from sibling member");
+    let single_stdout = String::from_utf8_lossy(&single_member.stdout);
+    assert!(
+        single_member.status.success(),
+        "test -p failed:\nstdout:\n{single_stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&single_member.stderr)
+    );
+    assert!(single_stdout.contains("test test_calc_mul ... ok"));
+    assert!(single_stdout.contains("(1 members)"));
+
+    // 7. BrokenPipe safety on workspace `size --json` (exits 0 quietly)
+    {
+        let (reader, writer) = std::io::pipe().expect("pipe");
+        drop(reader);
+        let child = Command::new(bin)
+            .args(["size", "--json", ws_str, "-j", "2"])
+            .stdout(Stdio::from(writer))
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn workspace size --json");
+        let out = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "workspace size --json failed on BrokenPipe: {:?}\n{stderr}",
+            out.status
+        );
+        assert!(
+            !stderr.contains("panicked") && !stderr.contains("Broken pipe"),
+            "workspace size --json panicked on BrokenPipe:\n{stderr}"
+        );
+    }
+
+    // 8. Error propagation + BrokenPipe must NOT clobber failing exit code 1 (les_c15fc4517a2e279c)
+    fs::write(
+        calc_dir.join("main.mantle"),
+        "@test\nfn test_calc_fail() { assert_eq(1, 2); }\n@entry\nfn kmain() -> ! { loop { cpu_wait(); } }\n",
+    )
+    .unwrap();
+    let fail_out = Command::new(bin)
+        .args(["test", "--host", ws_str, "-j", "2"])
+        .output()
+        .expect("failing workspace test");
+    assert_eq!(fail_out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&fail_out.stdout)
+            .contains("workspace test result: FAILED. 2 passed; 1 failed; 1 skipped (4 members)")
+    );
+
+    {
+        let (reader, writer) = std::io::pipe().expect("pipe");
+        drop(reader);
+        let child = Command::new(bin)
+            .args(["test", "--host", ws_str, "-j", "2"])
+            .stdout(Stdio::from(writer))
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn failing workspace test");
+        let out = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "failing workspace test must still exit 1 on BrokenPipe, stderr:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("panicked") && !stderr.contains("Broken pipe"),
+            "failing workspace test panicked on BrokenPipe:\n{stderr}"
+        );
+    }
+
+    // 8b. Error propagation on `mantle check <ws> -j 2`
+    fs::write(
+        calc_dir.join("main.mantle"),
+        "fn bad() -> u32 { return \"nope\"; }\n",
+    )
+    .unwrap();
+    let bad_check = Command::new(bin)
+        .args(["check", ws_str, "-j", "2"])
+        .output()
+        .expect("failing workspace check");
+    assert_eq!(bad_check.status.code(), Some(1));
+    let bad_check_err = String::from_utf8_lossy(&bad_check.stderr);
+    assert!(
+        bad_check_err.contains("FAIL: rix-calc (user/calc)")
+            && bad_check_err.contains("workspace check: 3 ok, 1 failed (4 members)"),
+        "unexpected failing workspace check output:\n{bad_check_err}"
+    );
+
+    // 9. `mantle clean <ws>` cleans `.mantle/` across all workspace members
+    let clean_out = Command::new(bin)
+        .args(["clean", ws_str])
+        .output()
+        .expect("workspace clean");
+    assert!(
+        clean_out.status.success(),
+        "workspace clean failed:\n{}",
+        String::from_utf8_lossy(&clean_out.stderr)
+    );
+    assert!(!abi_dir.join(".mantle").exists());
+    assert!(!kern_dir.join(".mantle").exists());
+    assert!(!netd_dir.join(".mantle").exists());
+    assert!(!calc_dir.join(".mantle").exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}

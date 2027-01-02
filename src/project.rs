@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -13,6 +13,19 @@ pub enum DependencySpec {
     Git { url: String, rev: String },
 }
 
+/// Optional per-package `[test]` override profile loaded from `mantle.toml`.
+/// Applied strictly by `mantle test` (`check`, `build`, `run`, `size`, `disasm` ignore it).
+#[derive(Debug, Clone)]
+pub struct TestProfile {
+    pub entry: PathBuf,
+    pub board: BoardProfile,
+    pub opt: OptLevel,
+    pub linker_script: Option<PathBuf>,
+    pub extra_objects: Vec<PathBuf>,
+    pub dependencies: BTreeMap<String, DependencySpec>,
+    pub package_roots: HashMap<String, PathBuf>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProjectManifest {
     pub root_dir: PathBuf,
@@ -25,9 +38,37 @@ pub struct ProjectManifest {
     pub extra_objects: Vec<PathBuf>,
     pub dependencies: BTreeMap<String, DependencySpec>,
     pub package_roots: HashMap<String, PathBuf>,
+    pub test: Option<TestProfile>,
 }
 
-/// Loads and parses a `mantle.toml` manifest file (zero external dependencies).
+/// A resolved member package declared under `[workspace].members`.
+#[derive(Debug, Clone)]
+pub struct WorkspaceMember {
+    /// Workspace-relative POSIX path (e.g. `"user/netd"` or `"abi"`).
+    pub rel_path: String,
+    /// Directory containing the member's `mantle.toml`.
+    pub dir: PathBuf,
+    /// Full path to the member's `mantle.toml`.
+    pub manifest_path: PathBuf,
+    /// Member package name (`[package].name`, or directory basename fallback).
+    pub name: String,
+}
+
+/// A parsed `[workspace]` manifest.
+#[derive(Debug, Clone)]
+pub struct WorkspaceManifest {
+    pub root_dir: PathBuf,
+    pub members: Vec<WorkspaceMember>,
+}
+
+/// Result of loading a `mantle.toml` that may be either a single package or a workspace.
+#[derive(Debug, Clone)]
+pub enum LoadedManifest {
+    Package(Box<ProjectManifest>),
+    Workspace(WorkspaceManifest),
+}
+
+/// Loads and parses a `mantle.toml` package manifest file (zero external dependencies).
 pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
     let raw = fs::read_to_string(manifest_path)
         .map_err(|e| format!("failed to read '{}': {e}", manifest_path.display()))?;
@@ -73,15 +114,40 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
     let mut extra_objects: Vec<PathBuf> = Vec::new();
     let mut dependencies: BTreeMap<String, DependencySpec> = BTreeMap::new();
 
+    // Optional `[test]` and `[test.dependencies]` override accumulators
+    let mut has_test_section = false;
+    let mut test_entry_rel: Option<String> = None;
+    let mut test_board_override: Option<BoardProfile> = None;
+    let mut test_opt_override: Option<OptLevel> = None;
+    let mut test_ram_origin_override: Option<u64> = None;
+    let mut test_ram_length_override: Option<u64> = None;
+    let mut test_flash_origin_override: Option<u64> = None;
+    let mut test_flash_length_override: Option<u64> = None;
+    let mut test_stack_override: Option<u64> = None;
+    let mut test_linker_script_override: Option<Option<PathBuf>> = None;
+    let mut test_extra_objects_override: Option<Vec<PathBuf>> = None;
+    let mut test_runner_override: Option<Vec<String>> = None;
+    let mut test_privilege_override: Option<PrivilegeMode> = None;
+    let mut test_smp_override: Option<bool> = None;
+    let mut test_clang_flags_override: Option<Vec<String>> = None;
+    let mut test_dependencies: BTreeMap<String, DependencySpec> = BTreeMap::new();
+
+    let mut has_workspace_section = false;
+    let mut has_package_section = false;
+
+    let logical_lines = parse_logical_lines(&raw, manifest_path)?;
     let mut section = String::new();
-    for (idx, raw_line) in raw.lines().enumerate() {
-        let line_no = idx + 1;
-        let line = strip_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
+    for (line_no, line) in logical_lines {
         if line.starts_with('[') && line.ends_with(']') {
             section = line[1..line.len() - 1].trim().to_owned();
+            match section.as_str() {
+                "workspace" => has_workspace_section = true,
+                "test" | "test.dependencies" => {
+                    has_test_section = true;
+                    has_package_section = true;
+                }
+                _ => has_package_section = true,
+            }
             continue;
         }
         let Some((k, v)) = line.split_once('=') else {
@@ -95,6 +161,10 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
         let val = v.trim();
 
         match (section.as_str(), key) {
+            ("workspace", "members" | "exclude") => {
+                // Validated when loaded as a workspace; ignored if a hybrid manifest also has [package].
+                let _ = parse_toml_string_array(val, manifest_path, line_no)?;
+            }
             ("package", "name") => name = parse_toml_string(val, manifest_path, line_no)?,
             ("package", "entry") => entry_rel = parse_toml_string(val, manifest_path, line_no)?,
             ("target", "board") => {
@@ -142,30 +212,15 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
                 ptr_bits_override = Some(bits as u8);
             }
             ("target", "has_fpu") => {
-                has_fpu_override = Some(match val {
-                    "true" => true,
-                    "false" => false,
-                    _ => {
-                        return Err(format!(
-                            "{}:{}: target.has_fpu must be 'true' or 'false'",
-                            manifest_path.display(),
-                            line_no
-                        ));
-                    }
-                });
+                has_fpu_override = Some(parse_toml_bool(
+                    val,
+                    "target.has_fpu",
+                    manifest_path,
+                    line_no,
+                )?);
             }
             ("target", "smp") => {
-                smp_override = Some(match val {
-                    "true" => true,
-                    "false" => false,
-                    _ => {
-                        return Err(format!(
-                            "{}:{}: target.smp must be 'true' or 'false'",
-                            manifest_path.display(),
-                            line_no
-                        ));
-                    }
-                });
+                smp_override = Some(parse_toml_bool(val, "target.smp", manifest_path, line_no)?);
             }
             ("target", "privilege") => {
                 let p = parse_toml_string(val, manifest_path, line_no)?;
@@ -204,28 +259,7 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
                 irq_hw_frame_override = Some(parse_size_or_int(val, manifest_path, line_no)?);
             }
             ("target", "runner") => {
-                if val.starts_with('[') {
-                    let parts = parse_toml_string_array(val, manifest_path, line_no)?;
-                    if parts.is_empty() {
-                        return Err(format!(
-                            "{}:{}: target.runner cannot be empty",
-                            manifest_path.display(),
-                            line_no
-                        ));
-                    }
-                    runner_override = Some(parts);
-                } else {
-                    let cmd = parse_toml_string(val, manifest_path, line_no)?;
-                    let parts: Vec<String> = cmd.split_whitespace().map(|s| s.to_owned()).collect();
-                    if parts.is_empty() {
-                        return Err(format!(
-                            "{}:{}: target.runner cannot be empty",
-                            manifest_path.display(),
-                            line_no
-                        ));
-                    }
-                    runner_override = Some(parts);
-                }
+                runner_override = Some(parse_runner(val, "target.runner", manifest_path, line_no)?);
             }
             ("memory", "flash") => {
                 let (orig, len) = parse_region_table(val, "flash", manifest_path, line_no)?;
@@ -262,6 +296,92 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
                 validate_dep_name(dep_name, manifest_path, line_no)?;
                 let spec = parse_dependency_spec(val, &root_dir, manifest_path, line_no)?;
                 dependencies.insert(dep_name.to_owned(), spec);
+            }
+            ("test", "entry") => {
+                test_entry_rel = Some(parse_toml_string(val, manifest_path, line_no)?);
+            }
+            ("test", "board") => {
+                let bname = parse_toml_string(val, manifest_path, line_no)?;
+                let tb = BoardProfile::from_name(&bname).ok_or_else(|| {
+                    format!(
+                        "{}:{}: unknown board '{bname}' in [test].board",
+                        manifest_path.display(),
+                        line_no
+                    )
+                })?;
+                test_board_override = Some(tb);
+            }
+            ("test", "opt") => {
+                let o = parse_toml_string(val, manifest_path, line_no)?;
+                let parsed = OptLevel::parse(&o).ok_or_else(|| {
+                    format!(
+                        "{}:{}: invalid [test].opt level '{o}' (expected '0', '2', or 'z')",
+                        manifest_path.display(),
+                        line_no
+                    )
+                })?;
+                test_opt_override = Some(parsed);
+            }
+            ("test", "ram") => {
+                let (orig, len) = parse_region_table(val, "ram", manifest_path, line_no)?;
+                if let Some(o) = orig {
+                    test_ram_origin_override = Some(o);
+                }
+                if let Some(l) = len {
+                    test_ram_length_override = Some(l);
+                }
+            }
+            ("test", "flash") => {
+                let (orig, len) = parse_region_table(val, "flash", manifest_path, line_no)?;
+                if let Some(o) = orig {
+                    test_flash_origin_override = Some(o);
+                }
+                if let Some(l) = len {
+                    test_flash_length_override = Some(l);
+                }
+            }
+            ("test", "stack") => {
+                test_stack_override = Some(parse_size_or_int(val, manifest_path, line_no)?);
+            }
+            ("test", "linker_script") => {
+                let rel = parse_toml_string(val, manifest_path, line_no)?;
+                test_linker_script_override = Some(if rel.is_empty() {
+                    None
+                } else {
+                    Some(root_dir.join(rel))
+                });
+            }
+            ("test", "extra_objects" | "libs") => {
+                let items = parse_toml_string_array(val, manifest_path, line_no)?;
+                let resolved = items.into_iter().map(|rel| root_dir.join(rel)).collect();
+                test_extra_objects_override = Some(resolved);
+            }
+            ("test", "runner") => {
+                test_runner_override =
+                    Some(parse_runner(val, "test.runner", manifest_path, line_no)?);
+            }
+            ("test", "privilege") => {
+                let p = parse_toml_string(val, manifest_path, line_no)?;
+                let mode = PrivilegeMode::parse(&p).ok_or_else(|| {
+                    format!(
+                        "{}:{}: invalid test.privilege '{p}' (expected 'machine', 'supervisor', 'el1', 'el2', or 'default')",
+                        manifest_path.display(),
+                        line_no
+                    )
+                })?;
+                test_privilege_override = Some(mode);
+            }
+            ("test", "smp") => {
+                test_smp_override = Some(parse_toml_bool(val, "test.smp", manifest_path, line_no)?);
+            }
+            ("test", "clang_flags") => {
+                test_clang_flags_override =
+                    Some(parse_toml_string_array(val, manifest_path, line_no)?);
+            }
+            ("test.dependencies", dep_name) => {
+                validate_dep_name(dep_name, manifest_path, line_no)?;
+                let spec = parse_dependency_spec(val, &root_dir, manifest_path, line_no)?;
+                test_dependencies.insert(dep_name.to_owned(), spec);
             }
             ("memory", custom_name) if val.starts_with('{') => {
                 let reg = parse_custom_region_inline(custom_name, val, manifest_path, line_no)?;
@@ -307,17 +427,12 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
                             parse_toml_string(val, manifest_path, line_no)?;
                     }
                     "noload" => {
-                        extra_region_builders[pos].noload = match val {
-                            "true" => true,
-                            "false" => false,
-                            _ => {
-                                return Err(format!(
-                                    "{}:{}: memory.{reg_name}.noload must be 'true' or 'false'",
-                                    manifest_path.display(),
-                                    line_no
-                                ));
-                            }
-                        };
+                        extra_region_builders[pos].noload = parse_toml_bool(
+                            val,
+                            &format!("memory.{reg_name}.noload"),
+                            manifest_path,
+                            line_no,
+                        )?;
                     }
                     "sections" => {
                         extra_region_builders[pos].sections =
@@ -340,6 +455,13 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
                 ));
             }
         }
+    }
+
+    if has_workspace_section && !has_package_section {
+        return Err(format!(
+            "{}: workspace manifest defines '[workspace]' without a '[package]' section",
+            manifest_path.display()
+        ));
     }
 
     if let Some(triple) = triple_override {
@@ -482,10 +604,103 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
         });
     }
 
-    let package_roots = if dependencies.is_empty() {
-        HashMap::new()
+    let (package_roots, test_package_roots) =
+        if dependencies.is_empty() && test_dependencies.is_empty() {
+            (HashMap::new(), HashMap::new())
+        } else {
+            resolve_all_dependencies(&root_dir, &dependencies, &test_dependencies)?
+        };
+
+    let test = if has_test_section {
+        let board_swapped = test_board_override
+            .as_ref()
+            .is_some_and(|tb| tb.name != board.name);
+        let mut test_board = if board_swapped {
+            test_board_override.unwrap()
+        } else {
+            board.clone()
+        };
+        let mut test_linker_script = if board_swapped {
+            None
+        } else {
+            linker_script.clone()
+        };
+        let mut test_extra_objects = if board_swapped {
+            Vec::new()
+        } else {
+            extra_objects.clone()
+        };
+
+        if let Some(smp) = test_smp_override {
+            test_board.smp = smp;
+        }
+        if let Some(priv_mode) = test_privilege_override {
+            test_board.privilege = priv_mode;
+        }
+        test_board
+            .validate_privilege()
+            .map_err(|e| format!("{}: [test] {e}", manifest_path.display()))?;
+        if let Some(cf) = test_clang_flags_override {
+            test_board.extra_clang_flags = cf;
+        }
+        if let Some(r) = test_runner_override {
+            test_board.runner = Some(r);
+        }
+        if let Some(orig) = test_flash_origin_override {
+            test_board.flash_origin = Some(orig);
+        }
+        if let Some(len) = test_flash_length_override {
+            test_board.flash_length = Some(len);
+        }
+        if test_board.flash_origin.is_some() != test_board.flash_length.is_some() {
+            return Err(format!(
+                "{}: [test].flash requires both 'origin' and 'length'",
+                manifest_path.display()
+            ));
+        }
+        if let Some(orig) = test_ram_origin_override {
+            test_board.ram_origin = orig;
+        }
+        if let Some(len) = test_ram_length_override {
+            test_board.ram_length = len;
+        }
+        if let Some(stk) = test_stack_override {
+            if stk == 0 {
+                return Err(format!(
+                    "{}: [test].stack must be greater than 0",
+                    manifest_path.display()
+                ));
+            }
+            test_board.stack_size = stk;
+        }
+        if let Some(ls) = test_linker_script_override {
+            test_linker_script = ls;
+        }
+        if let Some(objs) = test_extra_objects_override {
+            test_extra_objects = objs;
+        }
+
+        let mut merged_test_deps = dependencies.clone();
+        for (k, v) in test_dependencies {
+            merged_test_deps.insert(k, v);
+        }
+
+        let test_entry = match test_entry_rel {
+            Some(rel) => root_dir.join(rel),
+            None => root_dir.join(&entry_rel),
+        };
+
+        Some(TestProfile {
+            entry: test_entry,
+            board: test_board,
+            opt: test_opt_override.unwrap_or(opt),
+            linker_script: test_linker_script,
+            extra_objects: test_extra_objects,
+            dependencies: merged_test_deps,
+            package_roots: test_package_roots,
+        })
     } else {
-        resolve_dependencies(&root_dir, &dependencies)?
+        None
     };
 
     Ok(ProjectManifest {
@@ -499,6 +714,7 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
         extra_objects,
         dependencies,
         package_roots,
+        test,
     })
 }
 
@@ -519,6 +735,440 @@ impl ProjectManifest {
             package_roots: self.package_roots.clone(),
         }
     }
+
+    /// Returns the entry file to compile when running `mantle test`.
+    /// Uses `[test].entry` when configured, falling back to `[package].entry`.
+    pub fn test_entry(&self) -> &Path {
+        self.test
+            .as_ref()
+            .map(|t| t.entry.as_path())
+            .unwrap_or(self.entry.as_path())
+    }
+
+    /// Returns `CompileOptions` for `mantle test`, applying `[test]` overrides (if present)
+    /// and isolating build artifacts in `.mantle/build/test` so normal build caches are never clobbered.
+    pub fn to_test_compile_options(&self) -> CompileOptions {
+        if let Some(ref test) = self.test {
+            CompileOptions {
+                board: test.board.clone(),
+                opt: test.opt,
+                format: OutputFormat::Elf,
+                host: false,
+                emit_ll: false,
+                emit_ld: false,
+                debug_info: false,
+                output: None,
+                build_dir: self.root_dir.join(".mantle/build/test"),
+                linker_script: test.linker_script.clone(),
+                extra_objects: test.extra_objects.clone(),
+                package_roots: test.package_roots.clone(),
+            }
+        } else {
+            let mut opts = self.to_compile_options();
+            opts.build_dir = self.root_dir.join(".mantle/build/test");
+            opts
+        }
+    }
+}
+
+/// Returns `true` if `manifest_path` declares a `[workspace]` section.
+pub fn manifest_has_workspace(manifest_path: &Path) -> Result<bool, String> {
+    let raw = fs::read_to_string(manifest_path)
+        .map_err(|e| format!("failed to read '{}': {e}", manifest_path.display()))?;
+    for (_, line) in parse_logical_lines(&raw, manifest_path)? {
+        if line.starts_with('[') && line.ends_with(']') {
+            let sec = line[1..line.len() - 1].trim();
+            if sec == "workspace" {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Walks up ancestor directories from `start` looking for a `mantle.toml` containing `[workspace]`.
+pub fn find_ancestor_workspace(start: &Path) -> Result<Option<PathBuf>, String> {
+    let start_dir = if start.is_file() {
+        start
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    } else {
+        start.to_path_buf()
+    };
+    let abs = fs::canonicalize(&start_dir).unwrap_or(start_dir);
+    let mut cur = Some(abs.as_path());
+    while let Some(dir) = cur {
+        let candidate = dir.join("mantle.toml");
+        if candidate.is_file() && manifest_has_workspace(&candidate)? {
+            return Ok(Some(candidate));
+        }
+        cur = dir.parent();
+    }
+    Ok(None)
+}
+
+/// Loads `manifest_path` as either a `[workspace]` or a single `ProjectManifest`.
+pub fn load_project_or_workspace(manifest_path: &Path) -> Result<LoadedManifest, String> {
+    if manifest_has_workspace(manifest_path)? {
+        Ok(LoadedManifest::Workspace(load_workspace(manifest_path)?))
+    } else {
+        Ok(LoadedManifest::Package(Box::new(load_manifest(
+            manifest_path,
+        )?)))
+    }
+}
+
+/// Parses a `[workspace]` manifest and expands explicit member paths and trailing `/*` globs.
+pub fn load_workspace(manifest_path: &Path) -> Result<WorkspaceManifest, String> {
+    let raw = fs::read_to_string(manifest_path)
+        .map_err(|e| format!("failed to read '{}': {e}", manifest_path.display()))?;
+    let root_dir = manifest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+
+    let logical_lines = parse_logical_lines(&raw, manifest_path)?;
+    let mut has_workspace = false;
+    let mut member_patterns: Option<Vec<String>> = None;
+    let mut exclude_patterns: Vec<String> = Vec::new();
+    let mut section = String::new();
+
+    for (line_no, line) in logical_lines {
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_owned();
+            if section == "workspace" {
+                has_workspace = true;
+            }
+            continue;
+        }
+        if section != "workspace" {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            return Err(format!(
+                "{}:{}: expected 'key = value'",
+                manifest_path.display(),
+                line_no
+            ));
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "members" => {
+                member_patterns = Some(parse_toml_string_array(val, manifest_path, line_no)?);
+            }
+            "exclude" => {
+                exclude_patterns = parse_toml_string_array(val, manifest_path, line_no)?;
+            }
+            other => {
+                return Err(format!(
+                    "{}:{}: unknown config key '[workspace].{other}' (expected 'members' or 'exclude')",
+                    manifest_path.display(),
+                    line_no
+                ));
+            }
+        }
+    }
+
+    if !has_workspace {
+        return Err(format!(
+            "{}: missing '[workspace]' section",
+            manifest_path.display()
+        ));
+    }
+    let patterns = member_patterns.ok_or_else(|| {
+        format!(
+            "{}: '[workspace]' requires 'members = [...]'",
+            manifest_path.display()
+        )
+    })?;
+    if patterns.is_empty() {
+        return Err(format!(
+            "{}: '[workspace].members' cannot be empty",
+            manifest_path.display()
+        ));
+    }
+
+    let mut excluded: HashSet<PathBuf> = HashSet::new();
+    for pat in &exclude_patterns {
+        for (dir, _) in expand_workspace_pattern(&root_dir, pat, manifest_path, true)? {
+            let canon = fs::canonicalize(&dir).unwrap_or(dir);
+            excluded.insert(canon);
+        }
+    }
+
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut members: Vec<WorkspaceMember> = Vec::new();
+    for pat in &patterns {
+        let expanded = expand_workspace_pattern(&root_dir, pat, manifest_path, false)?;
+        for (dir, rel_path) in expanded {
+            let canon = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            if excluded.contains(&canon) || !seen.insert(canon) {
+                continue;
+            }
+            let member_manifest = dir.join("mantle.toml");
+            if is_virtual_workspace(&member_manifest)? {
+                return Err(format!(
+                    "{}: workspace member '{}' ('{}') is itself a virtual workspace, not a package",
+                    manifest_path.display(),
+                    rel_path,
+                    member_manifest.display()
+                ));
+            }
+            let name = peek_package_name(&member_manifest, &dir)?;
+            members.push(WorkspaceMember {
+                rel_path,
+                dir,
+                manifest_path: member_manifest,
+                name,
+            });
+        }
+    }
+
+    if members.is_empty() {
+        return Err(format!(
+            "{}: '[workspace].members' resolved to zero packages",
+            manifest_path.display()
+        ));
+    }
+
+    Ok(WorkspaceManifest { root_dir, members })
+}
+
+impl WorkspaceManifest {
+    /// Selects workspace members matching `filters` (by package name, relative path, or unique
+    /// directory basename). When `filters` is empty, returns all workspace members in order.
+    pub fn select_members(&self, filters: &[String]) -> Result<Vec<WorkspaceMember>, String> {
+        if filters.is_empty() {
+            return Ok(self.members.clone());
+        }
+        let mut selected_indices: Vec<usize> = Vec::new();
+        for raw_filter in filters {
+            let norm = normalize_rel_path(raw_filter);
+            let mut matched: Vec<usize> = self
+                .members
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.name == *raw_filter || m.rel_path == norm)
+                .map(|(idx, _)| idx)
+                .collect();
+            if matched.is_empty() {
+                matched = self
+                    .members
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| {
+                        m.dir
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|base| base == norm)
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect();
+                if matched.len() > 1 {
+                    let choices: Vec<String> = matched
+                        .iter()
+                        .map(|&idx| {
+                            format!(
+                                "{} ({})",
+                                self.members[idx].name, self.members[idx].rel_path
+                            )
+                        })
+                        .collect();
+                    return Err(format!(
+                        "ambiguous workspace member '{raw_filter}'; matches: {}",
+                        choices.join(", ")
+                    ));
+                }
+            }
+            if matched.is_empty() {
+                let avail: Vec<String> = self
+                    .members
+                    .iter()
+                    .map(|m| format!("{} ({})", m.name, m.rel_path))
+                    .collect();
+                return Err(format!(
+                    "workspace member '{raw_filter}' not found (available: {})",
+                    avail.join(", ")
+                ));
+            }
+            for idx in matched {
+                if !selected_indices.contains(&idx) {
+                    selected_indices.push(idx);
+                }
+            }
+        }
+        Ok(selected_indices
+            .into_iter()
+            .map(|idx| self.members[idx].clone())
+            .collect())
+    }
+}
+
+/// Removes `.mantle` build directories for each selected workspace member (and optionally root).
+pub fn clean_workspace(
+    ws: &WorkspaceManifest,
+    members: &[WorkspaceMember],
+    include_root: bool,
+) -> Result<Vec<PathBuf>, String> {
+    let mut cleaned = Vec::new();
+    for m in members {
+        cleaned.push(clean_project(Some(&m.dir))?);
+    }
+    if include_root {
+        let root_mantle = ws.root_dir.join(".mantle");
+        if root_mantle.exists() {
+            cleaned.push(clean_project(Some(&ws.root_dir))?);
+        }
+    }
+    Ok(cleaned)
+}
+
+fn normalize_rel_path(p: &str) -> String {
+    let s = p.replace('\\', "/");
+    let s = s.trim_start_matches("./");
+    let s = s.trim_end_matches('/');
+    if s.is_empty() {
+        ".".to_owned()
+    } else {
+        s.to_owned()
+    }
+}
+
+fn expand_workspace_pattern(
+    root_dir: &Path,
+    pattern: &str,
+    manifest_path: &Path,
+    allow_empty: bool,
+) -> Result<Vec<(PathBuf, String)>, String> {
+    let norm = normalize_rel_path(pattern);
+    if norm == "*" || norm.ends_with("/*") {
+        let prefix = if norm == "*" {
+            ""
+        } else {
+            &norm[..norm.len() - 2]
+        };
+        if prefix.contains('*') {
+            return Err(format!(
+                "{}: unsupported glob pattern '{pattern}' in [workspace] (only explicit paths and trailing '/*' globs are supported)",
+                manifest_path.display()
+            ));
+        }
+        let search_dir = if prefix.is_empty() {
+            root_dir.to_path_buf()
+        } else {
+            root_dir.join(prefix)
+        };
+        if !search_dir.is_dir() {
+            if allow_empty {
+                return Ok(Vec::new());
+            }
+            return Err(format!(
+                "{}: workspace member glob '{pattern}' base directory '{}' does not exist",
+                manifest_path.display(),
+                search_dir.display()
+            ));
+        }
+        let mut entries: Vec<(String, PathBuf)> = Vec::new();
+        let rd = fs::read_dir(&search_dir)
+            .map_err(|e| format!("failed to read '{}': {e}", search_dir.display()))?;
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(|s| s.to_owned()) else {
+                continue;
+            };
+            if name.starts_with('.') || name == "target" {
+                continue;
+            }
+            if p.join("mantle.toml").is_file() {
+                let rel = if prefix.is_empty() {
+                    name
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                entries.push((rel, p));
+            }
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        if entries.is_empty() && !allow_empty {
+            return Err(format!(
+                "{}: workspace member glob '{pattern}' matched no packages containing 'mantle.toml'",
+                manifest_path.display()
+            ));
+        }
+        return Ok(entries.into_iter().map(|(rel, p)| (p, rel)).collect());
+    }
+
+    if norm.contains('*') {
+        return Err(format!(
+            "{}: unsupported glob pattern '{pattern}' in [workspace] (only explicit paths and trailing '/*' globs are supported)",
+            manifest_path.display()
+        ));
+    }
+
+    let dir = if norm == "." {
+        root_dir.to_path_buf()
+    } else {
+        root_dir.join(&norm)
+    };
+    if !dir.join("mantle.toml").is_file() {
+        if allow_empty {
+            return Ok(Vec::new());
+        }
+        return Err(format!(
+            "{}: workspace member '{pattern}' has no 'mantle.toml' at '{}'",
+            manifest_path.display(),
+            dir.join("mantle.toml").display()
+        ));
+    }
+    Ok(vec![(dir, norm)])
+}
+
+fn is_virtual_workspace(manifest_path: &Path) -> Result<bool, String> {
+    let raw = fs::read_to_string(manifest_path)
+        .map_err(|e| format!("failed to read '{}': {e}", manifest_path.display()))?;
+    let mut has_ws = false;
+    let mut has_pkg = false;
+    for (_, line) in parse_logical_lines(&raw, manifest_path)? {
+        if line.starts_with('[') && line.ends_with(']') {
+            let sec = line[1..line.len() - 1].trim();
+            if sec == "workspace" {
+                has_ws = true;
+            } else {
+                has_pkg = true;
+            }
+        }
+    }
+    Ok(has_ws && !has_pkg)
+}
+
+fn peek_package_name(manifest_path: &Path, dir: &Path) -> Result<String, String> {
+    let raw = fs::read_to_string(manifest_path)
+        .map_err(|e| format!("failed to read '{}': {e}", manifest_path.display()))?;
+    let mut section = String::new();
+    for (line_no, line) in parse_logical_lines(&raw, manifest_path)? {
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_owned();
+            continue;
+        }
+        if section == "package"
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim() == "name"
+        {
+            return parse_toml_string(v.trim(), manifest_path, line_no);
+        }
+    }
+    Ok(dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mantle_app")
+        .to_owned())
 }
 
 /// Resolves an `import` path relative to `cur_dir`, falling back to declared `[dependencies]`
@@ -549,92 +1199,119 @@ pub fn resolve_import_path(
     direct
 }
 
-fn resolve_dependencies(
+fn resolve_single_dependency(
     root_dir: &Path,
-    deps: &BTreeMap<String, DependencySpec>,
-) -> Result<HashMap<String, PathBuf>, String> {
-    let mut roots = HashMap::new();
-    let mut lock_body =
-        String::from("# Auto-generated by Mantle — deterministic dependency lockfile\n");
-
-    for (name, spec) in deps {
-        match spec {
-            DependencySpec::Path(p) => {
-                if !p.exists() {
+    name: &str,
+    spec: &DependencySpec,
+) -> Result<(PathBuf, String), String> {
+    match spec {
+        DependencySpec::Path(p) => {
+            if !p.exists() {
+                return Err(format!(
+                    "dependency '{name}' path '{}' does not exist",
+                    p.display()
+                ));
+            }
+            let canon = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+            let lock_rel = p
+                .strip_prefix(root_dir)
+                .unwrap_or(p)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let entry = format!("\n[[package]]\nname = \"{name}\"\nsource = \"path:{lock_rel}\"\n");
+            Ok((canon, entry))
+        }
+        DependencySpec::Git { url, rev } => {
+            let short_rev: String = rev
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(16)
+                .collect();
+            let deps_dir = root_dir.join(".mantle/deps");
+            let checkout_dir = deps_dir.join(format!("{name}-{short_rev}"));
+            let marker = checkout_dir.join(".mantle_rev");
+            let already_ok = checkout_dir.is_dir()
+                && fs::read_to_string(&marker)
+                    .ok()
+                    .is_some_and(|s| s.trim() == rev);
+            if !already_ok {
+                fs::create_dir_all(&deps_dir)
+                    .map_err(|e| format!("failed to create '{}': {e}", deps_dir.display()))?;
+                if checkout_dir.exists() {
+                    let _ = fs::remove_dir_all(&checkout_dir);
+                }
+                let clone = Command::new("git")
+                    .args(["clone", "--no-checkout", url])
+                    .arg(&checkout_dir)
+                    .output()
+                    .map_err(|e| format!("failed to run 'git' for dependency '{name}': {e}"))?;
+                if !clone.status.success() {
                     return Err(format!(
-                        "dependency '{name}' path '{}' does not exist",
-                        p.display()
+                        "git clone failed for dependency '{name}' ({url}):\n{}",
+                        String::from_utf8_lossy(&clone.stderr)
                     ));
                 }
-                let canon = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-                roots.insert(name.clone(), canon);
-                let lock_rel = p
-                    .strip_prefix(root_dir)
-                    .unwrap_or(p)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                lock_body.push_str(&format!(
-                    "\n[[package]]\nname = \"{name}\"\nsource = \"path:{lock_rel}\"\n"
-                ));
-            }
-            DependencySpec::Git { url, rev } => {
-                let short_rev: String = rev
-                    .chars()
-                    .filter(|c| c.is_ascii_alphanumeric())
-                    .take(16)
-                    .collect();
-                let deps_dir = root_dir.join(".mantle/deps");
-                let checkout_dir = deps_dir.join(format!("{name}-{short_rev}"));
-                let marker = checkout_dir.join(".mantle_rev");
-                let already_ok = checkout_dir.is_dir()
-                    && fs::read_to_string(&marker)
-                        .ok()
-                        .is_some_and(|s| s.trim() == rev);
-                if !already_ok {
-                    fs::create_dir_all(&deps_dir)
-                        .map_err(|e| format!("failed to create '{}': {e}", deps_dir.display()))?;
-                    if checkout_dir.exists() {
-                        let _ = fs::remove_dir_all(&checkout_dir);
-                    }
-                    let clone = Command::new("git")
-                        .args(["clone", "--no-checkout", url])
-                        .arg(&checkout_dir)
-                        .output()
-                        .map_err(|e| format!("failed to run 'git' for dependency '{name}': {e}"))?;
-                    if !clone.status.success() {
-                        return Err(format!(
-                            "git clone failed for dependency '{name}' ({url}):\n{}",
-                            String::from_utf8_lossy(&clone.stderr)
-                        ));
-                    }
-                    let co = Command::new("git")
-                        .current_dir(&checkout_dir)
-                        .args(["checkout", "--detach", rev])
-                        .output()
-                        .map_err(|e| format!("failed to checkout rev '{rev}' for '{name}': {e}"))?;
-                    if !co.status.success() {
-                        return Err(format!(
-                            "git checkout '{rev}' failed for dependency '{name}':\n{}",
-                            String::from_utf8_lossy(&co.stderr)
-                        ));
-                    }
-                    let _ = fs::write(&marker, format!("{rev}\n"));
-                }
-                let resolved_sha = Command::new("git")
+                let co = Command::new("git")
                     .current_dir(&checkout_dir)
-                    .args(["rev-parse", "HEAD"])
+                    .args(["checkout", "--detach", rev])
                     .output()
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-                    .unwrap_or_else(|| rev.clone());
-                let canon = fs::canonicalize(&checkout_dir).unwrap_or(checkout_dir);
-                roots.insert(name.clone(), canon);
-                lock_body.push_str(&format!(
-                    "\n[[package]]\nname = \"{name}\"\nsource = \"git+{url}\"\nrev = \"{resolved_sha}\"\n"
-                ));
+                    .map_err(|e| format!("failed to checkout rev '{rev}' for '{name}': {e}"))?;
+                if !co.status.success() {
+                    return Err(format!(
+                        "git checkout '{rev}' failed for dependency '{name}':\n{}",
+                        String::from_utf8_lossy(&co.stderr)
+                    ));
+                }
+                let _ = fs::write(&marker, format!("{rev}\n"));
             }
+            let resolved_sha = Command::new("git")
+                .current_dir(&checkout_dir)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                .unwrap_or_else(|| rev.clone());
+            let canon = fs::canonicalize(&checkout_dir).unwrap_or(checkout_dir);
+            let entry = format!(
+                "\n[[package]]\nname = \"{name}\"\nsource = \"git+{url}\"\nrev = \"{resolved_sha}\"\n"
+            );
+            Ok((canon, entry))
         }
+    }
+}
+
+type PackageRootsMap = HashMap<String, PathBuf>;
+
+fn resolve_all_dependencies(
+    root_dir: &Path,
+    base_deps: &BTreeMap<String, DependencySpec>,
+    test_deps: &BTreeMap<String, DependencySpec>,
+) -> Result<(PackageRootsMap, PackageRootsMap), String> {
+    let mut base_roots = HashMap::new();
+    let mut lock_entries: Vec<(String, String)> = Vec::new();
+
+    for (name, spec) in base_deps {
+        let (canon, entry) = resolve_single_dependency(root_dir, name, spec)?;
+        base_roots.insert(name.clone(), canon);
+        lock_entries.push((name.clone(), entry));
+    }
+
+    let mut test_roots = base_roots.clone();
+    for (name, spec) in test_deps {
+        let (canon, entry) = resolve_single_dependency(root_dir, name, spec)?;
+        test_roots.insert(name.clone(), canon);
+        if base_deps.get(name) != Some(spec) {
+            lock_entries.push((name.clone(), entry));
+        }
+    }
+
+    lock_entries.sort();
+    lock_entries.dedup();
+    let mut lock_body =
+        String::from("# Auto-generated by Mantle — deterministic dependency lockfile\n");
+    for (_, entry) in lock_entries {
+        lock_body.push_str(&entry);
     }
 
     let lock_path = root_dir.join("mantle.lock");
@@ -642,7 +1319,7 @@ fn resolve_dependencies(
     if existing.as_deref() != Some(lock_body.as_str()) {
         let _ = fs::write(&lock_path, lock_body);
     }
-    Ok(roots)
+    Ok((base_roots, test_roots))
 }
 
 fn validate_dep_name(name: &str, path: &Path, line_no: usize) -> Result<(), String> {
@@ -1037,15 +1714,142 @@ fn parse_custom_region_inline(
     })
 }
 
+fn parse_logical_lines(raw: &str, manifest_path: &Path) -> Result<Vec<(usize, String)>, String> {
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let mut start_line = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+
+    for (idx, raw_line) in raw.lines().enumerate() {
+        let line_no = idx + 1;
+        let stripped = strip_comment(raw_line).trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        if buf.is_empty() {
+            start_line = line_no;
+            buf.push_str(stripped);
+        } else {
+            buf.push(' ');
+            buf.push_str(stripped);
+        }
+        let mut in_quotes = false;
+        let mut escaped = false;
+        for b in stripped.bytes() {
+            if in_quotes {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_quotes = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => in_quotes = true,
+                b'[' => bracket_depth += 1,
+                b']' => {
+                    if bracket_depth == 0 {
+                        return Err(format!(
+                            "{}:{}: unexpected ']'",
+                            manifest_path.display(),
+                            line_no
+                        ));
+                    }
+                    bracket_depth -= 1;
+                }
+                b'{' => brace_depth += 1,
+                b'}' => {
+                    if brace_depth == 0 {
+                        return Err(format!(
+                            "{}:{}: unexpected '}}'",
+                            manifest_path.display(),
+                            line_no
+                        ));
+                    }
+                    brace_depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        if bracket_depth == 0 && brace_depth == 0 {
+            out.push((start_line, std::mem::take(&mut buf)));
+        }
+    }
+
+    if !buf.is_empty() {
+        return Err(format!(
+            "{}:{}: unterminated array or inline table",
+            manifest_path.display(),
+            start_line
+        ));
+    }
+    Ok(out)
+}
+
+fn parse_toml_bool(val: &str, field: &str, path: &Path, line_no: usize) -> Result<bool, String> {
+    match val {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(format!(
+            "{}:{}: {field} must be 'true' or 'false'",
+            path.display(),
+            line_no
+        )),
+    }
+}
+
+fn parse_runner(
+    val: &str,
+    field: &str,
+    manifest_path: &Path,
+    line_no: usize,
+) -> Result<Vec<String>, String> {
+    if val.starts_with('[') {
+        let parts = parse_toml_string_array(val, manifest_path, line_no)?;
+        if parts.is_empty() {
+            return Err(format!(
+                "{}:{}: {field} cannot be empty",
+                manifest_path.display(),
+                line_no
+            ));
+        }
+        Ok(parts)
+    } else {
+        let cmd = parse_toml_string(val, manifest_path, line_no)?;
+        let parts: Vec<String> = cmd.split_whitespace().map(|s| s.to_owned()).collect();
+        if parts.is_empty() {
+            return Err(format!(
+                "{}:{}: {field} cannot be empty",
+                manifest_path.display(),
+                line_no
+            ));
+        }
+        Ok(parts)
+    }
+}
+
 fn strip_comment(line: &str) -> &str {
     let mut in_quotes = false;
+    let mut escaped = false;
     let bytes = line.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        match bytes[i] {
-            b'"' => in_quotes = !in_quotes,
-            b'#' if !in_quotes => return &line[..i],
-            _ => {}
+        let b = bytes[i];
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+        } else if b == b'"' {
+            in_quotes = true;
+        } else if b == b'#' {
+            return &line[..i];
         }
         i += 1;
     }
@@ -1071,8 +1875,33 @@ fn parse_toml_string_array(val: &str, path: &Path, line_no: usize) -> Result<Vec
                 line_no
             )
         })?;
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (i, b) in inner.bytes().enumerate() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_quotes = true,
+            b',' => {
+                parts.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&inner[start..]);
     let mut out = Vec::new();
-    for part in inner.split(',') {
+    for part in parts {
         let p = part.trim();
         if p.is_empty() {
             continue;

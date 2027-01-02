@@ -257,7 +257,18 @@ ram = { origin = 0x8000_0000, length = "128M" }
 stack = "64K"
 # Escape hatch:
 # linker_script = "custom.ld"
+
+# Optional per-package `[test]` target override (scoped strictly to `mantle test`; isolated in `.mantle/build/test/`):
+# [test]
+# entry = "tests/tests.mantle"
+# board = "x86_64-pvh"
+# ram = { origin = 0x0010_0000, length = "64M" }
+# stack = "64K"
+# [test.dependencies]
+# testkit = { path = "../testkit" }
 ```
+
+Multi-package repositories can also declare a root `[workspace]` manifest (`members = ["abi", "kernel", "user/*"]`, optional `exclude = [...]`) to run `check`, `build`, `test`, `size [--json]`, and `clean` across members in parallel via pure-Rust `std::thread` (`-j <N>` / `--jobs <N>`, `--workspace`, `-p`/`--member`).
 
 ### Generated `link.ld` Guarantees
 From the active board/memory config, Mantle generates `.mantle/build/link.ld`:
@@ -359,9 +370,13 @@ mantle build <file.mantle> [options]            # Emit ELF binary
   --format <elf|bin|hex|obj>                # Output format (`obj` with `--host`)
   --emit-ll                                 # Keep/print generated LLVM IR
   --emit-ld                                 # Keep/print generated link.ld
+  --workspace                               # Run across all members of enclosing `[workspace]`
+  -p, --member <name-or-path>               # Select workspace member(s) (repeatable)
+  -j, --jobs <N>                            # Parallel worker threads for workspace commands
   -o <path>                                 # Output path
 mantle run   <file.mantle> [options]        # Build + boot in QEMU, stream UART
-mantle test  <file.mantle> [--host] [opts]  # Run `@test` in QEMU or natively on host CPU
+mantle test  <file.mantle> [--host] [opts]  # Run `@test` in QEMU (using `[test]` override if set) or natively on host CPU
+mantle size  [target] [--json] [opts]       # Section sizes & `.stack_sizes` tree (or `{ "members": [...] }` JSON for workspaces)
 ```
 
 Diagnostics include file, line/column, underlined source snippet, and concrete fix hints, e.g.:

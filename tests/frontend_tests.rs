@@ -8700,3 +8700,369 @@ return cb(x);
         "expected hover to show custom effects, got:\n{hover_json}"
     );
 }
+
+#[test]
+fn test_override_manifest_parsing_inheritance_and_lsp() {
+    use mantle::driver::OptLevel;
+    use mantle::layout::PrivilegeMode;
+    use mantle::project::load_manifest;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "mantle_test_override_manifest_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let pkg = tmp.join("user/netd");
+    let abi = tmp.join("abi");
+    let testkit = tmp.join("testkit");
+    std::fs::create_dir_all(pkg.join("tests")).unwrap();
+    std::fs::create_dir_all(&abi).unwrap();
+    std::fs::create_dir_all(&testkit).unwrap();
+
+    std::fs::write(abi.join("types.mantle"), "pub const MAGIC: u32 = 42;\n").unwrap();
+    std::fs::write(
+        testkit.join("kit.mantle"),
+        "pub fn expect_magic(v: u32) -> bool { return v == 42; }\n",
+    )
+    .unwrap();
+    std::fs::write(tmp.join("user/link.ld"), "ENTRY(_start)\n").unwrap();
+    std::fs::write(
+        pkg.join("main.mantle"),
+        "import types from \"abi/types.mantle\";\n@entry\nfn kmain() -> ! {\n    let _ = types.MAGIC;\n    loop { cpu_wait(); }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("tests/tests.mantle"),
+        "import types from \"abi/types.mantle\";\nimport kit from \"testkit/kit.mantle\";\n@test\nfn test_magic() {\n    assert(kit.expect_magic(types.MAGIC));\n}\n",
+    )
+    .unwrap();
+
+    // 1. Board swap in `[test]`: clears base linker_script, extra_objects, smp, clang_flags
+    std::fs::write(
+        pkg.join("mantle.toml"),
+        r#"[package]
+name = "rix-netd"
+entry = "main.mantle"
+
+[target]
+board = "x86_64-freestanding"
+opt = "2"
+smp = true
+clang_flags = ["-DPROD"]
+extra_objects = ["../crt0.o"]
+
+[memory]
+ram = { origin = 0x0040_0000, length = "4M" }
+stack = "64K"
+linker_script = "../link.ld"
+
+[dependencies]
+abi = { path = "../../abi" }
+
+[test]
+entry = "tests/tests.mantle"
+board = "x86_64-pvh"
+ram = { origin = 0x0010_0000, length = "64M" }
+stack = "128K"
+
+[test.dependencies]
+testkit = { path = "../../testkit" }
+"#,
+    )
+    .unwrap();
+
+    let m = load_manifest(&pkg.join("mantle.toml")).expect("load manifest with [test]");
+    // Base target is untouched by [test]
+    assert_eq!(m.name, "rix-netd");
+    assert_eq!(m.entry, pkg.join("main.mantle"));
+    assert_eq!(m.board.name, "x86_64-freestanding");
+    assert!(!m.board.pvh_boot);
+    assert_eq!(m.board.ram_origin, 0x0040_0000);
+    assert_eq!(m.board.ram_length, 4 * 1024 * 1024);
+    assert_eq!(m.board.stack_size, 64 * 1024);
+    assert!(m.board.smp);
+    assert_eq!(m.board.extra_clang_flags, vec!["-DPROD"]);
+    assert_eq!(m.linker_script, Some(pkg.join("../link.ld")));
+    assert_eq!(m.extra_objects, vec![pkg.join("../crt0.o")]);
+    assert!(m.package_roots.contains_key("abi"));
+    assert!(!m.package_roots.contains_key("testkit"));
+
+    let base_opts = m.to_compile_options();
+    assert_eq!(base_opts.build_dir, pkg.join(".mantle/build"));
+
+    // Test profile swaps board, clears linker_script/extra_objects/smp/clang_flags, merges deps, isolates build_dir
+    assert_eq!(m.test_entry(), pkg.join("tests/tests.mantle"));
+    let test_opts = m.to_test_compile_options();
+    assert_eq!(test_opts.board.name, "x86_64-pvh");
+    assert!(test_opts.board.pvh_boot);
+    assert_eq!(test_opts.board.ram_origin, 0x0010_0000);
+    assert_eq!(test_opts.board.ram_length, 64 * 1024 * 1024);
+    assert_eq!(test_opts.board.stack_size, 128 * 1024);
+    assert!(!test_opts.board.smp);
+    assert_eq!(
+        test_opts.board.extra_clang_flags,
+        BoardProfile::x86_64_pvh().extra_clang_flags
+    );
+    assert_eq!(test_opts.opt, OptLevel::O2);
+    assert!(test_opts.linker_script.is_none());
+    assert!(test_opts.extra_objects.is_empty());
+    assert_eq!(test_opts.build_dir, pkg.join(".mantle/build/test"));
+    assert!(test_opts.package_roots.contains_key("abi"));
+    assert!(test_opts.package_roots.contains_key("testkit"));
+
+    // mantle.lock uses portable POSIX-relative paths (les_72cc8d0c48fd39a6)
+    let lock = std::fs::read_to_string(pkg.join("mantle.lock")).expect("mantle.lock written");
+    assert!(
+        lock.contains("source = \"path:../../abi\"")
+            && lock.contains("source = \"path:../../testkit\""),
+        "unexpected mantle.lock:\n{lock}"
+    );
+    assert!(
+        !lock.contains(tmp.to_str().unwrap()),
+        "mantle.lock must not contain absolute paths:\n{lock}"
+    );
+
+    // 2. LSP does not break on manifests with [test] & [test.dependencies] (both main and test files)
+    let mut server = mantle::lsp::LspServer::new(BoardProfile::riscv64_qemu_virt());
+    for (p, src_path) in [
+        (pkg.join("main.mantle"), pkg.join("main.mantle")),
+        (
+            pkg.join("tests/tests.mantle"),
+            pkg.join("tests/tests.mantle"),
+        ),
+    ] {
+        let uri = format!("file://{}", p.display());
+        let src_text = std::fs::read_to_string(&src_path).unwrap();
+        let open = mantle::lsp::JsonVal::Obj(vec![
+            ("jsonrpc".into(), mantle::lsp::JsonVal::Str("2.0".into())),
+            (
+                "method".into(),
+                mantle::lsp::JsonVal::Str("textDocument/didOpen".into()),
+            ),
+            (
+                "params".into(),
+                mantle::lsp::JsonVal::Obj(vec![(
+                    "textDocument".into(),
+                    mantle::lsp::JsonVal::Obj(vec![
+                        ("uri".into(), mantle::lsp::JsonVal::Str(uri)),
+                        ("text".into(), mantle::lsp::JsonVal::Str(src_text)),
+                    ]),
+                )]),
+            ),
+        ]);
+        let (msgs, _) = server.handle_message(&open);
+        let json: String = msgs.iter().map(|msg| msg.serialize()).collect();
+        assert!(
+            json.contains("\"diagnostics\":[]"),
+            "expected zero LSP diagnostics for {}, got:\n{json}",
+            p.display()
+        );
+    }
+
+    // 3. Same-board `[test]` inherits base board/linker_script/extra_objects and applies overrides
+    std::fs::write(
+        pkg.join("mantle.toml"),
+        r#"[package]
+name = "same-board"
+entry = "main.mantle"
+
+[target]
+board = "riscv64-qemu-virt"
+opt = "2"
+
+[memory]
+linker_script = "../link.ld"
+
+[build]
+extra_objects = ["../crt0.o"]
+
+[test]
+opt = "0"
+stack = "256K"
+privilege = "supervisor"
+smp = true
+clang_flags = ["-DTEST_MODE"]
+runner = ["qemu-system-riscv64", "-kernel", "{elf}"]
+"#,
+    )
+    .unwrap();
+    let m2 = load_manifest(&pkg.join("mantle.toml")).expect("same-board [test]");
+    let t2 = m2.to_test_compile_options();
+    assert_eq!(t2.board.name, "riscv64-qemu-virt");
+    assert_eq!(t2.opt, OptLevel::O0);
+    assert_eq!(t2.board.stack_size, 256 * 1024);
+    assert_eq!(t2.board.privilege, PrivilegeMode::Supervisor);
+    assert!(t2.board.smp);
+    assert_eq!(t2.board.extra_clang_flags, vec!["-DTEST_MODE"]);
+    assert_eq!(
+        t2.board.runner,
+        Some(vec![
+            "qemu-system-riscv64".to_owned(),
+            "-kernel".to_owned(),
+            "{elf}".to_owned()
+        ])
+    );
+    assert_eq!(t2.linker_script, Some(pkg.join("../link.ld")));
+    assert_eq!(t2.extra_objects, vec![pkg.join("../crt0.o")]);
+
+    // 4. Explicit clearing of linker_script and extra_objects when keeping same board
+    std::fs::write(
+        pkg.join("mantle.toml"),
+        r#"[package]
+name = "clear-test"
+entry = "main.mantle"
+[target]
+board = "riscv64-qemu-virt"
+[memory]
+linker_script = "../link.ld"
+[build]
+extra_objects = ["../crt0.o"]
+[test]
+linker_script = ""
+extra_objects = []
+"#,
+    )
+    .unwrap();
+    let m3 = load_manifest(&pkg.join("mantle.toml")).expect("clear [test]");
+    let t3 = m3.to_test_compile_options();
+    assert!(t3.linker_script.is_none());
+    assert!(t3.extra_objects.is_empty());
+
+    // 5. Validation errors in [test]
+    std::fs::write(
+        pkg.join("mantle.toml"),
+        "[package]\nname = \"bad\"\n[test]\nboard = \"x86_64-pvh\"\nprivilege = \"supervisor\"\n",
+    )
+    .unwrap();
+    assert!(load_manifest(&pkg.join("mantle.toml")).is_err());
+
+    std::fs::write(
+        pkg.join("mantle.toml"),
+        "[package]\nname = \"bad\"\n[test]\nstack = 0\n",
+    )
+    .unwrap();
+    assert!(load_manifest(&pkg.join("mantle.toml")).is_err());
+
+    std::fs::write(
+        pkg.join("mantle.toml"),
+        "[package]\nname = \"bad\"\n[test]\nunknown_key = \"x\"\n",
+    )
+    .unwrap();
+    assert!(load_manifest(&pkg.join("mantle.toml")).is_err());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn workspace_manifest_parsing_globs_selection_and_errors() {
+    use mantle::project::{
+        LoadedManifest, find_ancestor_workspace, load_manifest, load_project_or_workspace,
+        load_workspace,
+    };
+
+    let tmp = std::env::temp_dir().join(format!("mantle_ws_manifest_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    for (dir, name) in [
+        ("abi", "rix-abi"),
+        ("kernel", "rix-kernel"),
+        ("user/netd", "rix-netd"),
+        ("user/cowstore", "rix-cowstore"),
+        ("user/experimental", "rix-exp"),
+    ] {
+        let p = tmp.join(dir);
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(
+            p.join("mantle.toml"),
+            format!("[package]\nname = \"{name}\"\nentry = \"main.mantle\"\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            p.join("main.mantle"),
+            "@entry\nfn kmain() -> ! { loop {} }\n",
+        )
+        .unwrap();
+    }
+
+    // Multi-line members array with comments, trailing comma, trailing glob, overlap dedup, and exclude
+    std::fs::write(
+        tmp.join("mantle.toml"),
+        r#"[workspace]
+members = [
+    "abi",          # shared types
+    "kernel",
+    "user/netd",    # explicit before glob (should dedup)
+    "user/*",
+]
+exclude = [
+    "user/experimental",
+]
+"#,
+    )
+    .unwrap();
+
+    // Virtual workspace rejected by load_manifest, loaded as Workspace by load_project_or_workspace
+    assert!(load_manifest(&tmp.join("mantle.toml")).is_err());
+    let ws = match load_project_or_workspace(&tmp.join("mantle.toml")).expect("load workspace") {
+        LoadedManifest::Workspace(w) => w,
+        LoadedManifest::Package(_) => panic!("expected Workspace"),
+    };
+    let rels: Vec<&str> = ws.members.iter().map(|m| m.rel_path.as_str()).collect();
+    let names: Vec<&str> = ws.members.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(rels, vec!["abi", "kernel", "user/netd", "user/cowstore"]);
+    assert_eq!(
+        names,
+        vec!["rix-abi", "rix-kernel", "rix-netd", "rix-cowstore"]
+    );
+
+    // Ancestor discovery from nested member directory
+    let found = find_ancestor_workspace(&tmp.join("user/netd"))
+        .expect("find ancestor")
+        .expect("workspace found");
+    assert_eq!(
+        std::fs::canonicalize(found).unwrap(),
+        std::fs::canonicalize(tmp.join("mantle.toml")).unwrap()
+    );
+
+    // Member selection by name, rel_path, ./rel_path, and unique basename
+    let by_name = ws.select_members(&["rix-netd".into()]).unwrap();
+    assert_eq!(by_name.len(), 1);
+    assert_eq!(by_name[0].rel_path, "user/netd");
+
+    let by_path = ws.select_members(&["./user/cowstore/".into()]).unwrap();
+    assert_eq!(by_path.len(), 1);
+    assert_eq!(by_path[0].name, "rix-cowstore");
+
+    let by_base = ws.select_members(&["netd".into(), "abi".into()]).unwrap();
+    assert_eq!(by_base.len(), 2);
+    assert_eq!(by_base[0].name, "rix-netd");
+    assert_eq!(by_base[1].name, "rix-abi");
+
+    assert!(ws.select_members(&["nonexistent".into()]).is_err());
+
+    // Error cases: empty members, unsupported glob, missing member, unknown key
+    std::fs::write(tmp.join("bad1.toml"), "[workspace]\nmembers = []\n").unwrap();
+    assert!(load_workspace(&tmp.join("bad1.toml")).is_err());
+
+    std::fs::write(
+        tmp.join("bad2.toml"),
+        "[workspace]\nmembers = [\"user/*/sub\"]\n",
+    )
+    .unwrap();
+    assert!(load_workspace(&tmp.join("bad2.toml")).is_err());
+
+    std::fs::write(
+        tmp.join("bad3.toml"),
+        "[workspace]\nmembers = [\"missing_pkg\"]\n",
+    )
+    .unwrap();
+    assert!(load_workspace(&tmp.join("bad3.toml")).is_err());
+
+    std::fs::write(
+        tmp.join("bad4.toml"),
+        "[workspace]\nmembers = [\"abi\"]\nfoo = \"bar\"\n",
+    )
+    .unwrap();
+    assert!(load_workspace(&tmp.join("bad4.toml")).is_err());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

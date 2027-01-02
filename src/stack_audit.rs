@@ -1317,6 +1317,50 @@ pub fn format_size_json(board: &BoardProfile, audit: &ElfAuditReport) -> String 
     out
 }
 
+/// Formats `mantle size --json` output for a `[workspace]` as a single JSON object containing
+/// `{ "members": [ { "name": "...", "path": "...", "size": { ... } }, ... ] }`.
+pub fn format_workspace_size_json(
+    members: &[(&str, &str, &BoardProfile, &ElfAuditReport)],
+) -> String {
+    fn esc(s: &str) -> String {
+        let mut o = String::with_capacity(s.len());
+        for c in s.chars() {
+            match c {
+                '"' => o.push_str("\\\""),
+                '\\' => o.push_str("\\\\"),
+                '\n' => o.push_str("\\n"),
+                '\r' => o.push_str("\\r"),
+                '\t' => o.push_str("\\t"),
+                other => o.push(other),
+            }
+        }
+        o
+    }
+
+    let mut out = String::new();
+    writeln!(out, "{{").unwrap();
+    writeln!(out, "  \"members\": [").unwrap();
+    for (idx, (name, rel_path, board, audit)) in members.iter().enumerate() {
+        let inner = format_size_json(board, audit);
+        let comma = if idx + 1 < members.len() { "," } else { "" };
+        writeln!(out, "    {{").unwrap();
+        writeln!(out, "      \"name\": \"{}\",", esc(name)).unwrap();
+        writeln!(out, "      \"path\": \"{}\",", esc(rel_path)).unwrap();
+        let trimmed = inner.trim_end();
+        let mut lines = trimmed.lines();
+        if let Some(first) = lines.next() {
+            writeln!(out, "      \"size\": {first}").unwrap();
+            for line in lines {
+                writeln!(out, "      {line}").unwrap();
+            }
+        }
+        writeln!(out, "    }}{comma}").unwrap();
+    }
+    writeln!(out, "  ]").unwrap();
+    writeln!(out, "}}").unwrap();
+    out
+}
+
 fn format_call_tree(
     out: &mut String,
     node: &str,

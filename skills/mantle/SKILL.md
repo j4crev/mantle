@@ -24,9 +24,9 @@ mantle clean [target]                     # remove `.mantle/` build artifacts
 mantle svd   <chip.svd> -o regs.mantle    # generate `mmio` blocks, field `enum`s, & `IRQ_*` constants
 ```
 
-`<target>` may be a `.mantle` file, a project directory containing `mantle.toml`, a `mantle.toml` path, or omitted (auto-loads `./mantle.toml`).
+`<target>` may be a `.mantle` file, a project or `[workspace]` directory containing `mantle.toml`, a `mantle.toml` path, or omitted (auto-loads `./mantle.toml`).
 
-Options: `--board riscv64-qemu-virt|riscv64-qemu-virt-fp|riscv32-esp32c3|aarch64-qemu-virt|arm-cortex-m0+|arm-cortex-m4|arm-cortex-m4f|arm-cortex-m4-qemu|arm-cortex-m33|x86_64-freestanding|x86_64-pvh`, `--host` (native host CPU for `test`, `build --format obj`, `check`), `--privilege machine|supervisor|el1|el2`, `--opt 0|2|z` (default `2`), `--format elf|bin|hex|obj` (default `elf`; `obj` with `--host`), `--json`, `--linker-script <path>`, `--link-obj <path>` (repeatable), `--filter <substr>`, `-o <path>`.
+Options: `--board riscv64-qemu-virt|riscv64-qemu-virt-fp|riscv32-esp32c3|aarch64-qemu-virt|arm-cortex-m0+|arm-cortex-m4|arm-cortex-m4f|arm-cortex-m4-qemu|arm-cortex-m33|x86_64-freestanding|x86_64-pvh`, `--host` (native host CPU for `test`, `build --format obj`, `check`), `--privilege machine|supervisor|el1|el2`, `--opt 0|2|z` (default `2`), `--format elf|bin|hex|obj` (default `elf`; `obj` with `--host`), `--json`, `--linker-script <path>`, `--link-obj <path>` (repeatable), `--filter <substr>`, `--workspace` (run across enclosing `[workspace]`), `-p`/`--member <name-or-path>` (select workspace member(s), repeatable), `-j`/`--jobs <N>` (parallel workspace worker threads), `-o <path>`.
 
 ## 2. Core Mantle Patterns
 
@@ -83,7 +83,18 @@ stack = "64K"
 [dependencies]
 # core = { path = "../core" }                                # local path package
 # drv  = { git = "https://example.com/drv.git", rev = ".." } # pinned git commit (generates mantle.lock)
+
+# Optional per-package `[test]` override (scoped strictly to `mantle test`; isolated in `.mantle/build/test/`):
+# [test]
+# entry = "tests/tests.mantle"
+# board = "x86_64-pvh"       # changing board resets base BoardProfile and clears base linker_script/extra_objects
+# ram = { origin = 0x0010_0000, length = "64M" }
+# stack = "64K"
+# [test.dependencies]
+# testkit = { path = "../testkit" }
 ```
+
+For multi-package repositories, a root `mantle.toml` can declare `[workspace]` (`members = ["abi", "kernel", "user/*"]`, optional `exclude = [...]`). `mantle check`, `build`, `test`, `size [--json]`, and `clean` then run across workspace members in parallel (`-j <N>`, `--workspace`, `-p <member>`), emitting deterministic member-ordered output, `{ "members": [...] }` JSON for `size --json`, and cleanly skipping no-test packages during `mantle test`.
 
 ```rust
 // src/main.mantle — paths are explicit and relative to the importing file

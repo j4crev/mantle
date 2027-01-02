@@ -150,7 +150,7 @@ mantle svd   <chip.svd> [-o out.mantle] # Generate mmio blocks, enums, & IRQ con
 
 For editor integration and syntax highlighting (VS Code extension in [editors/vscode/](editors/vscode/), plus Neovim, Helix, Zed, `bat`, and Shiki), see [editors/README.md](editors/README.md) and the standalone TextMate grammar at [editors/syntaxes/mantle.tmLanguage.json](editors/syntaxes/mantle.tmLanguage.json).
 
-`[target]` can be a single `.mantle` file, a project directory, a `mantle.toml` path, or omitted (auto-loads `./mantle.toml`).
+`[target]` can be a single `.mantle` file, a project or `[workspace]` directory, a `mantle.toml` path, or omitted (auto-loads `./mantle.toml`).
 
 Common options:
 - `--board <name>` — target board profile (`riscv64-qemu-virt`, `riscv64-qemu-virt-fp`, `riscv32-esp32c3`, `aarch64-qemu-virt`, `arm-cortex-m0+`, `arm-cortex-m4`, `arm-cortex-m4f`, `arm-cortex-m4-qemu`, `arm-cortex-m33`, `x86_64-freestanding`, `x86_64-pvh`; default: `riscv64-qemu-virt`)
@@ -158,9 +158,12 @@ Common options:
 - `--privilege <mode>` — target privilege mode (`machine` or `supervisor` on RISC-V, `el1` or `el2` on AArch64)
 - `--opt <0|2|z>` — optimization level (default: `2`)
 - `--format <elf|bin|hex|obj>` — output format for `build` (`elf`, flat binary `bin`, Intel HEX `hex`, or relocatable host object `obj` with `--host`; default: `elf`, or `obj` when `--host` is passed)
-- `--json` — for `size`, emit machine-readable JSON for CI footprint/stack tracking
+- `--json` — for `size`, emit machine-readable JSON for CI footprint/stack tracking (`{ "members": [...] }` for workspaces)
 - `--link-obj <path>` — link an additional external `.o`/`.a` object or archive (repeatable; also configurable via `extra_objects` / `libs` in `mantle.toml`)
 - `--filter <substr>` — for `test`, run only `@test` / `@test(should_trap)` functions matching substring
+- `--workspace` — run `check`/`build`/`test`/`size`/`clean` across all members of the enclosing `[workspace]`
+- `-p`, `--member <name-or-path>` — target specific workspace member(s) by package name or path (repeatable)
+- `-j`, `--jobs <N>` — parallel worker threads for workspace commands (default: available CPU parallelism)
 - `-g`, `--debug` — emit DWARF debug info (`.debug_info` / `.debug_line`)
 - `--gdb` — for `run`, enable DWARF debug info and pause QEMU with `-s -S` on `tcp::1234`
 - `--emit-ll` — print generated LLVM IR (`.ll`)
@@ -188,7 +191,16 @@ opt = "2"
 ram = { origin = 0x8000_0000, length = "128M" }
 stack = "64K"
 # linker_script = "custom.ld"
+
+# Optional per-package `[test]` override (used only by `mantle test`, isolated in `.mantle/build/test/`):
+# [test]
+# entry = "tests/tests.mantle"
+# board = "x86_64-pvh"
+# ram = { origin = 0x0010_0000, length = "64M" }
+# stack = "64K"
 ```
+
+Multi-package repositories can declare a root `[workspace]` manifest (`members = ["abi", "kernel", "user/*"]`, optional `exclude = [...]`) to run `mantle check`, `build`, `test`, `size [--json]`, and `clean` across members in parallel (`-j <N>`, `--workspace`, `-p <member>`).
 
 Include other source files using explicit relative paths—either namespaced (`import uart from ...;` for `uart.puts(...)`) or flat (`import "...";`):
 
