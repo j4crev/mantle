@@ -469,7 +469,7 @@ fn enter_supervisor(hartid: usize, dtb: usize) -> ! {
 | `@task(stack = "8K")` | Marks an independent multi-task entry root (`(...) -> !`, emitted in `.text.task`). Audited independently in `.stack_sizes` against its own declared stack budget (plus preemptive `@irq` layers) without charging spawned task stacks onto callers that pass its function pointer to `spawn()`. |
 | `@naked` | Suppresses compiler prologue/epilogue; body may only contain `asm(...)` statements. |
 | `@irq` / `@irq(priority = N, vector = ...)` | Hardware interrupt handler: must be `() -> ()`, implies `@irq_safe` (`@no_fp` + `@no_alloc`), accounted for preemptively in `.stack_sizes` by priority group (default priority `0`), emits `"interrupt"="machine"` (or `"supervisor"` under `privilege = "supervisor"`) + `align 4` on RISC-V, installs into `.vectors` on Cortex-M (`vector = "systick" \| "nmi" \| "hard_fault" \| "svcall" \| "pendsv" \| "irqN" \| N`, `N >= 2`), and on AArch64 emits a 2048-byte aligned `VBAR_EL1` (or `VBAR_EL2` under `privilege = "el2"`) vector table + caller-saved context-save (`208 B`) + `eret` trampolines (`vector = "sync" \| "irq" \| "fiq" \| "serror"`). |
-| `@test` / `@test(should_trap)` | Bare-metal unit test (`() -> ()`, cannot combine with `@entry`/`@irq`/`@naked`). Dead-stripped from normal builds; executed headlessly in QEMU via `mantle test [--filter <substr>]` alongside built-in `assert(cond)` and `assert_eq(a, b)`. `@test(should_trap)` expects a hardware trap and fails if the test completes normally. |
+| `@test` / `@test(should_trap)` | Unit test (`() -> ()`, cannot combine with `@entry`/`@irq`/`@naked`). Dead-stripped from normal builds; executed headlessly in QEMU via `mantle test [--filter <substr>]` or natively on the host CPU via `mantle test --host [--filter <substr>]` alongside built-in `assert(cond)` and `assert_eq(a, b)`. `@test(should_trap)` expects a trap (hardware trap in QEMU, or POSIX signal `SIGILL`/`SIGTRAP`/`SIGFPE`/`SIGABRT` on host) and fails with `NO_TRAP` if the test completes normally. |
 | `@no_fp` | Statically forbids floating-point types/operations (`E0304`) and calls to non-`@no_fp` functions (`E0303`). |
 | `@irq_safe` | Implies `@no_fp` + `@no_alloc`; statically forbids calls to non-`@irq_safe` functions. |
 | `@no_alloc` | Statically forbids calling any `@alloc` function directly or transitively (`E0303`). Automatically implied by `@irq` and `@irq_safe`. |
@@ -524,6 +524,26 @@ fn kmain() -> ! {
 - **Stackable & comma-separated:** Write `@forbid(blocking, io)` or stack `@forbid(blocking) @forbid(io)`. Clean unannotated helpers callable from `@forbid(E)` need no redundant annotations unless they directly/transitively perform `E` or make an unconstrained indirect call.
 - **Auditable discharge:** Every context establishment in a codebase is findable via `grep '@provides('` (function-level `@provides(...)` or lexical `@provides(...) { ... }`). Root functions (`@entry`, `@irq`, `@task`, `@test`) cannot declare `@requires(...)` (`E0711`); use `@provides(...)` to establish root contexts.
 - **Generics & function pointers:** Monomorphized generic functions/methods infer `@requires(...)` and propagate `@forbid(...)` per concrete instantiation (e.g. `apply<F>(cb: F)` with `F = @requires(sched_lock) fn()` vs `F = fn()`). Function pointers support `@forbid(...)` (covariant) and `@requires(...)` (contravariant) with sound checking (`E0712`–`E0714`).
+
+### Native Host Testing & Model Checking (`--host`)
+
+Pure-logic Mantle modules (data structures, allocators, capability tables, lock-free rings, state machines, and finite-state model-checking harnesses) can compile and run natively on the host CPU (auto-detecting Linux/macOS `x86_64`/`aarch64` triples via `clang`) with zero QEMU overhead:
+
+```sh
+# Run `@test` and `@test(should_trap)` functions natively on the host CPU
+mantle test --host core
+mantle test --host examples/host_model_check.mantle [--filter <substr>]
+
+# Compile a relocatable host `.o` object file for external C/Rust/Blood model checkers
+mantle build --host --format obj examples/host_model_check.mantle -o cap_model.o
+
+# Validate host-mode compatibility statically without compiling
+mantle check --host examples/host_model_check.mantle
+```
+
+- **POSIX trap & assertion recovery:** `mantle test --host` links a minimal generated C harness using `sigaction` (`SIGILL`/`SIGTRAP`/`SIGFPE`/`SIGABRT`/`SIGBUS`/`SIGSEGV`) + `sigsetjmp`/`siglongjmp` so `assert`/`assert_eq` failures report exact `file:line` locations and `@test(should_trap)` cleanly recovers and continues executing remaining tests.
+- **Hardware-only guardrails (`E0801`):** `--host` rejects bare-metal-only constructs that cannot execute on a hosted OS—`mmio` register reads/writes, inline `asm(...)`, `@naked`, `@irq`, `cpu_wait()`, `tlb_invalidate*()`, and bare-metal `extern symbol` linker addresses—while allowing `core/` pure-logic types (`Ring`, `Slab`, `Arena`, `Option`, `Result`, `BufWriter`, `SpinLock`/`IrqSpinLock`, `VirtQueue`, atomics, `@linear`, custom static effects, checked math, slices). Under `--host`, `critical { ... }`, `dcache_*`/`icache_*`, and `dmb()`/`dsb()`/`isb()` lower to portable `fence seq_cst` barriers.
+- **C-ABI object interop:** `mantle build --host --format obj` emits a PIC relocatable host `.o` file (`-fPIC`) exporting `@no_mangle` functions directly under the host C ABI, skipping bare-metal linker scripts and `.stack_sizes` / `BANNED_RUNTIME_SYMBOLS` ELF audits (while preserving all bare-metal audits 100% unchanged for normal builds/tests).
 
 ---
 
@@ -614,4 +634,4 @@ stack = "64K"
 # sections = [".dma"]
 ```
 
-Memory sizes accept hex (`0x8000_0000`), plain bytes, or suffixes (`K`/`KiB`, `M`/`MiB`, `G`/`GiB`). Any CLI flag (`--board`, `--privilege`, `--opt`, `--format`, `--linker-script`, `--link-obj`, `--filter`, `-o`) overrides or extends the manifest value.
+Memory sizes accept hex (`0x8000_0000`), plain bytes, or suffixes (`K`/`KiB`, `M`/`MiB`, `G`/`GiB`). Any CLI flag (`--board`, `--host`, `--privilege`, `--opt`, `--format`, `--linker-script`, `--link-obj`, `--filter`, `-o`) overrides or extends the manifest value.

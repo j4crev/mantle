@@ -4,7 +4,7 @@ use std::fmt::{self, Write};
 use std::path::Path;
 
 use crate::ast::{BinaryOp, Endianness, RegWidth, UnaryOp};
-use crate::diag::{FileMap, Span};
+use crate::diag::{Diagnostics, FileMap, Span};
 use crate::layout::PrivilegeMode;
 use crate::mir::*;
 use crate::sema::{
@@ -197,6 +197,348 @@ pub struct CodegenOptions {
     pub pvh_boot: bool,
     pub privilege: PrivilegeMode,
     pub smp: bool,
+    pub host_mode: bool,
+}
+
+fn is_aarch64_triple(triple: &str) -> bool {
+    triple.starts_with("aarch64") || triple.starts_with("arm64")
+}
+
+/// Computes which MIR functions will be emitted for the given compilation mode.
+pub fn compute_emit_func_mask(
+    program: &MirProgram,
+    test_mode: bool,
+    test_filter: Option<&str>,
+    host_mode: bool,
+) -> Vec<bool> {
+    let whole_program = !host_mode && program.entry_fn.is_some() && !test_mode;
+    let n_fns = program.functions.len();
+    if whole_program || test_mode {
+        let fn_name_to_idx: HashMap<&str, usize> = program
+            .functions
+            .iter()
+            .enumerate()
+            .map(|(idx, f)| (f.name.as_str(), idx))
+            .collect();
+        let address_taken_set: HashSet<&str> = program
+            .address_taken_fns
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
+        let mut reachable = vec![false; n_fns];
+        let mut queue: VecDeque<usize> = VecDeque::new();
+        for (idx, f) in program.functions.iter().enumerate() {
+            let is_live_root = if test_mode {
+                (f.meta.is_test && test_filter.is_none_or(|flt| f.name.contains(flt)))
+                    || f.meta.is_irq
+                    || f.meta.is_no_mangle
+                    || address_taken_set.contains(f.name.as_str())
+            } else {
+                f.meta.is_entry
+                    || f.meta.is_task
+                    || f.meta.is_irq
+                    || f.meta.is_no_mangle
+                    || f.meta.section.is_some()
+                    || address_taken_set.contains(f.name.as_str())
+            };
+            if is_live_root {
+                reachable[idx] = true;
+                queue.push_back(idx);
+            }
+        }
+        while let Some(fi) = queue.pop_front() {
+            let f = &program.functions[fi];
+            for b in &f.blocks {
+                for s in &b.stmts {
+                    match s {
+                        MirStmt::CallVoid { callee, .. }
+                        | MirStmt::CallSret { callee, .. }
+                        | MirStmt::Assign(_, Rvalue::Call { callee, .. }) => {
+                            if let Some(&ti) = fn_name_to_idx.get(callee.as_str())
+                                && !reachable[ti]
+                            {
+                                reachable[ti] = true;
+                                queue.push_back(ti);
+                            }
+                        }
+                        MirStmt::Asm(asm) => {
+                            for tok in asm
+                                .raw_template
+                                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                                .filter(|t| !t.is_empty())
+                            {
+                                if let Some(&ti) = fn_name_to_idx.get(tok)
+                                    && !reachable[ti]
+                                {
+                                    reachable[ti] = true;
+                                    queue.push_back(ti);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        reachable
+    } else {
+        vec![true; n_fns]
+    }
+}
+
+fn check_host_operand(
+    op: &Operand,
+    program: &MirProgram,
+    func_name: &str,
+    span: Span,
+    diags: &mut Diagnostics,
+) {
+    if let Operand::ExternSymbolAddr(sym_idx) = op {
+        let sym = program
+            .extern_symbols
+            .get(*sym_idx)
+            .map(String::as_str)
+            .unwrap_or("<unknown>");
+        diags.error(
+            "E0801",
+            span,
+            format!(
+                "bare-metal linker symbol '{sym}' in '{func_name}' is not available in '--host' mode"
+            ),
+        );
+    }
+}
+
+fn check_host_place(
+    place: &MirPlace,
+    program: &MirProgram,
+    func_name: &str,
+    span: Span,
+    diags: &mut Diagnostics,
+) {
+    if let MirPlaceBase::Ptr(op) = &place.base {
+        check_host_operand(op, program, func_name, span, diags);
+    }
+    for proj in &place.projs {
+        match proj {
+            MirProj::ArrayIndex { index, .. } | MirProj::PtrIndex { index, .. } => {
+                check_host_operand(index, program, func_name, span, diags);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Rejects bare-metal-only constructs (MMIO register accesses, inline `asm`, `@naked`, `@irq`,
+/// privileged `cpu_wait`/`tlb_invalidate`, bare-metal linker symbols) when compiling with `--host`.
+pub fn validate_host_mir(
+    program: &MirProgram,
+    test_mode: bool,
+    test_filter: Option<&str>,
+    diags: &mut Diagnostics,
+) {
+    let emit_mask = compute_emit_func_mask(program, test_mode, test_filter, true);
+
+    for (f_idx, func) in program.functions.iter().enumerate() {
+        if func.meta.is_naked {
+            diags.error(
+                "E0801",
+                func.span,
+                format!(
+                    "'@naked' function '{}' is not supported in '--host' mode (bare-metal assembly entry point)",
+                    func.name
+                ),
+            );
+            continue;
+        }
+        if func.meta.is_irq {
+            diags.error(
+                "E0801",
+                func.span,
+                format!(
+                    "'@irq' interrupt handler '{}' is not supported in '--host' mode (hardware vector tables cannot execute on a hosted OS)",
+                    func.name
+                ),
+            );
+            continue;
+        }
+        if !emit_mask[f_idx] {
+            continue;
+        }
+        for bb in &func.blocks {
+            for (s_idx, stmt) in bb.stmts.iter().enumerate() {
+                let span = bb.stmt_spans.get(s_idx).copied().unwrap_or(func.span);
+                match stmt {
+                    MirStmt::Asm(_) => {
+                        diags.error(
+                            "E0801",
+                            span,
+                            format!(
+                                "inline 'asm(...)' in '{}' is not supported in '--host' mode (bare-metal assembly is target-specific)",
+                                func.name
+                            ),
+                        );
+                    }
+                    MirStmt::MmioWrite { .. }
+                    | MirStmt::MmioBitfieldWriteRw { .. }
+                    | MirStmt::MmioBitfieldWriteW1c { .. } => {
+                        diags.error(
+                            "E0801",
+                            span,
+                            format!(
+                                "MMIO register write in '{}' is not supported in '--host' mode (hardware MMIO addresses cannot be accessed on a hosted OS)",
+                                func.name
+                            ),
+                        );
+                    }
+                    MirStmt::Assign(_, rv) => match rv {
+                        Rvalue::MmioRead { .. } | Rvalue::MmioBitfieldRead { .. } => {
+                            diags.error(
+                                "E0801",
+                                span,
+                                format!(
+                                    "MMIO register read in '{}' is not supported in '--host' mode (hardware MMIO addresses cannot be accessed on a hosted OS)",
+                                    func.name
+                                ),
+                            );
+                        }
+                        Rvalue::Use(op)
+                        | Rvalue::Unary { operand: op, .. }
+                        | Rvalue::BitIntrinsic { operand: op, .. }
+                        | Rvalue::Cast { operand: op, .. }
+                        | Rvalue::SliceLen(op)
+                        | Rvalue::SlicePtr(op)
+                        | Rvalue::ShiftOutOfBounds { rhs: op, .. } => {
+                            check_host_operand(op, program, &func.name, span, diags);
+                        }
+                        Rvalue::Binary { lhs, rhs, .. }
+                        | Rvalue::SignedDivOverflow { lhs, rhs, .. } => {
+                            check_host_operand(lhs, program, &func.name, span, diags);
+                            check_host_operand(rhs, program, &func.name, span, diags);
+                        }
+                        Rvalue::RotIntrinsic { value, shift, .. } => {
+                            check_host_operand(value, program, &func.name, span, diags);
+                            check_host_operand(shift, program, &func.name, span, diags);
+                        }
+                        Rvalue::MakeSlice { ptr, len } => {
+                            check_host_operand(ptr, program, &func.name, span, diags);
+                            check_host_operand(len, program, &func.name, span, diags);
+                        }
+                        Rvalue::PtrAdd { ptr, index, .. } => {
+                            check_host_operand(ptr, program, &func.name, span, diags);
+                            check_host_operand(index, program, &func.name, span, diags);
+                        }
+                        Rvalue::SliceIndex { slice, index, .. } => {
+                            check_host_operand(slice, program, &func.name, span, diags);
+                            check_host_operand(index, program, &func.name, span, diags);
+                        }
+                        Rvalue::PlaceRead(p)
+                        | Rvalue::AddrOf(p)
+                        | Rvalue::AtomicLoad { place: p, .. } => {
+                            check_host_place(p, program, &func.name, span, diags);
+                        }
+                        Rvalue::AtomicRmw { place, value, .. } => {
+                            check_host_place(place, program, &func.name, span, diags);
+                            check_host_operand(value, program, &func.name, span, diags);
+                        }
+                        Rvalue::AtomicCas {
+                            place,
+                            expected,
+                            new,
+                            ..
+                        } => {
+                            check_host_place(place, program, &func.name, span, diags);
+                            check_host_operand(expected, program, &func.name, span, diags);
+                            check_host_operand(new, program, &func.name, span, diags);
+                        }
+                        Rvalue::Call { args, .. } => {
+                            for a in args {
+                                check_host_operand(a, program, &func.name, span, diags);
+                            }
+                        }
+                        Rvalue::IndirectCall { callee, args, .. } => {
+                            check_host_operand(callee, program, &func.name, span, diags);
+                            for a in args {
+                                check_host_operand(a, program, &func.name, span, diags);
+                            }
+                        }
+                    },
+                    MirStmt::Barrier(BarrierIntrinsicOp::CpuWait) => {
+                        diags.error(
+                            "E0801",
+                            span,
+                            format!(
+                                "'cpu_wait()' (wfi/hlt) in '{}' is a privileged bare-metal instruction and is not supported in '--host' mode",
+                                func.name
+                            ),
+                        );
+                    }
+                    MirStmt::Barrier(BarrierIntrinsicOp::TlbInvalidate)
+                    | MirStmt::TlbInvalidateAddr(_) => {
+                        diags.error(
+                            "E0801",
+                            span,
+                            format!(
+                                "'tlb_invalidate' in '{}' is a privileged bare-metal instruction and is not supported in '--host' mode",
+                                func.name
+                            ),
+                        );
+                    }
+                    MirStmt::CheckedArith { lhs, rhs, .. } => {
+                        check_host_operand(lhs, program, &func.name, span, diags);
+                        check_host_operand(rhs, program, &func.name, span, diags);
+                    }
+                    MirStmt::PlaceAssign { place, value } => {
+                        check_host_place(place, program, &func.name, span, diags);
+                        check_host_operand(value, program, &func.name, span, diags);
+                    }
+                    MirStmt::AtomicStore { place, value, .. } => {
+                        check_host_place(place, program, &func.name, span, diags);
+                        check_host_operand(value, program, &func.name, span, diags);
+                    }
+                    MirStmt::CallVoid { args, .. } => {
+                        for a in args {
+                            check_host_operand(a, program, &func.name, span, diags);
+                        }
+                    }
+                    MirStmt::CallSret { dst, args, .. } => {
+                        check_host_place(dst, program, &func.name, span, diags);
+                        for a in args {
+                            check_host_operand(a, program, &func.name, span, diags);
+                        }
+                    }
+                    MirStmt::IndirectCallVoid { callee, args } => {
+                        check_host_operand(callee, program, &func.name, span, diags);
+                        for a in args {
+                            check_host_operand(a, program, &func.name, span, diags);
+                        }
+                    }
+                    MirStmt::CacheOp { addr, len, .. } => {
+                        check_host_operand(addr, program, &func.name, span, diags);
+                        check_host_operand(len, program, &func.name, span, diags);
+                    }
+                    MirStmt::Trap
+                    | MirStmt::AssertFail { .. }
+                    | MirStmt::CriticalEnter { .. }
+                    | MirStmt::CriticalExit { .. }
+                    | MirStmt::Barrier(_) => {}
+                }
+            }
+            let term_span = bb.stmt_spans.last().copied().unwrap_or(func.span);
+            match &bb.term {
+                Terminator::Branch { cond, .. } => {
+                    check_host_operand(cond, program, &func.name, term_span, diags);
+                }
+                Terminator::Switch { value, .. } => {
+                    check_host_operand(value, program, &func.name, term_span, diags);
+                }
+                Terminator::Return(Some(op)) => {
+                    check_host_operand(op, program, &func.name, term_span, diags);
+                }
+                Terminator::Goto(_) | Terminator::Return(None) | Terminator::Unreachable => {}
+            }
+        }
+    }
 }
 
 pub fn emit_llvm_ir(
@@ -236,6 +578,7 @@ pub fn emit_llvm_ir_with_opt(
             pvh_boot: false,
             privilege: PrivilegeMode::Default,
             smp: false,
+            host_mode: false,
         },
         debug_files,
         None,
@@ -344,6 +687,7 @@ pub fn emit_test_llvm_ir_with_opt(
             pvh_boot: false,
             privilege: PrivilegeMode::Default,
             smp: false,
+            host_mode: false,
         },
         debug_files,
         Some((test_files, filter)),
@@ -367,87 +711,17 @@ fn emit_llvm_ir_inner(
     let is_riscv = target_triple.starts_with("riscv");
     let is_thumb = target_triple.starts_with("thumb");
     let test_mode = test_files.is_some();
-    let whole_program = program.entry_fn.is_some() && !test_mode;
-    let closed_world = (whole_program || test_mode) && program.extern_fns.is_empty();
-    let auto_reset = test_mode || program.uses_auto_reset();
+    let host_mode = cg_opts.host_mode;
+    let whole_program = !host_mode && program.entry_fn.is_some() && !test_mode;
+    let closed_world = !host_mode && (whole_program || test_mode) && program.extern_fns.is_empty();
+    let auto_reset = !host_mode && (test_mode || program.uses_auto_reset());
     let mut dbg = debug_files.map(DebugMetadata::new);
 
     // Whole-program call-graph reachability pruning (after full `sema` + safety checks):
     // when `@entry` is present OR in `test_mode`, BFS from live roots across calls and inline-asm
     // symbol refs so unreachable HAL/helper functions (and compile-time-only `const fn` constructors)
     // are never emitted to `.ll` or compiled by `clang`.
-    let n_fns = program.functions.len();
-    let emit_func_mask: Vec<bool> = if whole_program || test_mode {
-        let fn_name_to_idx: HashMap<&str, usize> = program
-            .functions
-            .iter()
-            .enumerate()
-            .map(|(idx, f)| (f.name.as_str(), idx))
-            .collect();
-        let address_taken_set: HashSet<&str> = program
-            .address_taken_fns
-            .iter()
-            .map(|s| s.as_str())
-            .collect();
-        let mut reachable = vec![false; n_fns];
-        let mut queue: VecDeque<usize> = VecDeque::new();
-        for (idx, f) in program.functions.iter().enumerate() {
-            let is_live_root = if test_mode {
-                (f.meta.is_test && test_filter.is_none_or(|flt| f.name.contains(flt)))
-                    || f.meta.is_irq
-                    || f.meta.is_no_mangle
-                    || address_taken_set.contains(f.name.as_str())
-            } else {
-                f.meta.is_entry
-                    || f.meta.is_task
-                    || f.meta.is_irq
-                    || f.meta.is_no_mangle
-                    || f.meta.section.is_some()
-                    || address_taken_set.contains(f.name.as_str())
-            };
-            if is_live_root {
-                reachable[idx] = true;
-                queue.push_back(idx);
-            }
-        }
-        while let Some(fi) = queue.pop_front() {
-            let f = &program.functions[fi];
-            for b in &f.blocks {
-                for s in &b.stmts {
-                    match s {
-                        MirStmt::CallVoid { callee, .. }
-                        | MirStmt::CallSret { callee, .. }
-                        | MirStmt::Assign(_, Rvalue::Call { callee, .. }) => {
-                            if let Some(&ti) = fn_name_to_idx.get(callee.as_str())
-                                && !reachable[ti]
-                            {
-                                reachable[ti] = true;
-                                queue.push_back(ti);
-                            }
-                        }
-                        MirStmt::Asm(asm) => {
-                            for tok in asm
-                                .raw_template
-                                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                                .filter(|t| !t.is_empty())
-                            {
-                                if let Some(&ti) = fn_name_to_idx.get(tok)
-                                    && !reachable[ti]
-                                {
-                                    reachable[ti] = true;
-                                    queue.push_back(ti);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        reachable
-    } else {
-        vec![true; n_fns]
-    };
+    let emit_func_mask = compute_emit_func_mask(program, test_mode, test_filter, host_mode);
 
     // Collect symbol names mentioned in inline `asm` of emitted functions (so they keep `dso_local`),
     // and track whether any emitted function uses `critical { ... }`.
@@ -490,32 +764,34 @@ fn emit_llvm_ir_inner(
         "; Generated by Mantle compiler (pure-Rust MIR -> LLVM IR)"
     )
     .unwrap();
-    if is_riscv && ptr_bits == 64 {
-        writeln!(
-            out,
-            "target datalayout = \"e-m:e-p:64:64-i64:64-i128:128-n32:64-S128\""
-        )
-        .unwrap();
-    } else if is_riscv && ptr_bits == 32 {
-        writeln!(out, "target datalayout = \"e-m:e-p:32:32-i64:64-n32-S128\"").unwrap();
-    } else if target_triple.starts_with("aarch64") {
-        writeln!(
-            out,
-            "target datalayout = \"e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32\""
-        )
-        .unwrap();
-    } else if is_thumb {
-        writeln!(
-            out,
-            "target datalayout = \"e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64\""
-        )
-        .unwrap();
-    } else if target_triple.starts_with("x86_64") {
-        writeln!(
-            out,
-            "target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\""
-        )
-        .unwrap();
+    if !host_mode {
+        if is_riscv && ptr_bits == 64 {
+            writeln!(
+                out,
+                "target datalayout = \"e-m:e-p:64:64-i64:64-i128:128-n32:64-S128\""
+            )
+            .unwrap();
+        } else if is_riscv && ptr_bits == 32 {
+            writeln!(out, "target datalayout = \"e-m:e-p:32:32-i64:64-n32-S128\"").unwrap();
+        } else if is_aarch64_triple(target_triple) {
+            writeln!(
+                out,
+                "target datalayout = \"e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32\""
+            )
+            .unwrap();
+        } else if is_thumb {
+            writeln!(
+                out,
+                "target datalayout = \"e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64\""
+            )
+            .unwrap();
+        } else if target_triple.starts_with("x86_64") {
+            writeln!(
+                out,
+                "target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\""
+            )
+            .unwrap();
+        }
     }
     writeln!(out, "target triple = \"{target_triple}\"").unwrap();
     writeln!(out).unwrap();
@@ -614,9 +890,13 @@ fn emit_llvm_ir_inner(
         }
         let is_writable = st.mutable || ty_contains_atomic(&st.ty, program);
         let kind = if is_writable { "global" } else { "constant" };
-        let sec = match &st.section {
-            Some(s) => format!(", section \"{s}\""),
-            None => String::new(),
+        let sec = if host_mode {
+            String::new()
+        } else {
+            match &st.section {
+                Some(s) => format!(", section \"{s}\""),
+                None => String::new(),
+            }
         };
         let is_internal_static =
             closed_world && st.section.is_none() && !asm_referenced_syms.contains(&st.name);
@@ -785,9 +1065,10 @@ fn emit_llvm_ir_inner(
             .iter()
             .map(|t| llvm_ty(t, program, ptr_bits))
             .collect();
+        let linkage_hint = if host_mode { "" } else { "dso_local " };
         writeln!(
             out,
-            "declare dso_local {ret} @{}({}) #0",
+            "declare {linkage_hint}{ret} @{}({}) #0",
             ef.name,
             params.join(", ")
         )
@@ -883,6 +1164,7 @@ fn emit_llvm_ir_inner(
             cg_opts.privilege,
             cg_opts.smp,
             test_mode,
+            host_mode,
             is_internal,
             &test_assert_msgs,
             &static_range_md,
@@ -892,48 +1174,59 @@ fn emit_llvm_ir_inner(
         writeln!(out).unwrap();
     }
 
-    let has_aarch64_irq = !test_mode
-        && target_triple.starts_with("aarch64")
+    let has_aarch64_irq = !host_mode
+        && !test_mode
+        && is_aarch64_triple(target_triple)
         && program.functions.iter().any(|f| f.meta.is_irq);
 
-    let has_x86_64_irq = target_triple.starts_with("x86_64")
+    let has_x86_64_irq = !host_mode
+        && target_triple.starts_with("x86_64")
         && !test_mode
         && program.functions.iter().any(|f| f.meta.is_irq);
-    if target_triple.starts_with("x86_64") && cg_opts.pvh_boot && (test_mode || auto_reset) {
+    if !host_mode
+        && target_triple.starts_with("x86_64")
+        && cg_opts.pvh_boot
+        && (test_mode || auto_reset)
+    {
         emit_x86_64_pvh_boot(&mut out);
         writeln!(out).unwrap();
     }
 
     if test_mode {
-        let test_reset_plan = ResetSectionPlan {
-            emit_data_copy: has_flash,
-            unroll_data_copy: false,
-            emit_bss_zero: true,
-            unroll_bss_zero: !opt_for_size,
-        };
-        emit_test_harness(
-            &mut out,
-            program,
-            target_triple,
-            ptr_bits,
-            cg_opts.privilege,
-            test_filter,
-        );
-        writeln!(out).unwrap();
-        emit_auto_reset(
-            &mut out,
-            "__mantle_test_runner",
-            target_triple,
-            ptr_bits,
-            program.has_fpu,
-            false,
-            false,
-            cg_opts.pvh_boot,
-            cg_opts.privilege,
-            false,
-            test_reset_plan,
-        );
-        writeln!(out).unwrap();
+        if host_mode {
+            writeln!(out, "declare void @__mantle_test_fail(ptr, {ptr_int}) #2").unwrap();
+            writeln!(out).unwrap();
+        } else {
+            let test_reset_plan = ResetSectionPlan {
+                emit_data_copy: has_flash,
+                unroll_data_copy: false,
+                emit_bss_zero: true,
+                unroll_bss_zero: !opt_for_size,
+            };
+            emit_test_harness(
+                &mut out,
+                program,
+                target_triple,
+                ptr_bits,
+                cg_opts.privilege,
+                test_filter,
+            );
+            writeln!(out).unwrap();
+            emit_auto_reset(
+                &mut out,
+                "__mantle_test_runner",
+                target_triple,
+                ptr_bits,
+                program.has_fpu,
+                false,
+                false,
+                cg_opts.pvh_boot,
+                cg_opts.privilege,
+                false,
+                test_reset_plan,
+            );
+            writeln!(out).unwrap();
+        }
     } else if auto_reset && let Some(entry_name) = &program.entry_fn {
         let preserve_boot_args = program
             .functions
@@ -977,7 +1270,7 @@ fn emit_llvm_ir_inner(
         .statics
         .iter()
         .any(|s| s.section.as_deref() == Some(".vectors"));
-    if is_thumb && !has_custom_vectors && (test_mode || program.entry_fn.is_some()) {
+    if !host_mode && is_thumb && !has_custom_vectors && (test_mode || program.entry_fn.is_some()) {
         let reset_sym = if auto_reset {
             "__mantle_reset"
         } else {
@@ -1056,6 +1349,7 @@ fn emit_function(
     privilege: PrivilegeMode,
     smp: bool,
     test_mode: bool,
+    host_mode: bool,
     is_internal: bool,
     test_assert_msgs: &HashMap<(u32, u32), (usize, usize)>,
     static_range_md: &HashMap<usize, u32>,
@@ -1091,7 +1385,9 @@ fn emit_function(
         .unwrap();
     }
 
-    let section = if let Some(sec) = &func.meta.section {
+    let section = if host_mode {
+        String::new()
+    } else if let Some(sec) = &func.meta.section {
         format!(" section \"{sec}\"")
     } else if !test_mode && func.meta.is_entry && func.meta.is_naked {
         " section \".text.entry\"".to_string()
@@ -1169,6 +1465,7 @@ fn emit_function(
         smp,
         tmp_counter: 0,
         test_mode,
+        host_mode,
         test_assert_msgs,
         static_range_md,
         safe_csrw_saved,
@@ -1193,6 +1490,7 @@ struct FnEmitter<'a, 'd> {
     smp: bool,
     tmp_counter: u32,
     test_mode: bool,
+    host_mode: bool,
     test_assert_msgs: &'a HashMap<(u32, u32), (usize, usize)>,
     static_range_md: &'a HashMap<usize, u32>,
     safe_csrw_saved: &'a HashSet<LocalId>,
@@ -1651,94 +1949,109 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
             }
             MirStmt::CriticalEnter { saved } => {
                 let p_int = self.ptr_int();
-                let res = self.next_tmp();
-                if self.target_triple.starts_with("riscv") {
-                    let (csr, ie_bit) = if self.privilege.is_riscv_supervisor() {
-                        ("sstatus", 2u32)
+                if self.host_mode {
+                    // Hosted OS user-space has no hardware IRQ masking; emit a full memory barrier.
+                    writeln!(self.out, "  fence seq_cst").unwrap();
+                    if self.ssa_locals[saved.0 as usize] {
+                        self.ssa_vals[saved.0 as usize] = Some(IrVal::Int(0));
                     } else {
-                        ("mstatus", 8u32)
-                    };
-                    writeln!(
-                        self.out,
-                        "  {res} = call {p_int} asm sideeffect \"csrrci $0, {csr}, {ie_bit}\", \"=&r,~{{memory}}\"() #3"
-                    )
-                    .unwrap();
-                } else if self.target_triple.starts_with("aarch64") {
-                    writeln!(
-                        self.out,
-                        "  {res} = call {p_int} asm sideeffect \"mrs $0, daif; msr daifset, #2\", \"=&r,~{{memory}}\"() #3"
-                    )
-                    .unwrap();
-                } else if self.target_triple.starts_with("x86_64") {
-                    writeln!(
-                        self.out,
-                        "  {res} = call {p_int} asm sideeffect \"pushfq; pop $0; cli\", \"=&r,~{{memory}}\"() #3"
-                    )
-                    .unwrap();
+                        writeln!(self.out, "  store {p_int} 0, ptr %l{}", saved.0).unwrap();
+                    }
                 } else {
-                    // ARM Cortex-M (thumbv6m / thumbv7em / thumbv8m / arm)
-                    writeln!(
-                        self.out,
-                        "  {res} = call {p_int} asm sideeffect \"mrs $0, primask; cpsid i\", \"=&r,~{{memory}}\"() #3"
-                    )
-                    .unwrap();
-                }
-                if self.ssa_locals[saved.0 as usize] {
-                    self.ssa_vals[saved.0 as usize] = Some(res);
-                } else {
-                    writeln!(self.out, "  store {p_int} {res}, ptr %l{}", saved.0).unwrap();
-                }
-            }
-            MirStmt::CriticalExit { saved } => {
-                let p_int = self.ptr_int();
-                let s = if let Some(val) = &self.ssa_vals[saved.0 as usize] {
-                    val.clone()
-                } else {
-                    let tmp = self.next_tmp();
-                    writeln!(self.out, "  {tmp} = load {p_int}, ptr %l{}", saved.0).unwrap();
-                    tmp
-                };
-                if self.target_triple.starts_with("riscv") {
-                    let (csr, ie_bit) = if self.privilege.is_riscv_supervisor() {
-                        ("sstatus", 2u32)
-                    } else {
-                        ("mstatus", 8u32)
-                    };
-                    if self.safe_csrw_saved.contains(saved) {
-                        // Provably no FPU, inline asm, or extern fn inside this critical region:
-                        // restoring full `mstatus`/`sstatus` via `csrw` is bit-for-bit identical and saves `andi`.
+                    let res = self.next_tmp();
+                    if self.target_triple.starts_with("riscv") {
+                        let (csr, ie_bit) = if self.privilege.is_riscv_supervisor() {
+                            ("sstatus", 2u32)
+                        } else {
+                            ("mstatus", 8u32)
+                        };
                         writeln!(
                             self.out,
-                            "  call void asm sideeffect \"csrw {csr}, $0\", \"r,~{{memory}}\"({p_int} {s}) #3"
+                            "  {res} = call {p_int} asm sideeffect \"csrrci $0, {csr}, {ie_bit}\", \"=&r,~{{memory}}\"() #3"
+                        )
+                        .unwrap();
+                    } else if is_aarch64_triple(self.target_triple) {
+                        writeln!(
+                            self.out,
+                            "  {res} = call {p_int} asm sideeffect \"mrs $0, daif; msr daifset, #2\", \"=&r,~{{memory}}\"() #3"
+                        )
+                        .unwrap();
+                    } else if self.target_triple.starts_with("x86_64") {
+                        writeln!(
+                            self.out,
+                            "  {res} = call {p_int} asm sideeffect \"pushfq; pop $0; cli\", \"=&r,~{{memory}}\"() #3"
                         )
                         .unwrap();
                     } else {
-                        let ie = self.next_tmp();
-                        writeln!(self.out, "  {ie} = and {p_int} {s}, {ie_bit}").unwrap();
+                        // ARM Cortex-M (thumbv6m / thumbv7em / thumbv8m / arm)
                         writeln!(
                             self.out,
-                            "  call void asm sideeffect \"csrs {csr}, $0\", \"r,~{{memory}}\"({p_int} {ie}) #3"
+                            "  {res} = call {p_int} asm sideeffect \"mrs $0, primask; cpsid i\", \"=&r,~{{memory}}\"() #3"
                         )
                         .unwrap();
                     }
-                } else if self.target_triple.starts_with("aarch64") {
-                    writeln!(
-                        self.out,
-                        "  call void asm sideeffect \"msr daif, $0\", \"r,~{{memory}}\"({p_int} {s}) #3"
-                    )
-                    .unwrap();
-                } else if self.target_triple.starts_with("x86_64") {
-                    writeln!(
-                        self.out,
-                        "  call void asm sideeffect \"push $0; popfq\", \"r,~{{memory}},~{{cc}}\"({p_int} {s}) #3"
-                    )
-                    .unwrap();
+                    if self.ssa_locals[saved.0 as usize] {
+                        self.ssa_vals[saved.0 as usize] = Some(res);
+                    } else {
+                        writeln!(self.out, "  store {p_int} {res}, ptr %l{}", saved.0).unwrap();
+                    }
+                }
+            }
+            MirStmt::CriticalExit { saved } => {
+                if self.host_mode {
+                    let _ = saved;
+                    writeln!(self.out, "  fence seq_cst").unwrap();
                 } else {
-                    writeln!(
-                        self.out,
-                        "  call void asm sideeffect \"msr primask, $0\", \"r,~{{memory}}\"({p_int} {s}) #3"
-                    )
-                    .unwrap();
+                    let p_int = self.ptr_int();
+                    let s = if let Some(val) = &self.ssa_vals[saved.0 as usize] {
+                        val.clone()
+                    } else {
+                        let tmp = self.next_tmp();
+                        writeln!(self.out, "  {tmp} = load {p_int}, ptr %l{}", saved.0).unwrap();
+                        tmp
+                    };
+                    if self.target_triple.starts_with("riscv") {
+                        let (csr, ie_bit) = if self.privilege.is_riscv_supervisor() {
+                            ("sstatus", 2u32)
+                        } else {
+                            ("mstatus", 8u32)
+                        };
+                        if self.safe_csrw_saved.contains(saved) {
+                            // Provably no FPU, inline asm, or extern fn inside this critical region:
+                            // restoring full `mstatus`/`sstatus` via `csrw` is bit-for-bit identical and saves `andi`.
+                            writeln!(
+                                self.out,
+                                "  call void asm sideeffect \"csrw {csr}, $0\", \"r,~{{memory}}\"({p_int} {s}) #3"
+                            )
+                            .unwrap();
+                        } else {
+                            let ie = self.next_tmp();
+                            writeln!(self.out, "  {ie} = and {p_int} {s}, {ie_bit}").unwrap();
+                            writeln!(
+                                self.out,
+                                "  call void asm sideeffect \"csrs {csr}, $0\", \"r,~{{memory}}\"({p_int} {ie}) #3"
+                            )
+                            .unwrap();
+                        }
+                    } else if is_aarch64_triple(self.target_triple) {
+                        writeln!(
+                            self.out,
+                            "  call void asm sideeffect \"msr daif, $0\", \"r,~{{memory}}\"({p_int} {s}) #3"
+                        )
+                        .unwrap();
+                    } else if self.target_triple.starts_with("x86_64") {
+                        writeln!(
+                            self.out,
+                            "  call void asm sideeffect \"push $0; popfq\", \"r,~{{memory}},~{{cc}}\"({p_int} {s}) #3"
+                        )
+                        .unwrap();
+                    } else {
+                        writeln!(
+                            self.out,
+                            "  call void asm sideeffect \"msr primask, $0\", \"r,~{{memory}}\"({p_int} {s}) #3"
+                        )
+                        .unwrap();
+                    }
                 }
             }
             MirStmt::Barrier(op) => match op {
@@ -1746,46 +2059,58 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                     writeln!(self.out, "  fence seq_cst").unwrap();
                 }
                 BarrierIntrinsicOp::Dmb => {
-                    let inst = if self.target_triple.starts_with("riscv") {
-                        "fence rw, rw"
-                    } else if self.target_triple.starts_with("x86_64") {
-                        "mfence"
+                    if self.host_mode {
+                        writeln!(self.out, "  fence seq_cst").unwrap();
                     } else {
-                        "dmb sy"
-                    };
-                    writeln!(
-                        self.out,
-                        "  call void asm sideeffect \"{inst}\", \"~{{memory}}\"() #3"
-                    )
-                    .unwrap();
+                        let inst = if self.target_triple.starts_with("riscv") {
+                            "fence rw, rw"
+                        } else if self.target_triple.starts_with("x86_64") {
+                            "mfence"
+                        } else {
+                            "dmb sy"
+                        };
+                        writeln!(
+                            self.out,
+                            "  call void asm sideeffect \"{inst}\", \"~{{memory}}\"() #3"
+                        )
+                        .unwrap();
+                    }
                 }
                 BarrierIntrinsicOp::Dsb => {
-                    let inst = if self.target_triple.starts_with("riscv") {
-                        "fence iorw, iorw"
-                    } else if self.target_triple.starts_with("x86_64") {
-                        "mfence"
+                    if self.host_mode {
+                        writeln!(self.out, "  fence seq_cst").unwrap();
                     } else {
-                        "dsb sy"
-                    };
-                    writeln!(
-                        self.out,
-                        "  call void asm sideeffect \"{inst}\", \"~{{memory}}\"() #3"
-                    )
-                    .unwrap();
+                        let inst = if self.target_triple.starts_with("riscv") {
+                            "fence iorw, iorw"
+                        } else if self.target_triple.starts_with("x86_64") {
+                            "mfence"
+                        } else {
+                            "dsb sy"
+                        };
+                        writeln!(
+                            self.out,
+                            "  call void asm sideeffect \"{inst}\", \"~{{memory}}\"() #3"
+                        )
+                        .unwrap();
+                    }
                 }
                 BarrierIntrinsicOp::Isb => {
-                    let inst = if self.target_triple.starts_with("riscv") {
-                        "fence.i"
-                    } else if self.target_triple.starts_with("x86_64") {
-                        "lfence"
+                    if self.host_mode {
+                        writeln!(self.out, "  fence seq_cst").unwrap();
                     } else {
-                        "isb"
-                    };
-                    writeln!(
-                        self.out,
-                        "  call void asm sideeffect \"{inst}\", \"~{{memory}}\"() #3"
-                    )
-                    .unwrap();
+                        let inst = if self.target_triple.starts_with("riscv") {
+                            "fence.i"
+                        } else if self.target_triple.starts_with("x86_64") {
+                            "lfence"
+                        } else {
+                            "isb"
+                        };
+                        writeln!(
+                            self.out,
+                            "  call void asm sideeffect \"{inst}\", \"~{{memory}}\"() #3"
+                        )
+                        .unwrap();
+                    }
                 }
                 BarrierIntrinsicOp::CpuRelax => {
                     let inst = if self.target_triple.starts_with("x86_64") {
@@ -1793,8 +2118,13 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                     } else if self.target_triple.starts_with("riscv") {
                         // Standard RISC-V PAUSE HINT encoding (legal NOP without zihintpause)
                         ".insn i 0x0f, 0, x0, x0, 0x010"
-                    } else {
+                    } else if is_aarch64_triple(self.target_triple)
+                        || self.target_triple.starts_with("thumb")
+                        || self.target_triple.starts_with("arm")
+                    {
                         "yield"
+                    } else {
+                        ""
                     };
                     writeln!(
                         self.out,
@@ -1890,7 +2220,12 @@ impl<'a, 'd> FnEmitter<'a, 'd> {
                 let a_val = self.emit_operand(addr);
                 let l_val = self.emit_operand(len);
                 let p_int = if self.ptr_bits == 32 { "i32" } else { "i64" };
-                if self.target_triple.starts_with("aarch64") {
+                if self.host_mode {
+                    // Hosted OS user-space memory is cache-coherent; lower cache maintenance
+                    // to a full memory barrier instead of privileged/arch-specific cache ops.
+                    let _ = (op, a_val, l_val, p_int);
+                    writeln!(self.out, "  fence seq_cst").unwrap();
+                } else if is_aarch64_triple(self.target_triple) {
                     let (inst, need_isb) = match op {
                         CacheIntrinsicOp::DcacheClean => ("dc cvac", false),
                         CacheIntrinsicOp::DcacheInvalidate => ("dc ivac", false),

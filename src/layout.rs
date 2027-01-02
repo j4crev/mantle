@@ -1,3 +1,26 @@
+/// Auto-detects the native host LLVM target triple (Linux `x86_64`/`aarch64`/`riscv64`,
+/// macOS `arm64`/`x86_64`, etc.) via `clang -dumpmachine`, falling back to `std::env::consts`.
+pub fn detect_host_triple() -> String {
+    if let Ok(out) = std::process::Command::new("clang")
+        .arg("-dumpmachine")
+        .output()
+        && out.status.success()
+    {
+        let triple = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !triple.is_empty() {
+            return triple;
+        }
+    }
+    match (std::env::consts::ARCH, std::env::consts::OS) {
+        ("x86_64", "linux") => "x86_64-unknown-linux-gnu".into(),
+        ("aarch64", "linux") => "aarch64-unknown-linux-gnu".into(),
+        ("x86_64", "macos") => "x86_64-apple-darwin".into(),
+        ("aarch64", "macos") => "arm64-apple-darwin".into(),
+        ("riscv64", "linux") => "riscv64-unknown-linux-gnu".into(),
+        (arch, os) => format!("{arch}-unknown-{os}"),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MemoryRegion {
     pub name: String,
@@ -477,6 +500,48 @@ impl BoardProfile {
             qemu_cpu: None,
             qemu_bios_none: false,
             extra_regions: Vec::new(),
+            runner: None,
+        }
+    }
+
+    /// Native host target profile used by `--host` (`mantle test --host`,
+    /// `mantle build --host --format obj`, `mantle check --host`).
+    pub fn host() -> Self {
+        let triple = detect_host_triple();
+        let output_arch = if triple.starts_with("x86_64") {
+            "i386:x86-64"
+        } else if triple.starts_with("aarch64") || triple.starts_with("arm64") {
+            "aarch64"
+        } else if triple.starts_with("riscv") {
+            "riscv"
+        } else {
+            "host"
+        };
+        Self {
+            name: "host".into(),
+            target_triple: triple,
+            ptr_bits: usize::BITS as u8,
+            has_fpu: true,
+            smp: false,
+            privilege: PrivilegeMode::Default,
+            pvh_boot: false,
+            march: None,
+            mcpu: None,
+            mabi: None,
+            mcmodel: None,
+            extra_clang_flags: Vec::new(),
+            output_arch: output_arch.into(),
+            flash_origin: None,
+            flash_length: None,
+            ram_origin: 0,
+            ram_length: 0,
+            extra_regions: Vec::new(),
+            stack_size: 0,
+            irq_hw_frame_bytes: 0,
+            qemu_bin: String::new(),
+            qemu_machine: String::new(),
+            qemu_cpu: None,
+            qemu_bios_none: false,
             runner: None,
         }
     }

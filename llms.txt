@@ -8,10 +8,10 @@
 - [README (`README.md`)](README.md): Overview, benchmarks (53 ms build, 83 ms QEMU boot, 72 B `.text`), prerequisites, CLI usage, and `mantle.toml` quickstart.
 
 Local CLI workflow once built (`cargo build --release`):
-- `mantle check [file.mantle | dir | mantle.toml]` — fast frontend + MMIO/`wait`/effect/IRQ-race/recursion checks
-- `mantle build [target] [--board ...] [--privilege machine|supervisor|el1|el2] [--opt 0|2|z] [--format elf|bin|hex] [-g] [--emit-ll] [--emit-ld]` — compile, link, run ELF32/ELF64 runtime-call + preemptive `.stack_sizes` stack-budget audit, optionally emit DWARF debug info and `.bin`/`.hex`
+- `mantle check [file.mantle | dir | mantle.toml] [--host]` — fast frontend + MMIO/`wait`/effect/IRQ-race/recursion checks (or host-mode `E0801` guardrails with `--host`)
+- `mantle build [target] [--board ...] [--host] [--privilege machine|supervisor|el1|el2] [--opt 0|2|z] [--format elf|bin|hex|obj] [-g] [--emit-ll] [--emit-ld]` — compile, link, run ELF32/ELF64 runtime-call + preemptive `.stack_sizes` stack-budget audit, optionally emit DWARF debug info and `.bin`/`.hex`, or emit a PIC relocatable host `.o` object file (`--host --format obj`) for external C/Rust/Blood model checkers
 - `mantle run [target] [--gdb]` — build and boot directly in QEMU with UART on stdout (`--gdb` enables DWARF + `-s -S` on `tcp::1234`)
-- `mantle test [target]` — build and run `@test` functions (`assert`/`assert_eq` + trap recovery) headlessly in QEMU
+- `mantle test [target] [--host] [--filter <substr>]` — build and run `@test` / `@test(should_trap)` functions (`assert`/`assert_eq` + trap recovery) headlessly in QEMU, or natively on the host CPU with `--host` (POSIX signal recovery, zero QEMU overhead)
 - `mantle size [target]` — show Flash/RAM section breakdown and call-graph `.stack_sizes` tree
 - `mantle fmt [--check] [paths...]` — format `.mantle` files in-place or check formatting
 - `mantle lsp [--board <name>]` — zero-dependency JSON-RPC 2.0 Language Server over stdio (diagnostics, MMIO hover, go-to-def, formatting)
@@ -20,9 +20,9 @@ Local CLI workflow once built (`cargo build --release`):
 ## Core Documentation
 
 - [Language Guide (`docs/language-guide.md`)](docs/language-guide.md): Types, `pub` visibility, minimal monomorphized generics (`<T, const N: usize>`), `@linear` move-only handles + `let Struct { ... }` destructuring, `MaybeUninit<T>`, postfix `?`, effect-typed function pointers (`fn(...) -> R`), `@task(stack = ...)`, reusable `mmio` blocks (`ro`/`wo`/`rw`/`w1c`, register arrays, bitfields), `wait`, `static`/`static mut`/`@per_core`/`extern symbol`, atomics with explicit `Order::*` + `cpu_relax()`/`cpu_wait()` + cache & TLB (`tlb_invalidate`, `tlb_invalidate_addr`) intrinsics, `critical { ... }` + SMP & privilege modes (`machine`/`supervisor`, `el1`/`el2`), `*volatile`/`[]volatile` DMA pointers, exhaustive `match` (including bare/`ns.CONST` integer constant patterns & ranges), checked/wrapping/saturating math, C-ordered structs (`@packed`, `@align(N)`, `@transparent`, `@big_endian`/`@little_endian`, `@bitfield(T)`), signed/unsigned integer-backed & tagged enums, `impl`, named & pinned-register inline `asm` (`in("a0")`, `lateout("a0")`, `inout("a1")`), boot-arg-preserving `@entry(...)`/`@irq(priority, vector)`/`@test`, explicit `import`, `[memory.<name>]`, and `[dependencies]` in `mantle.toml`.
-- [Bare-Metal Safety & Audits (`docs/bare-metal-safety.md`)](docs/bare-metal-safety.md): Error codes (`E0039`–`E0714`), `@linear` must-consume-once resource handle verification (`E0701`–`E0707`), user-defined static call-graph effects (`@effect`/`@forbid`/`@requires`/`@provides` + scoped blocks + effect-typed fn pointers, `E0710`–`E0714`), `pub` encapsulation, `w1c` write semantics, `wait` volatile-dependency checking, IRQ & SMP race analysis, active `@no_alloc`/`@alloc` call-graph enforcement, sound indirect call analysis + `@stack(N)` caps, multi-root `@task(stack = ...)` & preemptive `.stack_sizes` budget verification, and zero-hidden-runtime-call ELF auditing.
+- [Bare-Metal Safety & Audits (`docs/bare-metal-safety.md`)](docs/bare-metal-safety.md): Error codes (`E0039`–`E0801`), `@linear` must-consume-once resource handle verification (`E0701`–`E0707`), user-defined static call-graph effects (`@effect`/`@forbid`/`@requires`/`@provides` + scoped blocks + effect-typed fn pointers, `E0710`–`E0714`), host-mode hardware-only guardrails (`E0801`), `pub` encapsulation, `w1c` write semantics, `wait` volatile-dependency checking, IRQ & SMP race analysis, active `@no_alloc`/`@alloc` call-graph enforcement, sound indirect call analysis + `@stack(N)` caps, multi-root `@task(stack = ...)` & preemptive `.stack_sizes` budget verification, and zero-hidden-runtime-call ELF auditing.
 - [Architecture & Design (`DESIGN.md`)](DESIGN.md): Compiler pipeline, MIR/LLVM lowering design, linker layout guarantees, and roadmap status.
-- [Examples (`examples/README.md`)](examples/README.md) & [`core/` Library (`core/`)](core/): Reference firmware, unikernels, drivers, & bootloaders (`hello_uart`, `timer_scheduler`, `uart_shell`, `cortex_m4_blinky`, `aarch64_uart`, `hello_unikernel`, `virtio_unikernel`, `virtio_net`, `bootloader`) plus zero-bloat `core` library (`Option`, `Result`, `Ring`, `Slab`, `Arena`, `SpinLock`/`IrqSpinLock`, `PhysAddr`/`VirtAddr`/`UserPtr`, `BufWriter`, `VirtQueue`).
+- [Examples (`examples/README.md`)](examples/README.md) & [`core/` Library (`core/`)](core/): Reference firmware, unikernels, drivers, bootloaders, & host model-checking (`hello_uart`, `timer_scheduler`, `uart_shell`, `cortex_m4_blinky`, `aarch64_uart`, `hello_unikernel`, `virtio_unikernel`, `virtio_net`, `bootloader`, `host_model_check`) plus zero-bloat `core` library (`Option`, `Result`, `Ring`, `Slab`, `Arena`, `SpinLock`/`IrqSpinLock`, `PhysAddr`/`VirtAddr`/`UserPtr`, `BufWriter`, `VirtQueue`).
 
 ## Compiler Source Map
 
@@ -37,7 +37,7 @@ Local CLI workflow once built (`cargo build --release`):
 - `src/fmt.rs` & `src/lsp.rs` — comment-preserving source formatter (`mantle fmt`) and zero-dependency LSP (`mantle lsp`)
 - `src/driver.rs`, `src/qemu.rs`, `src/main.rs` — multi-file & package `import` loader, `clang`/`ld.lld` pipeline, QEMU runner & test harness, and CLI
 - `core/` — zero-bloat auditable standard library package written in pure Mantle (`mantle test core`)
-- `tests/frontend_tests.rs` & `tests/e2e_qemu.rs` — compile-pass/compile-fail unit tests and automated QEMU boot, live VirtIO-blk, PVH, & 2-stage M→S bootloader tests
+- `tests/frontend_tests.rs`, `tests/e2e_qemu.rs`, & `tests/host_test.rs` — compile-pass/compile-fail unit tests, automated QEMU boot / live VirtIO-blk / PVH / 2-stage M→S bootloader tests, and native host test runner / C-ABI `.o` interop / `E0801` guardrail tests
 
 ## Optional (Contributing to Mantle Itself)
 

@@ -508,6 +508,7 @@ impl ProjectManifest {
             board: self.board.clone(),
             opt: self.opt,
             format: self.format,
+            host: false,
             emit_ll: false,
             emit_ld: false,
             debug_info: false,

@@ -1,0 +1,318 @@
+// Fast host-side bounded model checking & deterministic property testing.
+//
+// Run natively on the host CPU (zero QEMU overhead):
+//   mantle test --host examples/host_model_check.mantle
+//
+// Or compile to a relocatable host `.o` for external C/Rust/Blood model checkers:
+//   mantle build --host --format obj examples/host_model_check.mantle -o cap_model.o
+
+import "../core/option.mantle";
+import "../core/ring.mantle";
+import "../core/slab.mantle";
+
+// ============================================================================
+// 1. Finite-State Capability & Lock State Machine (C-ABI exportable)
+// ============================================================================
+// Two cores (0 and 1) contend for a mutex (`lock_owner`: 0 = unlocked, 1 = core 0,
+// 2 = core 1) guarding a capability slot (`cap_state`: 0 = Free, 1 = OwnedBy0,
+// 2 = OwnedBy1, 3 = Revoked).
+//
+// Invariants checked at every reachable state:
+//   I1 (Mutual exclusion): lock_owner is in {0, 1, 2}.
+//   I2 (Valid capability state): cap_state is in {0, 1, 2, 3}.
+//   I3 (Ownership conservation): only the lock holder may mutate cap_state.
+//   I4 (Monotonic revocation): once Revoked (3), cap_state can never return to Owned.
+
+const OWNER_NONE: u8 = 0;
+const OWNER_C0: u8 = 1;
+const OWNER_C1: u8 = 2;
+
+const CAP_FREE: u8 = 0;
+const CAP_OWNED_C0: u8 = 1;
+const CAP_OWNED_C1: u8 = 2;
+const CAP_REVOKED: u8 = 3;
+
+// Actions:
+//   0 = core 0 acquire lock       1 = core 1 acquire lock
+//   2 = core 0 release lock       3 = core 1 release lock
+//   4 = core 0 mint cap (Free->0) 5 = core 1 mint cap (Free->1)
+//   6 = core 0 transfer cap 0->1  7 = core 1 transfer cap 1->0
+//   8 = active holder revokes cap
+const NUM_ACTIONS: u8 = 9;
+
+pub struct CapModel {
+    pub lock_owner: u8,
+    pub cap_state: u8,
+    pub transfers: u32,
+    pub revoked_seen: u8,
+}
+
+@no_mangle
+pub fn cap_model_init(m: *CapModel) {
+    (*m).lock_owner = OWNER_NONE;
+    (*m).cap_state = CAP_FREE;
+    (*m).transfers = 0;
+    (*m).revoked_seen = 0;
+}
+
+@no_mangle
+pub fn cap_model_step(m: *CapModel, action: u8) -> u8 {
+    if action == 0 {
+        if (*m).lock_owner == OWNER_NONE {
+            (*m).lock_owner = OWNER_C0;
+            return 1;
+        }
+        return 0;
+    }
+    if action == 1 {
+        if (*m).lock_owner == OWNER_NONE {
+            (*m).lock_owner = OWNER_C1;
+            return 1;
+        }
+        return 0;
+    }
+    if action == 2 {
+        if (*m).lock_owner == OWNER_C0 {
+            (*m).lock_owner = OWNER_NONE;
+            return 1;
+        }
+        return 0;
+    }
+    if action == 3 {
+        if (*m).lock_owner == OWNER_C1 {
+            (*m).lock_owner = OWNER_NONE;
+            return 1;
+        }
+        return 0;
+    }
+    if action == 4 {
+        if (*m).lock_owner == OWNER_C0 && (*m).cap_state == CAP_FREE {
+            (*m).cap_state = CAP_OWNED_C0;
+            return 1;
+        }
+        return 0;
+    }
+    if action == 5 {
+        if (*m).lock_owner == OWNER_C1 && (*m).cap_state == CAP_FREE {
+            (*m).cap_state = CAP_OWNED_C1;
+            return 1;
+        }
+        return 0;
+    }
+    if action == 6 {
+        if (*m).lock_owner == OWNER_C0 && (*m).cap_state == CAP_OWNED_C0 {
+            (*m).cap_state = CAP_OWNED_C1;
+            (*m).transfers +%= 1;
+            return 1;
+        }
+        return 0;
+    }
+    if action == 7 {
+        if (*m).lock_owner == OWNER_C1 && (*m).cap_state == CAP_OWNED_C1 {
+            (*m).cap_state = CAP_OWNED_C0;
+            (*m).transfers +%= 1;
+            return 1;
+        }
+        return 0;
+    }
+    if action == 8 {
+        if ((*m).lock_owner == OWNER_C0 && (*m).cap_state == CAP_OWNED_C0)
+        || ((*m).lock_owner == OWNER_C1 && (*m).cap_state == CAP_OWNED_C1)
+        {
+            (*m).cap_state = CAP_REVOKED;
+            (*m).revoked_seen = 1;
+            return 1;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+@no_mangle
+pub fn cap_model_check_invariants(m: *const CapModel) -> u8 {
+    if (*m).lock_owner > OWNER_C1 {
+        return 0;
+    }
+    if (*m).cap_state > CAP_REVOKED {
+        return 0;
+    }
+    if (*m).revoked_seen != 0 && (*m).cap_state != CAP_REVOKED {
+        return 0;
+    }
+    return 1;
+}
+
+fn encode_state(m: CapModel) -> usize {
+    // 3 lock_owner * 4 cap_state * 2 revoked_seen = 24 abstract states
+    return (m.lock_owner as usize) * 8 + (m.cap_state as usize) * 2 + (m.revoked_seen as usize);
+}
+
+// Deterministic xorshift64* PRNG for property-based differential testing
+fn prng_next(state: *u64) -> u64 {
+    let mut x: u64 = *state;
+    x = x ^ (x >> 12);
+    x = x ^ (x << 25);
+    x = x ^ (x >> 27);
+    *state = x;
+    return x *% 0x2545_F491_4F6C_DD1D;
+}
+
+@test
+fn test_exhaustive_cap_lock_bfs() {
+    let mut visited: [bool; 32] = [false; 32];
+    let mut queue: [CapModel; 32] = [CapModel {
+        lock_owner: 0,
+        cap_state: 0,
+        transfers: 0,
+        revoked_seen: 0,
+        }; 32];
+    let mut q_head: usize = 0;
+    let mut q_tail: usize = 0;
+
+    let mut init: CapModel = CapModel {
+        lock_owner: 0,
+        cap_state: 0,
+        transfers: 0,
+        revoked_seen: 0,
+    };
+    cap_model_init(&mut init);
+    visited[encode_state(init)] = true;
+    queue[q_head] = init;
+    q_head += 1;
+
+    let mut transitions: usize = 0;
+    let mut reachable_states: usize = 0;
+
+    while q_tail < q_head {
+        let cur: CapModel = queue[q_tail];
+        q_tail += 1;
+        reachable_states += 1;
+        assert_eq(cap_model_check_invariants(&cur), 1);
+
+        let mut act: u8 = 0;
+        while act < NUM_ACTIONS {
+            let mut next: CapModel = cur;
+            let moved: u8 = cap_model_step(&mut next, act);
+            if moved != 0 {
+                transitions += 1;
+                assert_eq(cap_model_check_invariants(&next), 1);
+                let id: usize = encode_state(next);
+                if !visited[id] {
+                    visited[id] = true;
+                    queue[q_head] = next;
+                    q_head += 1;
+                }
+            }
+            act += 1;
+        }
+    }
+
+    // All 12 reachable abstract states (3 lock states x {Free, C0, C1, Revoked}) and 22 transitions explored
+    assert_eq(reachable_states, 12);
+    assert_eq(transitions, 22);
+}
+
+@test
+fn test_ring_differential_property_50k_steps() {
+    let mut ring: Ring<u32, 8> = Ring::new();
+
+    // Simple shadow FIFO reference model (capacity 8)
+    let mut shadow: [u32; 8] = [0; 8];
+    let mut s_head: usize = 0;
+    let mut s_tail: usize = 0;
+    let mut s_len: usize = 0;
+
+    let mut seed: u64 = 0xCAFE_BABE_1234_5678;
+    let mut next_val: u32 = 1;
+
+    for _step in 0..50000 {
+        let r: u64 = prng_next(&mut seed);
+        if (r & 1) == 0 {
+            // Push
+            let pushed: bool = ring.push(next_val);
+            if s_len < 8 {
+                assert(pushed);
+                shadow[s_head] = next_val;
+                s_head = (s_head + 1) & 7;
+                s_len += 1;
+                next_val +%= 1;
+            } else {
+                assert(!pushed);
+            }
+        } else {
+            // Pop
+            let popped: Option<u32> = ring.pop();
+            if s_len > 0 {
+                assert(popped.is_some());
+                let expected: u32 = shadow[s_tail];
+                assert_eq(popped.unwrap_or(0), expected);
+                s_tail = (s_tail + 1) & 7;
+                s_len -= 1;
+            } else {
+                assert(popped.is_none());
+            }
+        }
+        assert_eq(ring.len(), s_len);
+        assert_eq(ring.is_empty(), s_len == 0);
+        assert_eq(ring.is_full(), s_len == 8);
+    }
+}
+
+@test
+fn test_slab_differential_property_20k_steps() {
+    let mut slab: Slab<u32, 8> = Slab::new();
+    let mut live: [bool; 8] = [false; 8];
+    let mut expected_val: [u32; 8] = [0; 8];
+    let mut live_count: usize = 0;
+
+    let mut seed: u64 = 0xDEAD_BEEF_9001_ABCD;
+    let mut seq: u32 = 100;
+
+    for _step in 0..20000 {
+        let r: u64 = prng_next(&mut seed);
+        if (r & 1) == 0 {
+            let res: Option<usize> = slab.alloc(seq);
+            if live_count < 8 {
+                assert(res.is_some());
+                let slot: usize = res.unwrap_or(99);
+                assert(slot < 8);
+                assert(!live[slot]);
+                live[slot] = true;
+                expected_val[slot] = seq;
+                live_count += 1;
+                seq +%= 1;
+            } else {
+                assert(res.is_none());
+            }
+        } else {
+            let slot: usize = ((r >> 8) & 7) as usize;
+            let freed: bool = slab.free(slot);
+            if live[slot] {
+                assert(freed);
+                live[slot] = false;
+                live_count -= 1;
+            } else {
+                assert(!freed);
+            }
+        }
+        assert_eq(slab.in_use(), live_count);
+
+        // Spot-check a random slot against shadow state
+        let probe: usize = ((r >> 16) & 7) as usize;
+        let ptr_opt: Option<*const u32> = slab.get_ptr(probe);
+        if live[probe] {
+            let fallback: u32 = 0;
+            let p: *const u32 = ptr_opt.unwrap_or(&fallback);
+            assert_eq(*p, expected_val[probe]);
+        } else {
+            assert(ptr_opt.is_none());
+        }
+    }
+}
+
+@test(should_trap)
+fn test_host_checked_overflow_traps() {
+    let mut x: u32 = 0xFFFF_FFF0;
+    x = x + 32;
+    assert_eq(x, 0);
+}
