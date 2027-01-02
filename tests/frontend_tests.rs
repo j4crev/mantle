@@ -7321,3 +7321,717 @@ fn bad(vp: *volatile Outer) -> u64 { return get_vptr(vp).f.as_u64(); }
         "E0073",
     );
 }
+
+#[test]
+fn linear_types_positive_semantics_ir_fmt_and_lsp() {
+    use mantle::fmt::format_source;
+    use mantle::lsp::{JsonVal, LspServer, parse_json};
+
+    // 1. Zero-overhead LLVM IR equivalence: `@linear @transparent` emits identical IR to `@transparent`.
+    let plain_src = r#"
+@transparent
+struct Frame { paddr: usize }
+impl Frame {
+    fn new(p: usize) -> Self { return Frame { paddr: p }; }
+    fn addr(&self) -> usize { return self.paddr; }
+    fn free(self) -> usize {
+        let Frame { paddr } = self;
+        return paddr;
+    }
+}
+fn roundtrip(p: usize) -> usize {
+    let f = Frame::new(p);
+    let a = f.addr();
+    return a + f.free();
+}
+"#;
+    let linear_src = format!("@linear\n{}", plain_src.trim_start());
+    let plain_ir = check_ok(plain_src);
+    let linear_ir = check_ok(&linear_src);
+    assert_eq!(
+        plain_ir, linear_ir,
+        "@linear must emit identical zero-overhead LLVM IR to a normal struct"
+    );
+
+    // 2. Comprehensive positive patterns:
+    //    - `@linear @transparent` handle, generic `@linear struct Guard<T>`, nested `@linear struct`
+    //    - `@linear` tagged & unit enums, `Option<PhysFrame>` / `Result<PhysFrame, u32>` + `?`
+    //    - `&self` / `&mut self` / `&x` / `&mut x` borrows without consuming
+    //    - `defer` consumption (normal exit, early return, `?`, loop-local `continue`/`break`,
+    //      borrowing after `defer`, and LIFO borrow-before-consume)
+    //    - `let mut` re-init, `f = step(f)`, `while` invariance, `loop` break consumption, shadowing
+    //    - `@linear @bitfield(u32)` and zero-field `@linear struct`
+    let full_src = r#"
+@linear
+@transparent
+pub struct PhysFrame {
+    paddr: usize,
+}
+
+impl PhysFrame {
+    pub fn alloc(paddr: usize) -> Self {
+        return PhysFrame { paddr: paddr };
+    }
+
+    pub fn paddr(&self) -> usize {
+        return self.paddr;
+    }
+
+    pub fn step(self) -> Self {
+        let PhysFrame { paddr } = self;
+        return PhysFrame { paddr: paddr + 4096 };
+    }
+
+    pub fn free(self) {
+        let PhysFrame { paddr: _ } = self;
+    }
+}
+
+@linear
+pub struct Guard<T> {
+    lock: *AtomicBool,
+    data: *T,
+}
+
+impl<T> Guard<T> {
+    pub fn read(&self) -> T {
+        return *self.data;
+    }
+
+    pub fn write(&mut self, val: T) {
+        *self.data = val;
+    }
+
+    pub fn unlock(self) {
+        let Guard { lock, data: _ } = self;
+        lock.store(false, Order::Release);
+    }
+}
+
+@linear
+struct DmaBuf {
+    frame: PhysFrame,
+    len: usize,
+}
+
+impl DmaBuf {
+    fn into_frame(self) -> PhysFrame {
+        let DmaBuf { frame, len: _ } = self;
+        return frame;
+    }
+}
+
+@linear
+enum Resource {
+    Empty,
+    Frame(PhysFrame),
+}
+
+@linear
+enum CapToken: u8 {
+    Root = 1,
+    User = 2,
+}
+
+@linear
+@bitfield(u32)
+struct IrqTicket {
+    level: bits 0..=7,
+}
+
+@linear
+struct UnitCap {}
+
+enum Option<T> {
+    None,
+    Some(T),
+}
+
+impl<T> Option<T> {
+    fn is_some(&self) -> bool {
+        return match *self {
+            Option::Some(_) => true,
+            Option::None => false,
+        };
+    }
+}
+
+enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+
+fn inspect_ref(f: *const PhysFrame) -> usize {
+    return f.paddr();
+}
+
+fn try_alloc(ok: bool) -> Result<PhysFrame, u32> {
+    if ok {
+        return Result::Ok(PhysFrame::alloc(0x1000));
+    }
+    return Result::Err(1);
+}
+
+fn fallible_step(ok: bool) -> Result<u32, u32> {
+    if ok {
+        return Result::Ok(7);
+    }
+    return Result::Err(9);
+}
+
+fn pass_linear<T>(x: T) -> T {
+    return x;
+}
+
+fn free_fn(f: PhysFrame) {
+    f.free();
+}
+
+fn use_guard_with_defer(lock: *AtomicBool, data: *u32, ok: bool) -> Result<u32, u32> {
+    let mut g = Guard { lock: lock, data: data };
+    defer g.unlock();
+    defer {
+        let _ = g.read();
+    }
+    let v = fallible_step(ok)?;
+    g.write(v + 1);
+    return Result::Ok(g.read());
+}
+
+fn test_all_linear_patterns(flag: bool, n: usize) -> Result<usize, u32> {
+    // Borrow via `&x`, `&self`, field read, then consume by value
+    let f = PhysFrame::alloc(0x2000);
+    let a = inspect_ref(&f) + f.paddr() + f.paddr;
+    f.free();
+
+    // Nested linear struct + destructure
+    let mut buf = DmaBuf {
+        frame: PhysFrame::alloc(0x3000),
+        len: 64,
+    };
+    buf.len = 128;
+    let f2 = buf.into_frame();
+    f2.free();
+
+    // `?` unwrapping linear Result<PhysFrame, u32>
+    let f3 = try_alloc(flag)?;
+    defer f3.free();
+
+    // `Option<PhysFrame>` tag-only `&self` borrow + by-value `match`
+    let opt: Option<PhysFrame> = if flag {
+        Option::Some(PhysFrame::alloc(0x4000))
+    } else {
+        Option::None
+    };
+    let had = opt.is_some();
+    let extra: usize = match opt {
+        Option::Some(fr) => {
+            let p = fr.paddr();
+            fr.free();
+            p
+        }
+        Option::None => 0,
+    };
+
+    // Tagged & unit linear enums
+    let res = Resource::Frame(PhysFrame::alloc(0x5000));
+    match res {
+        Resource::Empty => {}
+        Resource::Frame(fr) => fr.free(),
+    }
+    let cap = CapToken::Root;
+    let cap_val: usize = match cap {
+        CapToken::Root => 1,
+        CapToken::User => 2,
+    };
+
+    // `@linear @bitfield(u32)` and zero-field `@linear struct`
+    let ticket = IrqTicket { level: 3 };
+    let IrqTicket { raw } = ticket;
+    let uc = UnitCap {};
+    let UnitCap {} = uc;
+
+    // `let mut` re-init + `while` invariance + `loop` break consumption
+    let mut cur = PhysFrame::alloc(0x6000);
+    let mut i: usize = 0;
+    while i < n {
+        cur = cur.step();
+        let tmp = PhysFrame::alloc(0x7000);
+        defer tmp.free();
+        i += 1;
+        if i == 1 {
+            continue;
+        }
+        if i == 3 {
+            break;
+        }
+    }
+    loop {
+        if cur.paddr() >= 0x6000 {
+            cur.free();
+            break;
+        }
+        cur = cur.step();
+    }
+
+    // Shadowing outer linear variable cleanly
+    let sh = PhysFrame::alloc(0x8000);
+    if flag {
+        let sh = PhysFrame::alloc(0x9000);
+        sh.free();
+    }
+    sh.free();
+
+    // Generic pass-through function & indirect fn-ptr consumption + `defer` in `match` expr block
+    let f_gen = pass_linear(PhysFrame::alloc(0xa000));
+    let cb: fn(PhysFrame) = free_fn;
+    cb(f_gen);
+    let m_val: usize = match flag {
+        true => {
+            let fm = PhysFrame::alloc(0xb000);
+            defer fm.free();
+            fm.paddr()
+        }
+        false => 0,
+    };
+
+    let mut total = a + extra + cap_val + (raw as usize) + m_val;
+    if had {
+        total += 1;
+    }
+    return Result::Ok(total);
+}
+"#;
+    let _ = check_ok(full_src);
+
+    // 3. `mantle fmt` round-trip idempotency for `@linear` & struct destructuring
+    let formatted = format_source(full_src).expect("format linear source");
+    assert_eq!(
+        format_source(&formatted).expect("re-format linear source"),
+        formatted,
+        "mantle fmt must be idempotent on @linear code"
+    );
+
+    // 4. `mantle lsp` hover & diagnostics for `@linear`
+    let mut srv = LspServer::new(BoardProfile::riscv64_qemu_virt());
+    let init = parse_json(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#).unwrap();
+    let _ = srv.handle_message(&init);
+    let lsp_src = "@linear\nstruct PhysFrame {\n    paddr: usize,\n}\n\n@linear\nenum Cap: u8 {\n    Root,\n}\n\nfn leak() {\n    let f = PhysFrame { paddr: 0 };\n}\n";
+    let open = JsonVal::Obj(vec![
+        ("jsonrpc".into(), JsonVal::Str("2.0".into())),
+        ("method".into(), JsonVal::Str("textDocument/didOpen".into())),
+        (
+            "params".into(),
+            JsonVal::Obj(vec![(
+                "textDocument".into(),
+                JsonVal::Obj(vec![
+                    ("uri".into(), JsonVal::Str("file:///linear.mantle".into())),
+                    ("languageId".into(), JsonVal::Str("mantle".into())),
+                    ("version".into(), JsonVal::Num(1)),
+                    ("text".into(), JsonVal::Str(lsp_src.into())),
+                ]),
+            )]),
+        ),
+    ]);
+    let (notifs, _) = srv.handle_message(&open);
+    let notif_str: String = notifs.iter().map(|n| n.serialize()).collect();
+    assert!(
+        notif_str.contains("E0704"),
+        "expected LSP diagnostic E0704 for leaked linear var:\n{notif_str}"
+    );
+
+    // Hover on `@linear` struct `PhysFrame` (line 1, col 8)
+    let hover_struct = parse_json(
+        r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///linear.mantle"},"position":{"line":1,"character":8}}}"#,
+    )
+    .unwrap();
+    let (resps, _) = srv.handle_message(&hover_struct);
+    let hover_txt = resps[0].serialize();
+    assert!(
+        hover_txt.contains("@linear") && hover_txt.contains("PhysFrame"),
+        "expected @linear in struct hover:\n{hover_txt}"
+    );
+
+    // Hover on `@linear` enum `Cap` (line 6, col 6)
+    let hover_enum = parse_json(
+        r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///linear.mantle"},"position":{"line":6,"character":6}}}"#,
+    )
+    .unwrap();
+    let (resps2, _) = srv.handle_message(&hover_enum);
+    let hover_enum_txt = resps2[0].serialize();
+    assert!(
+        hover_enum_txt.contains("@linear") && hover_enum_txt.contains("Cap"),
+        "expected @linear in enum hover:\n{hover_enum_txt}"
+    );
+}
+
+#[test]
+fn linear_types_negative_diagnostics_and_module_encapsulation() {
+    let hdr = r#"
+@linear
+@transparent
+struct PhysFrame { paddr: usize }
+impl PhysFrame {
+    fn alloc() -> Self { return PhysFrame { paddr: 0x1000 }; }
+    fn paddr(&self) -> usize { return self.paddr; }
+    fn touch(&mut self) { self.paddr += 1; }
+    fn free(self) { let PhysFrame { paddr: _ } = self; }
+}
+@linear
+struct DmaBuf { frame: PhysFrame, len: usize }
+enum Option<T> { None, Some(T) }
+enum Result<T, E> { Ok(T), Err(E) }
+fn fallible() -> Result<u32, u32> { return Result::Err(1); }
+fn take_two(a: PhysFrame, b: PhysFrame) { a.free(); b.free(); }
+"#;
+
+    // E0014: invalid attribute targets
+    check_err_code("@linear fn bad() {}\n", "E0014");
+    check_err_code("@linear static X: u32 = 0;\n", "E0014");
+    check_err_code("@packed enum Bad: u8 { A }\n", "E0014");
+
+    // E0701: containing struct/enum missing `@linear`
+    check_err_code(
+        &format!("{hdr}\nstruct BadWrap {{ f: PhysFrame }}\n"),
+        "E0701",
+    );
+    check_err_code(
+        &format!("{hdr}\nenum BadEnum {{ None, Has(PhysFrame) }}\n"),
+        "E0701",
+    );
+    check_err_code(
+        &format!(
+            "{hdr}\nstruct BadGen<T> {{ f: PhysFrame, x: T }}\nfn f(b: BadGen<u32>) {{ let BadGen {{ f, x: _ }} = b; f.free(); }}\n"
+        ),
+        "E0701",
+    );
+
+    // E0702: forbidden linear contexts (static, extern fn, extern "C" fn ptr, MaybeUninit, arrays, cast, eq, asm)
+    check_err_code(
+        &format!("{hdr}\nstatic BAD_S: PhysFrame = PhysFrame {{ paddr: 0 }};\n"),
+        "E0702",
+    );
+    check_err_code(
+        &format!("{hdr}\nstatic mut BAD_SM: PhysFrame = PhysFrame {{ paddr: 0 }};\n"),
+        "E0702",
+    );
+    check_err_code(
+        &format!("{hdr}\nextern \"C\" fn bad_ffi(f: PhysFrame);\n"),
+        "E0702",
+    );
+    check_err_code(
+        &format!("{hdr}\nextern \"C\" fn bad_ffi_ret() -> PhysFrame;\n"),
+        "E0702",
+    );
+    check_err_code(
+        &format!("{hdr}\ntype BadCb = extern \"C\" fn(PhysFrame);\n"),
+        "E0702",
+    );
+    check_err_code(
+        &format!(
+            "{hdr}\nfn bad() {{ let m: MaybeUninit<PhysFrame> = MaybeUninit::uninit(); let _ = m; }}\n"
+        ),
+        "E0702",
+    );
+    check_err_code(
+        &format!("{hdr}\nfn bad(a: [PhysFrame; 2]) {{ let _ = a; }}\n"),
+        "E0702",
+    );
+    check_err_code(
+        &format!("{hdr}\nfn bad() {{ let f = PhysFrame::alloc(); let a = [f; 2]; let _ = a; }}\n"),
+        "E0702",
+    );
+    check_err_code(
+        "@linear enum Cap: u8 { A, B }\nfn bad(c: Cap) -> u8 { return c as u8; }\n",
+        "E0702",
+    );
+    check_err_code(
+        "@linear enum Cap: u8 { A, B }\nfn bad(a: Cap, b: Cap) -> bool { let r = a == b; match a { Cap::A => {}, Cap::B => {} } match b { Cap::A => {}, Cap::B => {} } return r; }\n",
+        "E0702",
+    );
+    check_err_code(
+        "@linear enum Cap: u8 { A, B }\nfn bad(c: Cap) { asm(\"nop\", in(reg) c); }\n",
+        "E0702",
+    );
+
+    // E0703: use-after-move, double move, moving deferred variable, defer borrow after move
+    check_err_code(
+        &format!("{hdr}\nfn bad() {{ let f = PhysFrame::alloc(); f.free(); f.free(); }}\n"),
+        "E0703",
+    );
+    check_err_code(
+        &format!(
+            "{hdr}\nfn bad() {{ let f = PhysFrame::alloc(); f.free(); let _ = f.paddr(); }}\n"
+        ),
+        "E0703",
+    );
+    check_err_code(
+        &format!("{hdr}\nfn bad() {{ let f = PhysFrame::alloc(); f.free(); let _ = &f; }}\n"),
+        "E0703",
+    );
+    check_err_code(
+        &format!("{hdr}\nfn bad() {{ let f = PhysFrame::alloc(); take_two(f, f); }}\n"),
+        "E0703",
+    );
+    check_err_code(
+        &format!("{hdr}\nfn bad() {{ let f = PhysFrame::alloc(); defer f.free(); f.free(); }}\n"),
+        "E0703",
+    );
+    check_err_code(
+        &format!(
+            "{hdr}\nfn bad() -> PhysFrame {{ let f = PhysFrame::alloc(); defer f.free(); return f; }}\n"
+        ),
+        "E0703",
+    );
+    check_err_code(
+        &format!(
+            "{hdr}\nfn bad() {{ let f = PhysFrame::alloc(); defer f.free(); defer f.free(); }}\n"
+        ),
+        "E0703",
+    );
+    check_err_code(
+        &format!(
+            "{hdr}\nfn bad() {{ let f = PhysFrame::alloc(); defer {{ let _ = f.paddr(); }} f.free(); }}\n"
+        ),
+        "E0703",
+    );
+    check_err_code(
+        &format!(
+            "{hdr}\nfn bad() {{ let f = PhysFrame::alloc(); defer {{ let _ = f.paddr(); }} defer f.free(); }}\n"
+        ),
+        "E0703",
+    );
+
+    // E0704: leak on normal exit, parameter leak, early return, `?`, unused expr, `let _`,
+    //        discarded destructure field, discarded match payload, temporary rvalue borrow
+    check_err_code(
+        &format!("{hdr}\nfn bad() {{ let f = PhysFrame::alloc(); let _ = f.paddr(); }}\n"),
+        "E0704",
+    );
+    check_err_code(
+        &format!("{hdr}\nfn bad(f: PhysFrame) {{ let _ = f.paddr(); }}\n"),
+        "E0704",
+    );
+    check_err_code(
+        &format!(
+            "{hdr}\nfn bad(c: bool) {{ let f = PhysFrame::alloc(); if c {{ return; }} f.free(); }}\n"
+        ),
+        "E0704",
+    );
+    check_err_code(
+        &format!(
+            "{hdr}\nfn bad() -> Result<u32, u32> {{ let f = PhysFrame::alloc(); let v = fallible()?; f.free(); return Result::Ok(v); }}\n"
+        ),
+        "E0704",
+    );
+    check_err_code(
+        &format!("{hdr}\nfn bad() {{ PhysFrame::alloc(); }}\n"),
+        "E0704",
+    );
+    check_err_code(
+        &format!("{hdr}\nfn bad() {{ let _ = PhysFrame::alloc(); }}\n"),
+        "E0704",
+    );
+    check_err_code(
+        &format!(
+            "{hdr}\nfn bad(b: DmaBuf) {{ let DmaBuf {{ frame: _, len }} = b; let _ = len; }}\n"
+        ),
+        "E0704",
+    );
+    check_err_code(
+        &format!(
+            "{hdr}\nfn bad(o: Option<PhysFrame>) {{ match o {{ Option::Some(_) => {{}}, Option::None => {{}} }} }}\n"
+        ),
+        "E0704",
+    );
+    check_err_code(
+        &format!("{hdr}\nfn bad(o: Option<PhysFrame>) {{ match o {{ _ => {{}} }} }}\n"),
+        "E0704",
+    );
+    check_err_code(
+        &format!("{hdr}\nfn bad() -> usize {{ return PhysFrame::alloc().paddr(); }}\n"),
+        "E0704",
+    );
+    check_err_code(
+        &format!("{hdr}\nfn bad() -> usize {{ return PhysFrame::alloc().paddr; }}\n"),
+        "E0704",
+    );
+    check_err_code(
+        &format!(
+            "{hdr}\nfn bad() {{ let mut f = PhysFrame::alloc(); f.free(); defer {{ f = PhysFrame::alloc(); }} }}\n"
+        ),
+        "E0704",
+    );
+
+    // E0705: overwriting live / deferred linear variable or linear field / pointer target
+    check_err_code(
+        &format!(
+            "{hdr}\nfn bad() {{ let mut f = PhysFrame::alloc(); f = PhysFrame::alloc(); f.free(); }}\n"
+        ),
+        "E0705",
+    );
+    check_err_code(
+        &format!(
+            "{hdr}\nfn bad() {{ let mut f = PhysFrame::alloc(); defer f.free(); f = PhysFrame::alloc(); }}\n"
+        ),
+        "E0705",
+    );
+    check_err_code(
+        &format!(
+            "{hdr}\nfn bad(b0: DmaBuf) {{ let mut b = b0; b.frame = PhysFrame::alloc(); let DmaBuf {{ frame, len: _ }} = b; frame.free(); }}\n"
+        ),
+        "E0705",
+    );
+    check_err_code(
+        &format!("{hdr}\nfn bad(p: *PhysFrame) {{ *p = PhysFrame::alloc(); }}\n"),
+        "E0705",
+    );
+
+    // E0706: branch mismatch (`if`, `match`, `&&`, `defer` in branch) & loop consumption without re-init
+    check_err_code(
+        &format!("{hdr}\nfn bad(c: bool) {{ let f = PhysFrame::alloc(); if c {{ f.free(); }} }}\n"),
+        "E0706",
+    );
+    check_err_code(
+        &format!(
+            "{hdr}\nfn bad(c: bool) {{ let f = PhysFrame::alloc(); if c {{ f.free(); }} else {{ let _ = f.paddr(); }} }}\n"
+        ),
+        "E0706",
+    );
+    check_err_code(
+        &format!(
+            "{hdr}\nfn bad(c: bool) {{ let f = PhysFrame::alloc(); if c {{ defer f.free(); }} }}\n"
+        ),
+        "E0706",
+    );
+    check_err_code(
+        &format!(
+            "{hdr}\nfn bad(x: u8) {{ let f = PhysFrame::alloc(); match x {{ 0 => f.free(), _ => {{}} }} }}\n"
+        ),
+        "E0706",
+    );
+    check_err_code(
+        &format!(
+            "{hdr}\nfn consume_bool(f: PhysFrame) -> bool {{ f.free(); return true; }}\nfn bad(c: bool) {{ let f = PhysFrame::alloc(); let _ = c && consume_bool(f); }}\n"
+        ),
+        "E0706",
+    );
+    check_err_code(
+        &format!(
+            "{hdr}\nfn bad(c: bool) {{ let f = PhysFrame::alloc(); while c {{ f.free(); }} }}\n"
+        ),
+        "E0706",
+    );
+    check_err_code(
+        &format!(
+            "{hdr}\nfn consume_bool(f: PhysFrame) -> bool {{ f.free(); return false; }}\nfn bad() {{ let f = PhysFrame::alloc(); while consume_bool(f) {{}} }}\n"
+        ),
+        "E0706",
+    );
+    check_err_code(
+        &format!(
+            "{hdr}\nfn bad(c: bool) {{ let f = PhysFrame::alloc(); loop {{ f.free(); if c {{ break; }} }} }}\n"
+        ),
+        "E0706",
+    );
+
+    // E0707: moving linear field out of struct, moving out of `*ptr`, slice index, or `for`
+    check_err_code(
+        &format!(
+            "{hdr}\nfn bad(b: DmaBuf) {{ b.frame.free(); let DmaBuf {{ frame, len: _ }} = b; frame.free(); }}\n"
+        ),
+        "E0707",
+    );
+    check_err_code(
+        &format!("{hdr}\nfn bad(p: *const PhysFrame) {{ (*p).free(); }}\n"),
+        "E0707",
+    );
+    check_err_code(
+        &format!("{hdr}\nfn bad(s: []const PhysFrame) {{ s[0].free(); }}\n"),
+        "E0707",
+    );
+    check_err_code(
+        &format!("{hdr}\nfn bad(s: []const PhysFrame) {{ for f in s {{ f.free(); }} }}\n"),
+        "E0707",
+    );
+
+    // Generic fn leaking linear type arg + generic/non-generic `self` method leaking `self` + multi-var return leak
+    check_err_code(
+        &format!(
+            "{hdr}\nfn leak_gen<T>(x: T) {{ let _ = &x; }}\nfn bad() {{ leak_gen(PhysFrame::alloc()); }}\n"
+        ),
+        "E0704",
+    );
+    check_err_code(
+        "@linear struct G<T> { v: T }\nimpl<T> G<T> { fn bad(self) {} }\nfn f() { let g = G::<u32> { v: 1 }; g.bad(); }\n",
+        "E0704",
+    );
+    check_err_code(
+        &format!(
+            "{hdr}\nfn bad() -> PhysFrame {{ let a = PhysFrame::alloc(); let b = PhysFrame::alloc(); return a; }}\n"
+        ),
+        "E0704",
+    );
+
+    // E0085: Cross-module destructuring of a `@linear struct` with private fields is rejected,
+    //        forcing callers to consume through the defining module's API.
+    let dir = std::env::temp_dir().join(format!("mantle_test_linear_encap_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("frame.mantle"),
+        r#"
+@linear
+@transparent
+pub struct PhysFrame {
+    paddr: usize,
+}
+
+impl PhysFrame {
+    pub fn alloc(addr: usize) -> Self {
+        return PhysFrame { paddr: addr };
+    }
+    pub fn paddr(&self) -> usize {
+        return self.paddr;
+    }
+    pub fn free(self) {
+        let PhysFrame { paddr: _ } = self;
+    }
+}
+"#,
+    )
+    .unwrap();
+    let main_bad = dir.join("main_bad.mantle");
+    std::fs::write(
+        &main_bad,
+        r#"
+import mem from "frame.mantle";
+fn forge_drop(f: mem.PhysFrame) {
+    let mem.PhysFrame { paddr: _ } = f;
+}
+"#,
+    )
+    .unwrap();
+    let opts = mantle::driver::CompileOptions::default();
+    let err = mantle::driver::check_file_frontend_only(&main_bad, &opts)
+        .expect_err("cross-module destructuring of private linear field must fail with E0085");
+    assert!(err.contains("E0085"), "expected E0085, got:\n{err}");
+
+    let main_ok = dir.join("main_ok.mantle");
+    std::fs::write(
+        &main_ok,
+        r#"
+import mem from "frame.mantle";
+fn good() -> usize {
+    let f = mem.PhysFrame::alloc(0x8000_0000);
+    let a = f.paddr();
+    f.free();
+    return a;
+}
+"#,
+    )
+    .unwrap();
+    mantle::driver::check_file_frontend_only(&main_ok, &opts)
+        .expect("cross-module API consumption of linear handle should succeed");
+    let _ = std::fs::remove_dir_all(&dir);
+}

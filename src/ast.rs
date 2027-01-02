@@ -201,6 +201,19 @@ impl Ast {
                 ty: ty.map(|t| self.clone_type(t)),
                 init: self.clone_expr(init),
             },
+            StmtKind::LetDestructure {
+                ns,
+                name,
+                name_span,
+                fields,
+                init,
+            } => StmtKind::LetDestructure {
+                ns,
+                name,
+                name_span,
+                fields,
+                init: self.clone_expr(init),
+            },
             StmtKind::Assign { target, op, value } => StmtKind::Assign {
                 target: self.clone_expr(target),
                 op,
@@ -643,6 +656,7 @@ pub struct EnumVariant {
 
 #[derive(Debug, Clone)]
 pub struct EnumDecl {
+    pub attrs: Vec<Attr>,
     pub exported: bool,
     pub name: SymbolId,
     pub name_span: Span,
@@ -798,6 +812,7 @@ pub enum AttrKind {
     Bitfield(RegWidth),
     Packed,
     Transparent,
+    Linear,
     BigEndian,
     LittleEndian,
 }
@@ -1008,12 +1023,28 @@ pub struct MatchArm {
 }
 
 #[derive(Debug, Clone)]
+pub struct StructDestructureField {
+    pub field: SymbolId,
+    pub field_span: Span,
+    /// `None` means discarded with `_`; `Some((binding_name, binding_span, mutable))`.
+    pub binding: Option<(SymbolId, Span, bool)>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub enum StmtKind {
     Let {
         name: SymbolId,
         name_span: Span,
         mutable: bool,
         ty: Option<TypeId>,
+        init: ExprId,
+    },
+    LetDestructure {
+        ns: Option<(SymbolId, Span)>,
+        name: SymbolId,
+        name_span: Span,
+        fields: Vec<StructDestructureField>,
         init: ExprId,
     },
     Assign {

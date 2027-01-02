@@ -13,6 +13,7 @@ Mantle is designed around four pillars:
    - **Static call-graph stack-depth bounds:** detect unbounded recursion and bound worst-case stack usage against the declared stack size.
    - **Zero hidden runtime calls:** no implicit `memcpy`/`memset`/`memmove`, no soft-float libcalls, no hidden panic/unwinding runtime.
    - **Strict MMIO & volatile semantics:** register width, alignment, access modes (`ro`/`wo`/`rw`/`w1c`), and volatile polling (`wait`) enforced statically.
+   - **Zero-cost `@linear` move-only handles:** compile-time must-consume-once verification (`E0701`–`E0707`) for bare-metal resource handles (`PhysFrame`, `SpinLockGuard<T>`, `DmaBuf`, `CapToken`) with `defer` integration and zero borrow checker, lifetime annotations, or runtime drop glue.
 
 2. **Hardware-first & ruthlessly simple**
    - Clean, minimal Rust/Zig-inspired syntax.
@@ -103,7 +104,7 @@ Source files use the `.mantle` extension.
 | Slices | `[]const T`, `[]T`, `[]volatile T`, `[]const volatile T` | Fat pointer `{ ptr, len: usize }`; bounds-checked indexing/sub-slicing (`@llvm.trap()`) |
 | Arrays | `[T; N]` | Compile-time constant expression length `N >= 1`; bounds-checked indexing, zero-`memset` repeat loops |
 | Pointers | `*const T`, `*T`, `*volatile T`, `*const volatile T` | Raw typed pointers; volatile pointers preserve `volatile` across `&p.field` and satisfy `wait` |
-| Aggregates & Aliases | `struct`, `impl`, `@packed`, `@align(N)`, `@transparent`, `@big_endian`/`@little_endian`, `@bitfield(T)`, `enum`, `type` | C declaration-order structs by default; supports unit unsigned/signed integer-backed enums (including negative discriminants on signed backing types), lightweight tagged enums (`{ tag, payload }`), inherent `impl` methods (with immutable temporary materialization for `&self` on rvalues, while `&mut self` requires a mutable place), hidden-`sret`/NRVO in-place lowering for large aggregate returns, zero-cost `@transparent` wrappers, auto-byte-swapped `@big_endian`/`@little_endian` wire structs, in-memory `@bitfield(T)` structs, `size_of`/`align_of`/`offset_of`/`static_assert`, and `type` aliases |
+| Aggregates & Aliases | `struct`, `impl`, `@linear`, `@packed`, `@align(N)`, `@transparent`, `@big_endian`/`@little_endian`, `@bitfield(T)`, `enum`, `type` | C declaration-order structs by default; supports move-only `@linear` handles (with `let Struct { ... }` destructuring and `defer` consumption), unit unsigned/signed integer-backed enums (including negative discriminants on signed backing types), lightweight tagged enums (`{ tag, payload }`), inherent `impl` methods (with immutable temporary materialization for `&self` on rvalues, while `&mut self` requires a mutable place), hidden-`sret`/NRVO in-place lowering for large aggregate returns, zero-cost `@transparent` wrappers, auto-byte-swapped `@big_endian`/`@little_endian` wire structs, in-memory `@bitfield(T)` structs, `size_of`/`align_of`/`offset_of`/`static_assert`, and `type` aliases |
 
 Floating-point types (`f32`/`f64`) require a hardware FPU target profile and are rejected inside `@no_fp` / `@irq` / `@irq_safe` functions (`E0304`) so Mantle never links software-float helpers.
 
@@ -330,6 +331,7 @@ mantle/
 │   ├── ast.rs             # Arena-indexed AST types
 │   ├── parser.rs          # Recursive-descent + Pratt expression parser
 │   ├── sema.rs            # Type checking, MMIO, `wait`, effects, call graph
+│   ├── linear.rs          # Intraprocedural `@linear` definite-consumption CFG pass
 │   ├── mir.rs             # Mantle IR data structures & HIR -> MIR lowering
 │   ├── codegen_llvm.rs    # MIR -> textual LLVM IR (.ll)
 │   ├── layout.rs          # Board profiles & link.ld generator

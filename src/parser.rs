@@ -267,14 +267,7 @@ impl<'a> Parser<'a> {
                     self.recover_item();
                 }
             } else if self.at(TokenKind::KwEnum) {
-                if !attrs.is_empty() {
-                    self.diags.error(
-                        "E0014",
-                        attrs[0].span,
-                        "attributes are not supported on 'enum' declarations",
-                    );
-                }
-                if let Some(decl) = self.parse_enum(exported) {
+                if let Some(decl) = self.parse_enum(attrs, exported) {
                     self.ast.push_item(self.module_id, Item::Enum(decl));
                 } else {
                     self.recover_item();
@@ -466,6 +459,7 @@ impl<'a> Parser<'a> {
             "no_mangle" => AttrKind::NoMangle,
             "packed" => AttrKind::Packed,
             "transparent" => AttrKind::Transparent,
+            "linear" => AttrKind::Linear,
             "big_endian" => AttrKind::BigEndian,
             "little_endian" => AttrKind::LittleEndian,
             "allow" => {
@@ -1198,7 +1192,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_enum(&mut self, exported: bool) -> Option<EnumDecl> {
+    fn parse_enum(&mut self, attrs: Vec<Attr>, exported: bool) -> Option<EnumDecl> {
         let kw = self.expect(TokenKind::KwEnum, "'enum'")?;
         let (name, name_span) = self.expect_ident("enum name")?;
         let generic_params = self.parse_generic_params();
@@ -1241,6 +1235,7 @@ impl<'a> Parser<'a> {
         }
         let rb = self.expect(TokenKind::RBrace, "'}'")?;
         Some(EnumDecl {
+            attrs,
             exported,
             name,
             name_span,
@@ -1834,6 +1829,56 @@ impl<'a> Parser<'a> {
         let kw = self.expect(TokenKind::KwLet, "'let'")?;
         let mutable = self.eat(TokenKind::KwMut).is_some();
         let (name, name_span) = self.expect_ident("variable name")?;
+        if !mutable && (self.at(TokenKind::LBrace) || self.at(TokenKind::Dot)) {
+            let (ns, struct_name, struct_span) = if self.eat(TokenKind::Dot).is_some() {
+                let (sn, ss) = self.expect_ident("struct name")?;
+                (Some((name, name_span)), sn, ss)
+            } else {
+                (None, name, name_span)
+            };
+            self.expect(TokenKind::LBrace, "'{'")?;
+            let mut fields = Vec::new();
+            while !self.at(TokenKind::RBrace) && !self.at_eof() {
+                let f_start = self.cur().span;
+                let shorthand_mut = self.eat(TokenKind::KwMut).is_some();
+                let (f_name, f_span) = self.expect_ident("field name")?;
+                let (binding, f_end) = if !shorthand_mut && self.eat(TokenKind::Colon).is_some() {
+                    let b_mut = self.eat(TokenKind::KwMut).is_some();
+                    let (b_name, b_span) = self.expect_ident("binding name or '_'")?;
+                    if !b_mut && self.interner.resolve(b_name) == "_" {
+                        (None, b_span)
+                    } else {
+                        (Some((b_name, b_span, b_mut)), b_span)
+                    }
+                } else {
+                    (Some((f_name, f_span, shorthand_mut)), f_span)
+                };
+                fields.push(StructDestructureField {
+                    field: f_name,
+                    field_span: f_span,
+                    binding,
+                    span: f_start.merge(f_end),
+                });
+                if self.eat(TokenKind::Comma).is_none() && !self.at(TokenKind::RBrace) {
+                    self.expect(TokenKind::Comma, "',' or '}'");
+                    break;
+                }
+            }
+            self.expect(TokenKind::RBrace, "'}'")?;
+            self.expect(TokenKind::Eq, "'='")?;
+            let init = self.parse_expr()?;
+            let semi = self.expect(TokenKind::Semi, "';'")?;
+            return Some(self.ast.alloc_stmt(
+                StmtKind::LetDestructure {
+                    ns,
+                    name: struct_name,
+                    name_span: struct_span,
+                    fields,
+                    init,
+                },
+                kw.span.merge(semi.span),
+            ));
+        }
         let ty = if self.eat(TokenKind::Colon).is_some() {
             Some(self.parse_type()?)
         } else {

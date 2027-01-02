@@ -66,7 +66,7 @@ for b in digits {
 
 Repeat initializers (`[val; N]`) lower to an explicit in-place MIR loop rather than an aggregate copy, guaranteeing zero hidden `memset`/`memcpy` runtime calls even for large arrays.
 
-### Structs (`struct`), `@packed`, `@align(N)`, `@transparent`, `@big_endian`/`@little_endian`, `@bitfield(T)`, `impl` Methods, & Layout Introspection
+### Structs (`struct`), `@packed`, `@align(N)`, `@transparent`, `@linear`, `@big_endian`/`@little_endian`, `@bitfield(T)`, `impl` Methods, & Layout Introspection
 All structs preserve declared field order with natural C alignment and padding by default (no `@repr(C)` needed). Flat layout attributes refine packing, alignment, ABI transparency, byte order, and bitfields:
 
 ```rust
@@ -126,6 +126,61 @@ static_assert(size_of(PhysAddr) == size_of(usize));
 - **Minimal monomorphized generics (`<T, const N: usize>`):** `struct`, `enum`, `type`, `impl`, and `fn` support parametric (opaque `T`, zero trait solver) type parameters and `const N: usize` parameters (usable in `[T; N]`, `static_assert`, and expressions). Generic calls and enum constructors infer arguments from call operands or expected types, with explicit turbofish (`foo::<u32>(x)`, `Option::<u8>::None`, `Ring::<u8, 64>::new()`) when needed. Every concrete instantiation is monomorphized to zero-cost native MIR with conditional `@no_fp`/`@irq_safe` effect inference and exact `.stack_sizes` / `E0401` / `E0601` checking (`E0039` on arity/kind/inference errors).
 - **Uninitialized / zeroed generic storage (`MaybeUninit<T>`):** Built-in zero-overhead wrapper with identical size and alignment to `T`. Supports `MaybeUninit::uninit()`, `MaybeUninit::zeroed()`, `.write(val: T)`, `.assume_init() -> T`, `.as_ptr() -> *const T`, and `.as_mut_ptr() -> *T`. `[MaybeUninit::uninit(); N]` emits zero runtime initialization instructions, and `static mut` `MaybeUninit` buffers lower to `zeroinitializer` in `.bss` (0 image bytes)—enabling generic `Ring<T, const N>` and `Slab<T, const N>` containers without a `Default` trait.
 - Compile-time layout builtins `size_of(T)`, `align_of(T)`, `offset_of(S, field)` return target-accurate `usize` constants, and `static_assert(cond[, "msg"])` validates compile-time invariants at top level or inside functions (`E0504`).
+- **Struct destructuring (`let Struct { ... } = expr;`):** Unpacks all fields of a struct into local bindings (`let Point { x, y: mut py } = p;`, `let PhysFrame { paddr: _ } = self;`, `let Self { ... } = self;`, `let ns.Type { ... } = val;`, or `let BitfieldStruct { raw } = bf;`), respecting `pub` field visibility (`E0085`).
+
+### Move-Only Linear Handles (`@linear`)
+Annotate `struct` or `enum` declarations (including generic structs/enums and `@transparent` wrappers) with `@linear` to enforce **compile-time must-consume-once semantics** for bare-metal resource handles (`PhysFrame`, `DmaBuf`, `SpinLockGuard<T>`, `IrqGuard`, `CapToken`) with **zero** borrow checker, **zero** lifetime annotations, **zero** runtime drop glue, and LLVM IR identical to a normal struct:
+
+```rust
+@linear
+@transparent
+pub struct PhysFrame {
+    paddr: usize, // private: callers outside this module cannot destructure directly (E0085)
+}
+
+impl PhysFrame {
+    pub fn alloc(paddr: usize) -> Self {
+        return PhysFrame { paddr: paddr };
+    }
+    pub fn paddr(&self) -> usize {
+        return self.paddr;
+    }
+    pub fn free(self) {
+        let PhysFrame { paddr } = self; // consumes `self` inside its defining module
+        release_page(paddr);
+    }
+}
+
+@linear
+pub struct SpinLockGuard<T> {
+    lock: *const AtomicBool,
+    data: *T,
+}
+
+impl<T> SpinLockGuard<T> {
+    pub fn write(&mut self, val: T) {
+        *self.data = val;
+    }
+    pub fn unlock(self) {
+        let SpinLockGuard { lock, data: _ } = self;
+        lock.store(false, Order::Release);
+    }
+}
+
+fn update_shared(lock: *const AtomicBool, data: *u64) -> Result<(), u32> {
+    let mut g = acquire_guard(lock, data);
+    defer g.unlock();       // schedules consumption on normal exit, `return`, `?`, `break`, `continue`
+    let f = try_alloc()?;   // on Err, `defer g.unlock()` runs automatically
+    defer f.free();
+    g.write(f.paddr() as u64); // `&mut self` / `&self` borrows remain valid while `defer` is pending
+    return Result::Ok(());
+}
+```
+
+- **Containment & generics (`E0701`):** Any non-generic `struct` or `enum` (or generic aggregate with a concrete linear field) containing a linear type must explicitly declare `@linear`. Generic containers such as `Option<PhysFrame>` and `Result<PhysFrame, E>` automatically inherit linearity when instantiated with a linear type argument.
+- **Forbidden contexts (`E0702`):** Linear values cannot live in `static`/`static mut` globals, cross `extern`/`extern "C"` FFI or `extern "C" fn(...)` boundaries, be wrapped in `MaybeUninit<T>`, be stored in fixed-size arrays `[T; N]` / `[val; N]`, be cast with `as`, be compared with `==`/`!=`, or be passed as inline `asm` operands.
+- **Move-only & must-consume-once (`E0703`–`E0707`):** Passing/returning/assigning/matching/destructuring a linear value moves it; any later use before re-initialization fails (`E0703`). Live linear locals, parameters, and unused linear expressions cannot leak at block end, `return`, `?`, `break`, or `continue` (`E0704`), cannot be overwritten while live (`E0705`), must agree across `if`/`match`/`&&`/`||`/loop iterations (`E0706`), and cannot be moved out of `*ptr`, slices, `for`, or struct field projections (`E0707` — use `let Struct { ... } = val;`).
+- **Borrowing & `defer`:** Taking `&x`/`&mut x`, calling `&self`/`&mut self`, or reading/mutating non-linear fields borrows without consuming. `defer consume(x);` reserves `x` for scope-exit consumption in LIFO order: `&x`/`&mut x` borrows remain allowed before scope exit, while moving or overwriting `x` again is rejected (`E0703`/`E0705`). Borrowing a temporary linear rvalue (e.g. `alloc_frame().paddr()`) is rejected (`E0704`) because the temporary would be dropped unconsumed.
 
 ### Enums (`enum`) — Integer-Backed & Tagged Sum Types
 Unit enums declare an explicit unsigned or signed integer backing type (including negative discriminants on signed backing types such as `i8`/`i16`/`i32`/`i64`/`isize`, with checked auto-increment, range validation `E0041`, and duplicate-discriminant checks `E0036`; unspecified backing types default to unsigned `u8`/`u16`), while tagged enums carry per-variant payloads lowered to `{ tag, payload }` with zero-`memcpy` explicit copies:

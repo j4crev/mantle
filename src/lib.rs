@@ -6,6 +6,7 @@ pub mod fmt;
 pub mod intern;
 pub mod layout;
 pub mod lexer;
+pub mod linear;
 pub mod lsp;
 pub mod mir;
 pub mod objfmt;

@@ -446,6 +446,7 @@ pub struct ResolvedStruct {
     pub mono_name: Option<String>,
     pub packed: bool,
     pub transparent: bool,
+    pub linear: bool,
     pub endian: Option<Endianness>,
     pub align: Option<u64>,
     pub tail_pad: u64,
@@ -463,12 +464,29 @@ pub struct ResolvedEnum {
     pub exported: bool,
     pub name: SymbolId,
     pub mono_name: Option<String>,
+    pub linear: bool,
     pub backing_ty: Ty,
     pub is_tagged: bool,
     pub payload_size: u64,
     pub payload_align: u64,
     pub variants: HashMap<SymbolId, i128>,
     pub variant_payloads: HashMap<SymbolId, Ty>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedDestructureField {
+    pub field_idx: usize,
+    pub field_sym: SymbolId,
+    pub field_ty: Ty,
+    pub field_span: Span,
+    pub binding: Option<(SymbolId, Span)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedDestructure {
+    pub struct_idx: usize,
+    pub is_bitfield_raw: bool,
+    pub fields: Vec<ResolvedDestructureField>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -816,6 +834,7 @@ pub struct CheckedProgram {
     pub assign_targets: HashMap<StmtId, AssignTarget>,
     pub match_stmts: HashMap<StmtId, ResolvedMatch>,
     pub match_exprs: HashMap<ExprId, ResolvedMatch>,
+    pub struct_destructures: HashMap<StmtId, ResolvedDestructure>,
     pub for_range_tys: HashMap<StmtId, Ty>,
     pub resolved_asms: HashMap<StmtId, ResolvedAsm>,
     pub static_reads: HashMap<usize, HashSet<usize>>,
@@ -938,6 +957,7 @@ pub fn check_with_full_options(
     checker.check_wait_volatility();
     checker.check_effects_and_call_graph();
     checker.check_irq_shared_state();
+    checker.check_linear_types();
 
     let mut address_taken_fns: Vec<usize> = checker.address_taken_fns.into_iter().collect();
     address_taken_fns.sort_unstable();
@@ -961,6 +981,7 @@ pub fn check_with_full_options(
         assign_targets: checker.assign_targets,
         match_stmts: checker.match_stmts,
         match_exprs: checker.match_exprs,
+        struct_destructures: checker.struct_destructures,
         for_range_tys: checker.for_range_tys,
         resolved_asms: checker.resolved_asms,
         static_reads: checker.static_reads,
@@ -1050,6 +1071,7 @@ struct OwnedChecker {
     assign_targets: HashMap<StmtId, AssignTarget>,
     match_stmts: HashMap<StmtId, ResolvedMatch>,
     match_exprs: HashMap<ExprId, ResolvedMatch>,
+    struct_destructures: HashMap<StmtId, ResolvedDestructure>,
     for_range_tys: HashMap<StmtId, Ty>,
     resolved_asms: HashMap<StmtId, ResolvedAsm>,
     static_reads: HashMap<usize, HashSet<usize>>,
@@ -1141,6 +1163,7 @@ impl OwnedChecker {
             assign_targets: HashMap::new(),
             match_stmts: HashMap::new(),
             match_exprs: HashMap::new(),
+            struct_destructures: HashMap::new(),
             for_range_tys: HashMap::new(),
             resolved_asms: HashMap::new(),
             static_reads: HashMap::new(),
@@ -1236,6 +1259,7 @@ impl OwnedChecker {
             assign_targets: self.assign_targets,
             match_stmts: self.match_stmts,
             match_exprs: self.match_exprs,
+            struct_destructures: self.struct_destructures,
             for_range_tys: self.for_range_tys,
             resolved_asms: self.resolved_asms,
             static_reads: self.static_reads,
@@ -1325,6 +1349,7 @@ struct Checker<'a> {
     assign_targets: HashMap<StmtId, AssignTarget>,
     match_stmts: HashMap<StmtId, ResolvedMatch>,
     match_exprs: HashMap<ExprId, ResolvedMatch>,
+    struct_destructures: HashMap<StmtId, ResolvedDestructure>,
     for_range_tys: HashMap<StmtId, Ty>,
     resolved_asms: HashMap<StmtId, ResolvedAsm>,
     static_reads: HashMap<usize, HashSet<usize>>,
@@ -1410,6 +1435,7 @@ impl<'a> Checker<'a> {
             assign_targets: self.assign_targets,
             match_stmts: self.match_stmts,
             match_exprs: self.match_exprs,
+            struct_destructures: self.struct_destructures,
             for_range_tys: self.for_range_tys,
             resolved_asms: self.resolved_asms,
             static_reads: self.static_reads,
@@ -2054,7 +2080,7 @@ impl<'a> Checker<'a> {
                         self.generic_structs.insert((m, s.name), item_idx);
                     } else {
                         let idx = self.structs.len();
-                        let (packed, transparent, endian, forced_align, bitfield_width) =
+                        let (packed, transparent, linear, endian, forced_align, bitfield_width) =
                             self.parse_struct_header_attrs(s);
                         self.struct_by_mod.insert((m, s.name), idx);
                         self.structs.push(ResolvedStruct {
@@ -2064,6 +2090,7 @@ impl<'a> Checker<'a> {
                             mono_name: None,
                             packed,
                             transparent,
+                            linear,
                             endian,
                             align: forced_align,
                             tail_pad: 0,
@@ -2094,12 +2121,14 @@ impl<'a> Checker<'a> {
                         self.generic_enums.insert((m, e.name), item_idx);
                     } else {
                         let idx = self.enums.len();
+                        let linear = self.parse_enum_header_attrs(e);
                         self.enum_by_mod.insert((m, e.name), idx);
                         self.enums.push(ResolvedEnum {
                             module: m,
                             exported: e.exported,
                             name: e.name,
                             mono_name: None,
+                            linear,
                             backing_ty: Ty::U8,
                             is_tagged: false,
                             payload_size: 0,
@@ -2224,6 +2253,10 @@ impl<'a> Checker<'a> {
             }
         }
 
+        // Validate `@linear` containment: concrete structs/enums containing a linear field
+        // or variant payload must explicitly declare `@linear` (E0701).
+        self.validate_concrete_linear_decls();
+
         // Pass 2b: resolve remaining consts and fn signatures (can now reference MMIO types, layout queries, and consts).
         for (item_idx, item) in self.ast.items.iter().enumerate() {
             let m = self.item_mod(item_idx);
@@ -2295,10 +2328,28 @@ impl<'a> Checker<'a> {
         });
     }
 
+    fn parse_enum_header_attrs(&mut self, e: &EnumDecl) -> bool {
+        let mut linear = false;
+        for a in &e.attrs {
+            match a.kind {
+                AttrKind::Linear => linear = true,
+                _ => {
+                    self.diags.error(
+                        "E0014",
+                        a.span,
+                        "only '@linear' is supported on 'enum' declarations",
+                    );
+                }
+            }
+        }
+        linear
+    }
+
     fn parse_struct_header_attrs(
         &mut self,
         s: &StructDecl,
     ) -> (
+        bool,
         bool,
         bool,
         Option<Endianness>,
@@ -2307,6 +2358,7 @@ impl<'a> Checker<'a> {
     ) {
         let mut packed = false;
         let mut transparent = false;
+        let mut linear = false;
         let mut has_big_endian = false;
         let mut has_little_endian = false;
         let mut forced_align: Option<u64> = None;
@@ -2315,6 +2367,7 @@ impl<'a> Checker<'a> {
             match a.kind {
                 AttrKind::Packed => packed = true,
                 AttrKind::Transparent => transparent = true,
+                AttrKind::Linear => linear = true,
                 AttrKind::BigEndian => has_big_endian = true,
                 AttrKind::LittleEndian => has_little_endian = true,
                 AttrKind::Align(al) => {
@@ -2327,7 +2380,7 @@ impl<'a> Checker<'a> {
                     self.diags.error(
                         "E0014",
                         a.span,
-                        "only '@packed', '@transparent', '@big_endian', '@little_endian', '@align(N)', and '@bitfield(T)' are supported on 'struct' declarations",
+                        "only '@linear', '@packed', '@transparent', '@big_endian', '@little_endian', '@align(N)', and '@bitfield(T)' are supported on 'struct' declarations",
                     );
                 }
             }
@@ -2362,7 +2415,158 @@ impl<'a> Checker<'a> {
                 "'@transparent' cannot be combined with '@packed', '@align(N)', '@bitfield(T)', '@big_endian', or '@little_endian'",
             );
         }
-        (packed, transparent, endian, forced_align, bitfield_width)
+        (
+            packed,
+            transparent,
+            linear,
+            endian,
+            forced_align,
+            bitfield_width,
+        )
+    }
+
+    fn is_linear_ty(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Struct(idx) => self.structs.get(*idx).is_some_and(|s| s.linear),
+            Ty::Enum(idx) => self.enums.get(*idx).is_some_and(|e| e.linear),
+            Ty::Array { elem, .. } => self.is_linear_ty(elem),
+            _ => false,
+        }
+    }
+
+    fn display_ty_named(&self, ty: &Ty) -> String {
+        match ty {
+            Ty::Struct(idx) => {
+                let s = &self.structs[*idx];
+                s.mono_name
+                    .clone()
+                    .unwrap_or_else(|| self.interner.resolve(s.name).to_owned())
+            }
+            Ty::Enum(idx) => {
+                let e = &self.enums[*idx];
+                e.mono_name
+                    .clone()
+                    .unwrap_or_else(|| self.interner.resolve(e.name).to_owned())
+            }
+            Ty::Array { elem, len } => format!("[{}; {len}]", self.display_ty_named(elem)),
+            Ty::MaybeUninit(inner) => format!("MaybeUninit<{}>", self.display_ty_named(inner)),
+            other => other.display(),
+        }
+    }
+
+    fn ty_contains_linear_decl(&self, ty: &Ty, visited: &mut HashSet<ImplTarget>) -> bool {
+        match ty {
+            Ty::Struct(idx) => {
+                if self.structs[*idx].linear {
+                    return true;
+                }
+                if !visited.insert(ImplTarget::Struct(*idx)) {
+                    return false;
+                }
+                let res = self.structs[*idx]
+                    .fields
+                    .iter()
+                    .any(|(_, fty)| self.ty_contains_linear_decl(fty, visited));
+                visited.remove(&ImplTarget::Struct(*idx));
+                res
+            }
+            Ty::Enum(idx) => {
+                if self.enums[*idx].linear {
+                    return true;
+                }
+                if !visited.insert(ImplTarget::Enum(*idx)) {
+                    return false;
+                }
+                let res = self.enums[*idx]
+                    .variant_payloads
+                    .values()
+                    .any(|pty| self.ty_contains_linear_decl(pty, visited));
+                visited.remove(&ImplTarget::Enum(*idx));
+                res
+            }
+            Ty::Array { elem, .. } => self.ty_contains_linear_decl(elem, visited),
+            _ => false,
+        }
+    }
+
+    fn validate_concrete_linear_decls(&mut self) {
+        let mut mark_structs = Vec::new();
+        let mut mark_enums = Vec::new();
+        for (item_idx, item) in self.ast.items.iter().enumerate() {
+            let m = self.item_mod(item_idx);
+            match item {
+                Item::Struct(s) if s.generic_params.is_empty() => {
+                    let Some(&idx) = self.struct_by_mod.get(&(m, s.name)) else {
+                        continue;
+                    };
+                    if self.structs[idx].linear {
+                        continue;
+                    }
+                    let fields = self.structs[idx].fields.clone();
+                    for (fi, (fsym, fty)) in fields.iter().enumerate() {
+                        let mut visited = HashSet::new();
+                        visited.insert(ImplTarget::Struct(idx));
+                        if self.ty_contains_linear_decl(fty, &mut visited) {
+                            let fspan = s.fields.get(fi).map(|f| f.span).unwrap_or(s.name_span);
+                            self.diags.push(
+                                Diagnostic::error(
+                                    "E0701",
+                                    fspan,
+                                    format!(
+                                        "struct '{}' contains linear field '{}' of type '{}' and must be annotated '@linear'",
+                                        self.interner.resolve(s.name),
+                                        self.interner.resolve(*fsym),
+                                        self.display_ty_named(fty)
+                                    ),
+                                )
+                                .with_note("add '@linear' above the struct declaration"),
+                            );
+                            mark_structs.push(idx);
+                            break;
+                        }
+                    }
+                }
+                Item::Enum(e) if e.generic_params.is_empty() => {
+                    let Some(&idx) = self.enum_by_mod.get(&(m, e.name)) else {
+                        continue;
+                    };
+                    if self.enums[idx].linear {
+                        continue;
+                    }
+                    let payloads = self.enums[idx].variant_payloads.clone();
+                    for v in &e.variants {
+                        if let Some(pty) = payloads.get(&v.name) {
+                            let mut visited = HashSet::new();
+                            visited.insert(ImplTarget::Enum(idx));
+                            if self.ty_contains_linear_decl(pty, &mut visited) {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        "E0701",
+                                        v.span,
+                                        format!(
+                                            "enum '{}' contains linear variant '{}' of type '{}' and must be annotated '@linear'",
+                                            self.interner.resolve(e.name),
+                                            self.interner.resolve(v.name),
+                                            self.display_ty_named(pty)
+                                        ),
+                                    )
+                                    .with_note("add '@linear' above the enum declaration"),
+                                );
+                                mark_enums.push(idx);
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for idx in mark_structs {
+            self.structs[idx].linear = true;
+        }
+        for idx in mark_enums {
+            self.enums[idx].linear = true;
+        }
     }
 
     fn compute_enum_payload_layout(&mut self, idx: usize) {
@@ -3542,6 +3746,20 @@ impl<'a> Checker<'a> {
                 "E0043",
                 s.span,
                 format!("'static' cannot have type '{}'", ty.display()),
+            );
+            return;
+        }
+        if self.is_linear_ty(&ty) {
+            self.diags.push(
+                Diagnostic::error(
+                    "E0702",
+                    s.span,
+                    format!(
+                        "linear type '{}' cannot be stored in a 'static' global",
+                        self.display_ty_named(&ty)
+                    ),
+                )
+                .with_note("linear handles must be owned on the stack and consumed once"),
             );
             return;
         }
@@ -4826,6 +5044,7 @@ impl<'a> Checker<'a> {
                 AttrKind::PerCore
                 | AttrKind::Packed
                 | AttrKind::Transparent
+                | AttrKind::Linear
                 | AttrKind::BigEndian
                 | AttrKind::LittleEndian
                 | AttrKind::Align(_)
@@ -4833,7 +5052,7 @@ impl<'a> Checker<'a> {
                     self.diags.error(
                         "E0014",
                         attr.span,
-                        "'@per_core', '@packed', '@transparent', '@big_endian', '@little_endian', '@align(N)', and '@bitfield(T)' are not valid on 'fn' declarations",
+                        "'@per_core', '@packed', '@transparent', '@linear', '@big_endian', '@little_endian', '@align(N)', and '@bitfield(T)' are not valid on 'fn' declarations",
                     );
                 }
             }
@@ -4893,6 +5112,37 @@ impl<'a> Checker<'a> {
                 f.name_span,
                 "'extern fn' cannot be combined with '@entry', '@naked', '@test', or '@irq'",
             );
+        }
+        if f.is_extern {
+            for (pi, (_, p_ty)) in params.iter().enumerate() {
+                if self.is_linear_ty(p_ty) {
+                    let pspan = f.params.get(pi).map(|p| p.span).unwrap_or(f.name_span);
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0702",
+                            pspan,
+                            format!(
+                                "linear type '{}' cannot cross an 'extern' FFI boundary",
+                                self.display_ty_named(p_ty)
+                            ),
+                        )
+                        .with_note("wrap external C/assembly calls in a Mantle function that constructs or consumes the linear handle"),
+                    );
+                }
+            }
+            if self.is_linear_ty(&ret_ty) {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0702",
+                        f.name_span,
+                        format!(
+                            "linear return type '{}' cannot cross an 'extern' FFI boundary",
+                            self.display_ty_named(&ret_ty)
+                        ),
+                    )
+                    .with_note("wrap external C/assembly calls in a Mantle function that constructs the linear handle"),
+                );
+            }
         }
 
         if meta.is_task {
@@ -5088,8 +5338,24 @@ impl<'a> Checker<'a> {
                     self.diags
                         .error("E0032", node.span, "array length must be at least 1");
                 }
+                let elem_ty = self.resolve_type(*elem);
+                if self.is_linear_ty(&elem_ty) {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0702",
+                            node.span,
+                            format!(
+                                "fixed-size array of linear type '{}' is not supported",
+                                self.display_ty_named(&elem_ty)
+                            ),
+                        )
+                        .with_note(
+                            "store linear handles in named fields of a '@linear struct' instead",
+                        ),
+                    );
+                }
                 Ty::Array {
-                    elem: Box::new(self.resolve_type(*elem)),
+                    elem: Box::new(elem_ty),
                     len: resolved_len,
                 }
             }
@@ -5132,6 +5398,30 @@ impl<'a> Checker<'a> {
                             format!(
                                 "floating-point return type '{}' is forbidden in '@no_fp' / '@irq_safe' function pointer type",
                                 resolved_ret.display()
+                            ),
+                        );
+                    }
+                }
+                if *is_extern_c {
+                    for p in &resolved_params {
+                        if self.is_linear_ty(p) {
+                            self.diags.error(
+                                "E0702",
+                                node.span,
+                                format!(
+                                    "linear type '{}' cannot cross an 'extern \"C\"' function pointer boundary",
+                                    self.display_ty_named(p)
+                                ),
+                            );
+                        }
+                    }
+                    if self.is_linear_ty(&resolved_ret) {
+                        self.diags.error(
+                            "E0702",
+                            node.span,
+                            format!(
+                                "linear return type '{}' cannot cross an 'extern \"C\"' function pointer boundary",
+                                self.display_ty_named(&resolved_ret)
                             ),
                         );
                     }
@@ -6052,7 +6342,23 @@ impl<'a> Checker<'a> {
                 return Ty::Error;
             }
             return match args[0] {
-                GenericArg::Type(tid) => Ty::MaybeUninit(Box::new(self.resolve_type(tid))),
+                GenericArg::Type(tid) => {
+                    let inner = self.resolve_type(tid);
+                    if self.is_linear_ty(&inner) {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E0702",
+                                span,
+                                format!(
+                                    "linear type '{}' cannot be wrapped in 'MaybeUninit'",
+                                    self.display_ty_named(&inner)
+                                ),
+                            )
+                            .with_note("'MaybeUninit' bypasses linear consumption tracking"),
+                        );
+                    }
+                    Ty::MaybeUninit(Box::new(inner))
+                }
                 GenericArg::Const(eid) => {
                     self.diags.error(
                         "E0039",
@@ -6187,7 +6493,7 @@ impl<'a> Checker<'a> {
         let mod_id = self.item_mod(template_idx);
         let base_name = self.interner.resolve(s_clone.name).to_owned();
         let mangled = self.mangle_mono_name(&base_name, &mono_args);
-        let (packed, transparent, endian, forced_align, bitfield_width) =
+        let (packed, transparent, linear, endian, forced_align, bitfield_width) =
             self.parse_struct_header_attrs(&s_clone);
 
         let idx = self.structs.len();
@@ -6198,6 +6504,7 @@ impl<'a> Checker<'a> {
             mono_name: Some(mangled),
             packed,
             transparent,
+            linear,
             endian,
             align: forced_align,
             tail_pad: 0,
@@ -6231,6 +6538,41 @@ impl<'a> Checker<'a> {
         self.collect_struct_by_idx(idx, &s_clone);
         self.compute_struct_tail_pad(idx);
         self.validate_struct_layout_attrs_by_idx(idx, &s_clone);
+
+        if !self.structs[idx].linear {
+            let lin_field = self.structs[idx]
+                .fields
+                .iter()
+                .enumerate()
+                .find(|(_, (_, ft))| self.is_linear_ty(ft))
+                .map(|(fi, (fs, ft))| (fi, *fs, ft.clone()));
+            if let Some((fi, fsym, fty)) = lin_field {
+                let has_linear_arg = mono_args
+                    .iter()
+                    .any(|a| matches!(a, MonoArg::Ty(t) if self.is_linear_ty(t)));
+                if !has_linear_arg {
+                    let fspan = s_clone
+                        .fields
+                        .get(fi)
+                        .map(|f| f.span)
+                        .unwrap_or(s_clone.name_span);
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0701",
+                            fspan,
+                            format!(
+                                "struct '{}' contains linear field '{}' of type '{}' and must be annotated '@linear'",
+                                self.interner.resolve(s_clone.name),
+                                self.interner.resolve(fsym),
+                                self.display_ty_named(&fty)
+                            ),
+                        )
+                        .with_note("add '@linear' above the struct declaration"),
+                    );
+                }
+                self.structs[idx].linear = true;
+            }
+        }
 
         self.mono_depth -= 1;
         self.active_type_params = prev_ty;
@@ -6280,12 +6622,14 @@ impl<'a> Checker<'a> {
         let base_name = self.interner.resolve(e_clone.name).to_owned();
         let mangled = self.mangle_mono_name(&base_name, &mono_args);
 
+        let linear = self.parse_enum_header_attrs(&e_clone);
         let idx = self.enums.len();
         self.enums.push(ResolvedEnum {
             module: mod_id,
             exported: e_clone.exported,
             name: e_clone.name,
             mono_name: Some(mangled),
+            linear,
             backing_ty: Ty::U8,
             is_tagged: false,
             payload_size: 0,
@@ -6315,6 +6659,37 @@ impl<'a> Checker<'a> {
 
         self.collect_enum_by_idx(idx, &e_clone);
         self.compute_enum_payload_layout(idx);
+
+        if !self.enums[idx].linear {
+            let lin_var = e_clone.variants.iter().find_map(|v| {
+                self.enums[idx]
+                    .variant_payloads
+                    .get(&v.name)
+                    .filter(|pt| self.is_linear_ty(pt))
+                    .map(|pt| (v.name, v.span, pt.clone()))
+            });
+            if let Some((vsym, vspan, pty)) = lin_var {
+                let has_linear_arg = mono_args
+                    .iter()
+                    .any(|a| matches!(a, MonoArg::Ty(t) if self.is_linear_ty(t)));
+                if !has_linear_arg {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0701",
+                            vspan,
+                            format!(
+                                "enum '{}' contains linear variant '{}' of type '{}' and must be annotated '@linear'",
+                                self.interner.resolve(e_clone.name),
+                                self.interner.resolve(vsym),
+                                self.display_ty_named(&pty)
+                            ),
+                        )
+                        .with_note("add '@linear' above the enum declaration"),
+                    );
+                }
+                self.enums[idx].linear = true;
+            }
+        }
 
         self.mono_depth -= 1;
         self.active_type_params = prev_ty;
@@ -7133,6 +7508,19 @@ impl<'a> Checker<'a> {
                 return Ty::Error;
             };
             self.check_fp_allowed(&inner_ty, span);
+            if self.is_linear_ty(&inner_ty) {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0702",
+                        span,
+                        format!(
+                            "linear type '{}' cannot be wrapped in 'MaybeUninit'",
+                            self.display_ty_named(&inner_ty)
+                        ),
+                    )
+                    .with_note("'MaybeUninit' bypasses linear consumption tracking"),
+                );
+            }
             self.expr_res[id.0 as usize] = if mname == "uninit" {
                 ExprResolution::MaybeUninitUninit(inner_ty.clone())
             } else {
@@ -7660,7 +8048,10 @@ impl<'a> Checker<'a> {
             let mut unused: Vec<(Span, SymbolId)> = scope
                 .into_iter()
                 .filter(|(sym, info)| {
-                    info.warn_unused && !info.used && !self.interner.resolve(*sym).starts_with('_')
+                    info.warn_unused
+                        && !info.used
+                        && !self.is_linear_ty(&info.ty)
+                        && !self.interner.resolve(*sym).starts_with('_')
                 })
                 .map(|(sym, info)| (info.decl_span, sym))
                 .collect();
@@ -7862,6 +8253,16 @@ impl<'a> Checker<'a> {
                 };
                 self.check_fp_allowed(&final_ty, span);
                 self.define_local_var(*name, *name_span, final_ty, *mutable);
+                false
+            }
+            StmtKind::LetDestructure {
+                ns,
+                name,
+                name_span,
+                fields,
+                init,
+            } => {
+                self.check_let_destructure(stmt_id, *ns, *name, *name_span, fields, *init, span);
                 false
             }
             StmtKind::Assign { target, op, value } => {
@@ -8108,6 +8509,245 @@ impl<'a> Checker<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn check_let_destructure(
+        &mut self,
+        stmt_id: StmtId,
+        ns: Option<(SymbolId, Span)>,
+        name: SymbolId,
+        name_span: Span,
+        fields: &[StructDestructureField],
+        init: ExprId,
+        span: Span,
+    ) {
+        let init_ty = self.check_expr(init, None);
+        if init_ty == Ty::Error {
+            return;
+        }
+        let Ty::Struct(struct_idx) = init_ty else {
+            self.diags.error(
+                "E0073",
+                span,
+                format!(
+                    "cannot destructure non-struct value of type '{}'",
+                    self.display_ty_named(&init_ty)
+                ),
+            );
+            return;
+        };
+
+        let target_mod = match ns {
+            Some((ns_sym, ns_span)) => match self.resolve_ns_alias(ns_sym) {
+                Some(m) => Some(m),
+                None => {
+                    self.diags.error(
+                        "E0081",
+                        ns_span,
+                        format!(
+                            "unknown import namespace '{}'",
+                            self.interner.resolve(ns_sym)
+                        ),
+                    );
+                    return;
+                }
+            },
+            None => None,
+        };
+
+        let pattern_matches = if ns.is_none() && self.interner.resolve(name) == "Self" {
+            self.current_impl_target == Some(ImplTarget::Struct(struct_idx))
+        } else if self.lookup_struct(target_mod, name) == Some(struct_idx) {
+            true
+        } else if let Some(tmpl) = self.lookup_generic_struct(target_mod, name) {
+            self.mono_struct_origin
+                .get(&struct_idx)
+                .is_some_and(|(t, _)| *t == tmpl)
+        } else {
+            false
+        };
+
+        if !pattern_matches {
+            self.diags.error(
+                "E0073",
+                name_span,
+                format!(
+                    "destructuring pattern '{}' does not match value of type '{}'",
+                    self.interner.resolve(name),
+                    self.display_ty_named(&Ty::Struct(struct_idx))
+                ),
+            );
+            return;
+        }
+
+        // Check module visibility of the struct type itself if referenced cross-module.
+        let st_mod = self.structs[struct_idx].module;
+        if st_mod != self.current_mod && !self.structs[struct_idx].exported {
+            self.diags.error(
+                "E0085",
+                name_span,
+                format!(
+                    "struct '{}' is private to module '{}'",
+                    self.interner.resolve(self.structs[struct_idx].name),
+                    self.ast.module_names[st_mod.0 as usize]
+                ),
+            );
+        }
+
+        if let Some(bw) = self.structs[struct_idx].bitfield_width {
+            let reg_ty = Ty::from_reg_width(bw);
+            let mut resolved_fields = Vec::new();
+            let mut seen_raw = false;
+            for f in fields {
+                if self.interner.resolve(f.field) != "raw" {
+                    self.diags.error(
+                        "E0063",
+                        f.field_span,
+                        format!(
+                            "bitfield struct '{}' can only be destructured via its 'raw' field",
+                            self.interner.resolve(self.structs[struct_idx].name)
+                        ),
+                    );
+                    continue;
+                }
+                if seen_raw {
+                    self.diags.error(
+                        "E0077",
+                        f.field_span,
+                        "duplicate field 'raw' in struct destructuring pattern",
+                    );
+                    continue;
+                }
+                seen_raw = true;
+                self.check_struct_raw_vis(struct_idx, f.field_span);
+                let bound = if let Some((bname, bspan, bmut)) = f.binding {
+                    self.define_local_var(bname, bspan, reg_ty.clone(), bmut);
+                    Some((bname, bspan))
+                } else {
+                    None
+                };
+                resolved_fields.push(ResolvedDestructureField {
+                    field_idx: 0,
+                    field_sym: f.field,
+                    field_ty: reg_ty.clone(),
+                    field_span: f.span,
+                    binding: bound,
+                });
+            }
+            if !seen_raw {
+                self.diags.error(
+                    "E0078",
+                    span,
+                    format!(
+                        "missing field 'raw' in bitfield struct '{}' destructuring pattern",
+                        self.interner.resolve(self.structs[struct_idx].name)
+                    ),
+                );
+            }
+            self.struct_destructures.insert(
+                stmt_id,
+                ResolvedDestructure {
+                    struct_idx,
+                    is_bitfield_raw: true,
+                    fields: resolved_fields,
+                },
+            );
+            return;
+        }
+
+        let st_fields = self.structs[struct_idx].fields.clone();
+        let st_index = self.structs[struct_idx].field_index.clone();
+        let mut seen = vec![false; st_fields.len()];
+        let mut resolved_fields = Vec::with_capacity(fields.len());
+
+        for f in fields {
+            let Some(&fi) = st_index.get(&f.field) else {
+                self.diags.error(
+                    "E0063",
+                    f.field_span,
+                    format!(
+                        "struct '{}' has no field '{}'",
+                        self.interner.resolve(self.structs[struct_idx].name),
+                        self.interner.resolve(f.field)
+                    ),
+                );
+                continue;
+            };
+            if seen[fi] {
+                self.diags.error(
+                    "E0077",
+                    f.field_span,
+                    format!(
+                        "duplicate field '{}' in struct destructuring pattern",
+                        self.interner.resolve(f.field)
+                    ),
+                );
+                continue;
+            }
+            seen[fi] = true;
+            self.check_struct_field_vis(struct_idx, fi, f.field_span);
+            let fty = st_fields[fi].1.clone();
+            let bound = if let Some((bname, bspan, bmut)) = f.binding {
+                self.check_fp_allowed(&fty, f.span);
+                self.define_local_var(bname, bspan, fty.clone(), bmut);
+                Some((bname, bspan))
+            } else {
+                None
+            };
+            resolved_fields.push(ResolvedDestructureField {
+                field_idx: fi,
+                field_sym: f.field,
+                field_ty: fty,
+                field_span: f.span,
+                binding: bound,
+            });
+        }
+
+        for (i, was_seen) in seen.iter().enumerate() {
+            if !was_seen {
+                self.diags.error(
+                    "E0078",
+                    span,
+                    format!(
+                        "missing field '{}' in struct '{}' destructuring pattern",
+                        self.interner.resolve(st_fields[i].0),
+                        self.interner.resolve(self.structs[struct_idx].name)
+                    ),
+                );
+            }
+        }
+
+        self.struct_destructures.insert(
+            stmt_id,
+            ResolvedDestructure {
+                struct_idx,
+                is_bitfield_raw: false,
+                fields: resolved_fields,
+            },
+        );
+    }
+
+    fn check_linear_types(&mut self) {
+        let mut ctx = crate::linear::LinearCtx {
+            ast: self.ast,
+            interner: self.interner,
+            structs: &self.structs,
+            enums: &self.enums,
+            fn_sigs: &self.fn_sigs,
+            item_fn_ids: &self.item_fn_ids,
+            item_impl_fn_ids: &self.item_impl_fn_ids,
+            method_receivers: &self.method_receivers,
+            expr_types: &self.expr_types,
+            expr_res: &self.expr_res,
+            assign_targets: &self.assign_targets,
+            match_stmts: &self.match_stmts,
+            match_exprs: &self.match_exprs,
+            struct_destructures: &self.struct_destructures,
+            resolved_asms: &self.resolved_asms,
+            diags: self.diags,
+        };
+        crate::linear::check_all_functions(&mut ctx);
+    }
+
     fn expr_static_ptr_root(&self, id: ExprId) -> Option<usize> {
         match &self.expr_res[id.0 as usize] {
             ExprResolution::AddrOf(place) => match place.base {
@@ -8290,6 +8930,15 @@ impl<'a> Checker<'a> {
                                 place.ty.display()
                             ),
                         );
+                    } else if self.is_linear_ty(&place.ty) {
+                        self.diags.error(
+                            "E0702",
+                            self.ast.expr(op.expr).span,
+                            format!(
+                                "linear type '{}' cannot be used as an inline 'asm' operand",
+                                self.display_ty_named(&place.ty)
+                            ),
+                        );
                     }
                     if matches!(op.kind, AsmOperandKind::InOutReg)
                         && let PlaceBase::Static(sid) = place.base
@@ -8333,6 +8982,15 @@ impl<'a> Checker<'a> {
                             format!(
                                 "asm input operand must have integer, bool, enum, or pointer type, found '{}'",
                                 ty.display()
+                            ),
+                        );
+                    } else if self.is_linear_ty(&ty) {
+                        self.diags.error(
+                            "E0702",
+                            self.ast.expr(op.expr).span,
+                            format!(
+                                "linear type '{}' cannot be used as an inline 'asm' operand",
+                                self.display_ty_named(&ty)
                             ),
                         );
                     }
@@ -10753,6 +11411,20 @@ impl<'a> Checker<'a> {
                                 ),
                             );
                         }
+                        if self.is_linear_ty(&lt) || self.is_linear_ty(&rt) {
+                            let offending = if self.is_linear_ty(&lt) { &lt } else { &rt };
+                            self.diags.push(
+                                Diagnostic::error(
+                                    "E0702",
+                                    span,
+                                    format!(
+                                        "cannot compare linear type '{}' with '=='/'!='",
+                                        self.display_ty_named(offending)
+                                    ),
+                                )
+                                .with_note("use 'match' or a method taking '&self' instead"),
+                            );
+                        }
                         Ty::Bool
                     }
                     BinaryOp::Add
@@ -10875,7 +11547,24 @@ impl<'a> Checker<'a> {
                     (&src_ty, &target),
                     (Ty::Slice { elem: e1, .. }, Ty::Slice { elem: e2, .. }) if e1 == e2
                 );
-                if !scalar_cast
+                if self.is_linear_ty(&src_ty) || self.is_linear_ty(&target) {
+                    let offending = if self.is_linear_ty(&src_ty) {
+                        &src_ty
+                    } else {
+                        &target
+                    };
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0702",
+                            span,
+                            format!(
+                                "cannot cast linear type '{}' with 'as'",
+                                self.display_ty_named(offending)
+                            ),
+                        )
+                        .with_note("destructure or match the linear value explicitly instead"),
+                    );
+                } else if !scalar_cast
                     && !float_cast
                     && !ptr_cast
                     && !slice_cast
@@ -11369,6 +12058,21 @@ impl<'a> Checker<'a> {
                     }
                 }
                 self.expr_volatile[id.0 as usize] = any_vol;
+                if self.is_linear_ty(&final_elem) {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0702",
+                            span,
+                            format!(
+                                "fixed-size array literal of linear type '{}' is not supported",
+                                self.display_ty_named(&final_elem)
+                            ),
+                        )
+                        .with_note(
+                            "store linear handles in named fields of a '@linear struct' instead",
+                        ),
+                    );
+                }
                 Ty::Array {
                     elem: Box::new(final_elem),
                     len: elems.len() as u64,
@@ -11408,6 +12112,19 @@ impl<'a> Checker<'a> {
                     t
                 };
                 self.expr_volatile[id.0 as usize] = self.expr_volatile[value.0 as usize];
+                if self.is_linear_ty(&final_elem) {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0702",
+                            span,
+                            format!(
+                                "cannot repeat linear value of type '{}' in an array initializer",
+                                self.display_ty_named(&final_elem)
+                            ),
+                        )
+                        .with_note("linear values are move-only and cannot be duplicated"),
+                    );
+                }
                 Ty::Array {
                     elem: Box::new(final_elem),
                     len: resolved_len,
