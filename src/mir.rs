@@ -1764,6 +1764,9 @@ impl<'a> FnBuilder<'a> {
                     self.push_stmt(MirStmt::CriticalExit { saved });
                 }
             }
+            StmtKind::EffectScope { body, .. } => {
+                self.lower_block_scoped(body);
+            }
             StmtKind::Defer { body } => {
                 self.scope_actions.push(ScopeAction::Defer(body.clone()));
             }
@@ -6195,7 +6198,9 @@ fn find_nrvo_let(
                         scan_stmts(ast, checked, body, s);
                     }
                 }
-                StmtKind::Critical { body } | StmtKind::Loop { body } => {
+                StmtKind::Critical { body }
+                | StmtKind::EffectScope { body, .. }
+                | StmtKind::Loop { body } => {
                     scan_stmts(ast, checked, body, s);
                 }
                 StmtKind::If {

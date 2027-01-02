@@ -1,5 +1,6 @@
 use crate::diag::Span;
 use crate::intern::SymbolId;
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ExprId(pub u32);
@@ -231,6 +232,15 @@ impl Ast {
                 }),
             },
             StmtKind::Critical { body } => StmtKind::Critical {
+                body: body.iter().map(|&s| self.clone_stmt(s)).collect(),
+            },
+            StmtKind::EffectScope {
+                provides,
+                forbids,
+                body,
+            } => StmtKind::EffectScope {
+                provides,
+                forbids,
                 body: body.iter().map(|&s| self.clone_stmt(s)).collect(),
             },
             StmtKind::If {
@@ -804,6 +814,10 @@ pub enum AttrKind {
     IrqSafe,
     NoAlloc,
     Alloc,
+    Effect(Vec<(String, Span)>),
+    Forbid(Vec<(String, Span)>),
+    Requires(Vec<(String, Span)>),
+    Provides(Vec<(String, Span)>),
     PerCore,
     NoMangle,
     Allow(AllowRule),
@@ -862,11 +876,13 @@ pub struct TypeNode {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct FnPtrEffects {
     pub no_fp: bool,
     pub irq_safe: bool,
     pub no_alloc: bool,
+    pub forbids: BTreeSet<String>,
+    pub requires: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1059,6 +1075,11 @@ pub enum StmtKind {
         timeout: Option<(ExprId, Vec<StmtId>)>,
     },
     Critical {
+        body: Vec<StmtId>,
+    },
+    EffectScope {
+        provides: Vec<(String, Span)>,
+        forbids: Vec<(String, Span)>,
         body: Vec<StmtId>,
     },
     If {

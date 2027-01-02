@@ -490,6 +490,15 @@ impl<'a, 'b> FnLinearChecker<'a, 'b> {
                     self.scopes.pop();
                 }
             }
+            StmtKind::EffectScope { body, .. } => {
+                self.push_scope();
+                self.check_stmts(body, state);
+                if !state.diverged {
+                    self.pop_scope_and_check(state, span, "leaving effect scope block");
+                } else {
+                    self.scopes.pop();
+                }
+            }
             StmtKind::If {
                 cond,
                 then_body,

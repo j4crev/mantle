@@ -9,7 +9,7 @@
 Mantle is designed around four pillars:
 
 1. **Static bare-metal safety (without a borrow checker)**
-   - **Compile-time effect tracking:** `@no_fp`, `@irq_safe`, `@no_alloc`, `@naked` checked across the call graph.
+   - **Compile-time effect tracking:** Built-in `@no_fp`, `@irq_safe`, `@no_alloc`/`@alloc`, `@naked`, plus zero-cost user-defined static call-graph effects (`@effect`, `@forbid`, `@requires`, `@provides`, scoped `@provides(...) @forbid(...) { ... }` blocks, generic inference, and effect-typed function pointers; `E0710`–`E0714`).
    - **Static call-graph stack-depth bounds:** detect unbounded recursion and bound worst-case stack usage against the declared stack size.
    - **Zero hidden runtime calls:** no implicit `memcpy`/`memset`/`memmove`, no soft-float libcalls, no hidden panic/unwinding runtime.
    - **Strict MMIO & volatile semantics:** register width, alignment, access modes (`ro`/`wo`/`rw`/`w1c`), and volatile polling (`wait`) enforced statically.
@@ -183,7 +183,9 @@ asm("mret", in("a0") hartid, in("a1") dtb, options(noreturn));
 | `@naked` | No compiler prologue/epilogue | Body may only contain `asm(...)` statements; lowers to LLVM `naked` fn attribute |
 | `@no_fp` | Forbids floating-point ops/regs | Call-graph checked: `@no_fp` callers may only call `@no_fp` callees |
 | `@irq_safe` | Safe to run in an interrupt handler | Implies `@no_fp` + `@no_alloc`; forbids calls to non-`@irq_safe` functions |
-| `@no_alloc` | No dynamic allocation | Default across v1; call-graph enforced once optional allocators exist |
+| `@no_alloc` | No dynamic allocation | Call-graph enforced against `@alloc` functions (`E0303`); implied by `@irq`/`@irq_safe` |
+| `@effect(tag, ...)` / `@forbid(tag, ...)` | User-defined static exclusion effects | Transitive call-graph check forbidding `@forbid(E)` functions/blocks/fn-ptrs from reaching `@effect(E)` (`E0710`–`E0712`, `E0714`) |
+| `@requires(tag, ...)` / `@provides(tag, ...)` | User-defined static capability/context effects | Requires context `R` at every call site unless propagated via `@requires(R)` or discharged via `@provides(R)` / `@provides(R) { ... }` (`E0710`–`E0711`, `E0713`–`E0714`) |
 | `@section("...")` | Explicit ELF section placement | Validated non-empty section name |
 | `@no_mangle` | Preserve exact symbol name | Exported with unmangled C linkage (also implied for `@entry` and any function referenced by inline `asm` or external linkage) |
 | `@allow(<rule>[; k = v, ...])` | Explicit safety opt-out (stackable) | e.g. `@allow(recursion)` or `@allow(recursion; max_depth = 16)`; visually separates escape hatches from guarantees |
@@ -207,7 +209,7 @@ import "arch/riscv64/trap.mantle";
 ## 4. Static Safety Passes
 
 ### 4.1 Effect Propagation
-Every function carries an effect set (`no_fp`, `irq_safe`, `no_alloc`). During semantic analysis, every direct call edge `caller -> callee` checks `callee.effects ⊇ caller.effects` (e.g. an `@irq_safe` function calling a plain function is a compile-time error with the exact call span).
+Every function carries both built-in effects (`no_fp`, `irq_safe`, `no_alloc`, `alloc`) and optional user-defined static effects (`@effect`, `@forbid`, `@requires`, `@provides`). During semantic analysis, every direct, method, monomorphized generic, and indirect call edge verifies built-in effect propagation (`E0303`) as well as transitive `@forbid` exclusion (`E0712`), lexical/function `@requires` satisfaction (`E0713`), and covariant `@forbid` / contravariant `@requires` function-pointer subtyping (`E0714`)—all with zero emitted runtime code or stack overhead.
 
 ### 4.2 Static Call-Graph Stack-Depth Bounds
 Bare-metal stack overflows silently corrupt memory. Mantle combats this in two stages:

@@ -2201,6 +2201,7 @@ fn collect_let_inlay_hints(
             | StmtKind::ForRange { body, .. }
             | StmtKind::Loop { body }
             | StmtKind::Critical { body }
+            | StmtKind::EffectScope { body, .. }
             | StmtKind::Defer { body } => {
                 collect_let_inlay_hints(doc, uri, body, hints);
             }
@@ -2398,6 +2399,32 @@ fn lookup_hover_markdown(
                 attrs.push("@irq_safe".to_owned());
             } else if sig.meta.effects.no_fp && !sig.meta.is_irq {
                 attrs.push("@no_fp".to_owned());
+            }
+            if !sig.meta.custom_effects.is_empty() {
+                let tags: Vec<&str> = sig.meta.custom_effects.iter().map(String::as_str).collect();
+                attrs.push(format!("@effect({})", tags.join(", ")));
+            }
+            if !sig.meta.custom_forbids.is_empty() {
+                let tags: Vec<&str> = sig.meta.custom_forbids.iter().map(String::as_str).collect();
+                attrs.push(format!("@forbid({})", tags.join(", ")));
+            }
+            if !sig.meta.custom_requires.is_empty() {
+                let tags: Vec<&str> = sig
+                    .meta
+                    .custom_requires
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                attrs.push(format!("@requires({})", tags.join(", ")));
+            }
+            if !sig.meta.custom_provides.is_empty() {
+                let tags: Vec<&str> = sig
+                    .meta
+                    .custom_provides
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                attrs.push(format!("@provides({})", tags.join(", ")));
             }
             let attr_prefix = if attrs.is_empty() {
                 String::new()

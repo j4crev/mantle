@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::ast::*;
 use crate::diag::{Diagnostic, Diagnostics, Span};
@@ -75,6 +75,22 @@ impl AtomicOrder {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct CustomFnPtrEffects {
+    pub forbids: BTreeSet<String>,
+    pub requires: BTreeSet<String>,
+}
+
+impl CustomFnPtrEffects {
+    pub fn into_opt(forbids: BTreeSet<String>, requires: BTreeSet<String>) -> Option<Box<Self>> {
+        if forbids.is_empty() && requires.is_empty() {
+            None
+        } else {
+            Some(Box::new(Self { forbids, requires }))
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Ty {
     U8,
@@ -113,6 +129,7 @@ pub enum Ty {
         no_fp: bool,
         irq_safe: bool,
         no_alloc: bool,
+        custom: Option<Box<CustomFnPtrEffects>>,
         is_extern_c: bool,
         max_stack: Option<u64>,
     },
@@ -252,6 +269,7 @@ impl Ty {
                 no_fp,
                 irq_safe,
                 no_alloc,
+                custom,
                 is_extern_c,
                 max_stack,
             } => {
@@ -264,6 +282,16 @@ impl Ty {
                     }
                     if *no_alloc {
                         prefix.push_str("@no_alloc ");
+                    }
+                }
+                if let Some(c) = custom {
+                    if !c.forbids.is_empty() {
+                        let tags: Vec<&str> = c.forbids.iter().map(String::as_str).collect();
+                        prefix.push_str(&format!("@forbid({}) ", tags.join(", ")));
+                    }
+                    if !c.requires.is_empty() {
+                        let tags: Vec<&str> = c.requires.iter().map(String::as_str).collect();
+                        prefix.push_str(&format!("@requires({}) ", tags.join(", ")));
                     }
                 }
                 if let Some(cap) = max_stack {
@@ -324,6 +352,11 @@ pub struct FnEffects {
     pub is_mono_generic: bool,
     pub explicit_no_fp: bool,
     pub explicit_irq_safe: bool,
+    pub custom_effects: BTreeSet<String>,
+    pub custom_forbids: BTreeSet<String>,
+    pub custom_requires: BTreeSet<String>,
+    pub explicit_custom_requires: BTreeSet<String>,
+    pub custom_provides: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -952,6 +985,7 @@ pub fn check_with_full_options(
 
     // Final whole-program static safety passes across concrete + monomorphized call graph.
     let mut checker = owned.bind(ast, interner, builtin_linker_symbols, diags);
+    checker.infer_mono_custom_requires();
     checker.link_indirect_call_edges();
     checker.infer_mono_effects();
     checker.check_wait_volatility();
@@ -993,6 +1027,32 @@ pub fn check_with_full_options(
         fn_ptr_stack_caps: checker.fn_ptr_stack_caps,
         has_fpu: checker.has_fpu,
     }
+}
+
+#[derive(Clone)]
+struct CustomDirectCall {
+    caller: usize,
+    callee: usize,
+    scope_provides: BTreeSet<String>,
+    scope_forbids: BTreeSet<String>,
+    span: Span,
+}
+
+#[derive(Clone)]
+struct CustomIndirectCall {
+    caller: usize,
+    fp_ty: Ty,
+    scope_provides: BTreeSet<String>,
+    scope_forbids: BTreeSet<String>,
+    span: Span,
+}
+
+#[derive(Clone)]
+struct FnValueCustomEffectCheck {
+    fid: usize,
+    exp_forbids: BTreeSet<String>,
+    exp_requires: BTreeSet<String>,
+    span: Span,
 }
 
 #[derive(Clone)]
@@ -1087,6 +1147,11 @@ struct OwnedChecker {
     indirect_stack_caps: HashMap<usize, Vec<u64>>,
     fn_ptr_stack_caps: Vec<(usize, u64, Span)>,
     fn_value_no_alloc_checks: Vec<(usize, Span)>,
+    custom_direct_calls: Vec<CustomDirectCall>,
+    custom_indirect_calls: Vec<CustomIndirectCall>,
+    fn_value_custom_effect_checks: Vec<FnValueCustomEffectCheck>,
+    scope_provides_stack: Vec<BTreeSet<String>>,
+    scope_forbids_stack: Vec<BTreeSet<String>>,
     fn_reads_volatile: HashMap<usize, bool>,
     wait_checks: Vec<(ExprId, Span)>,
     scopes: Vec<HashMap<SymbolId, VarInfo>>,
@@ -1179,6 +1244,11 @@ impl OwnedChecker {
             indirect_stack_caps: HashMap::new(),
             fn_ptr_stack_caps: Vec::new(),
             fn_value_no_alloc_checks: Vec::new(),
+            custom_direct_calls: Vec::new(),
+            custom_indirect_calls: Vec::new(),
+            fn_value_custom_effect_checks: Vec::new(),
+            scope_provides_stack: Vec::new(),
+            scope_forbids_stack: Vec::new(),
             fn_reads_volatile: HashMap::new(),
             wait_checks: Vec::new(),
             scopes: Vec::new(),
@@ -1275,6 +1345,11 @@ impl OwnedChecker {
             indirect_stack_caps: self.indirect_stack_caps,
             fn_ptr_stack_caps: self.fn_ptr_stack_caps,
             fn_value_no_alloc_checks: self.fn_value_no_alloc_checks,
+            custom_direct_calls: self.custom_direct_calls,
+            custom_indirect_calls: self.custom_indirect_calls,
+            fn_value_custom_effect_checks: self.fn_value_custom_effect_checks,
+            scope_provides_stack: self.scope_provides_stack,
+            scope_forbids_stack: self.scope_forbids_stack,
             fn_reads_volatile: self.fn_reads_volatile,
             wait_checks: self.wait_checks,
             scopes: self.scopes,
@@ -1365,6 +1440,11 @@ struct Checker<'a> {
     indirect_stack_caps: HashMap<usize, Vec<u64>>,
     fn_ptr_stack_caps: Vec<(usize, u64, Span)>,
     fn_value_no_alloc_checks: Vec<(usize, Span)>,
+    custom_direct_calls: Vec<CustomDirectCall>,
+    custom_indirect_calls: Vec<CustomIndirectCall>,
+    fn_value_custom_effect_checks: Vec<FnValueCustomEffectCheck>,
+    scope_provides_stack: Vec<BTreeSet<String>>,
+    scope_forbids_stack: Vec<BTreeSet<String>>,
     fn_reads_volatile: HashMap<usize, bool>,
     wait_checks: Vec<(ExprId, Span)>,
     scopes: Vec<HashMap<SymbolId, VarInfo>>,
@@ -1451,6 +1531,11 @@ impl<'a> Checker<'a> {
             indirect_stack_caps: self.indirect_stack_caps,
             fn_ptr_stack_caps: self.fn_ptr_stack_caps,
             fn_value_no_alloc_checks: self.fn_value_no_alloc_checks,
+            custom_direct_calls: self.custom_direct_calls,
+            custom_indirect_calls: self.custom_indirect_calls,
+            fn_value_custom_effect_checks: self.fn_value_custom_effect_checks,
+            scope_provides_stack: self.scope_provides_stack,
+            scope_forbids_stack: self.scope_forbids_stack,
             fn_reads_volatile: self.fn_reads_volatile,
             wait_checks: self.wait_checks,
             scopes: self.scopes,
@@ -3119,6 +3204,27 @@ impl<'a> Checker<'a> {
                         meta.explicit_no_alloc = true;
                     }
                     AttrKind::Alloc => meta.is_alloc = true,
+                    AttrKind::Effect(tags) => {
+                        for (t, _) in tags {
+                            meta.custom_effects.insert(t.clone());
+                        }
+                    }
+                    AttrKind::Forbid(tags) => {
+                        for (t, _) in tags {
+                            meta.custom_forbids.insert(t.clone());
+                        }
+                    }
+                    AttrKind::Requires(tags) => {
+                        for (t, _) in tags {
+                            meta.custom_requires.insert(t.clone());
+                            meta.explicit_custom_requires.insert(t.clone());
+                        }
+                    }
+                    AttrKind::Provides(tags) => {
+                        for (t, _) in tags {
+                            meta.custom_provides.insert(t.clone());
+                        }
+                    }
                     AttrKind::NoMangle => meta.is_no_mangle = true,
                     AttrKind::Allow(AllowRule::Recursion { max_depth }) => {
                         meta.allow_recursion = true;
@@ -3151,6 +3257,7 @@ impl<'a> Checker<'a> {
                     ),
                 );
             }
+            self.validate_custom_effect_meta(&meta, raw_name, f.span);
             let receiver = if let Some(first) = f.params.first() {
                 match self.ast.ty(first.ty).kind {
                     TypeKind::SelfVal => MethodReceiver::Value,
@@ -4283,6 +4390,22 @@ impl<'a> Checker<'a> {
             );
             return None;
         }
+        for attr in &method_decl.attrs {
+            if let AttrKind::Requires(tags) = &attr.kind {
+                for (r, _) in tags {
+                    self.diags.error(
+                        "E0713",
+                        member_span,
+                        format!(
+                            "static initializer cannot call '{}::{}' without required effect '{r}'",
+                            self.interner.resolve(st_name),
+                            self.interner.resolve(member)
+                        ),
+                    );
+                }
+                return None;
+            }
+        }
         if args.len() != method_decl.params.len() {
             self.diags.error(
                 "E0066",
@@ -4988,6 +5111,11 @@ impl<'a> Checker<'a> {
             is_mono_generic: false,
             explicit_no_fp: false,
             explicit_irq_safe: false,
+            custom_effects: BTreeSet::new(),
+            custom_forbids: BTreeSet::new(),
+            custom_requires: BTreeSet::new(),
+            explicit_custom_requires: BTreeSet::new(),
+            custom_provides: BTreeSet::new(),
         };
 
         for attr in &f.attrs {
@@ -5023,6 +5151,27 @@ impl<'a> Checker<'a> {
                     meta.explicit_no_alloc = true;
                 }
                 AttrKind::Alloc => meta.is_alloc = true,
+                AttrKind::Effect(tags) => {
+                    for (t, _) in tags {
+                        meta.custom_effects.insert(t.clone());
+                    }
+                }
+                AttrKind::Forbid(tags) => {
+                    for (t, _) in tags {
+                        meta.custom_forbids.insert(t.clone());
+                    }
+                }
+                AttrKind::Requires(tags) => {
+                    for (t, _) in tags {
+                        meta.custom_requires.insert(t.clone());
+                        meta.explicit_custom_requires.insert(t.clone());
+                    }
+                }
+                AttrKind::Provides(tags) => {
+                    for (t, _) in tags {
+                        meta.custom_provides.insert(t.clone());
+                    }
+                }
                 AttrKind::NoMangle => meta.is_no_mangle = true,
                 AttrKind::Allow(AllowRule::Recursion { max_depth }) => {
                     meta.allow_recursion = true;
@@ -5067,6 +5216,8 @@ impl<'a> Checker<'a> {
                 ),
             );
         }
+        let fn_name_str = self.interner.resolve(f.name).to_owned();
+        self.validate_custom_effect_meta(&meta, &fn_name_str, f.span);
 
         let mut params = Vec::with_capacity(f.params.len());
         for p in &f.params {
@@ -5432,6 +5583,10 @@ impl<'a> Checker<'a> {
                     no_fp: effects.no_fp,
                     irq_safe: effects.irq_safe,
                     no_alloc: effects.no_alloc,
+                    custom: CustomFnPtrEffects::into_opt(
+                        effects.forbids.clone(),
+                        effects.requires.clone(),
+                    ),
                     is_extern_c: *is_extern_c,
                     max_stack: *max_stack,
                 }
@@ -5724,6 +5879,61 @@ impl<'a> Checker<'a> {
         self.current_mod = prev_mod;
     }
 
+    fn current_scope_provides(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for s in &self.scope_provides_stack {
+            out.extend(s.iter().cloned());
+        }
+        out
+    }
+
+    fn current_scope_forbids(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for s in &self.scope_forbids_stack {
+            out.extend(s.iter().cloned());
+        }
+        out
+    }
+
+    fn validate_custom_effect_meta(&mut self, meta: &FnEffects, fn_name: &str, span: Span) {
+        for e in meta.custom_effects.intersection(&meta.custom_forbids) {
+            self.diags.error(
+                "E0711",
+                span,
+                format!("function '{fn_name}' cannot both '@effect({e})' and '@forbid({e})'"),
+            );
+        }
+        for r in meta.custom_requires.intersection(&meta.custom_provides) {
+            self.diags.error(
+                "E0711",
+                span,
+                format!("function '{fn_name}' cannot both '@requires({r})' and '@provides({r})'"),
+            );
+        }
+        if (meta.is_entry || meta.is_irq || meta.is_task || meta.is_test)
+            && !meta.custom_requires.is_empty()
+        {
+            let tags: Vec<&str> = meta.custom_requires.iter().map(String::as_str).collect();
+            let list = tags.join(", ");
+            self.diags.error(
+                "E0711",
+                span,
+                format!(
+                    "root function '{fn_name}' ('@entry'/'@irq'/'@task'/'@test') cannot declare '@requires({list})'; use '@provides({list})' to establish the root context"
+                ),
+            );
+        }
+        if meta.is_extern && !meta.custom_provides.is_empty() {
+            let tags: Vec<&str> = meta.custom_provides.iter().map(String::as_str).collect();
+            let list = tags.join(", ");
+            self.diags.error(
+                "E0711",
+                span,
+                format!("'extern fn {fn_name}' has no body and cannot declare '@provides({list})'"),
+            );
+        }
+    }
+
     fn build_fn_value_ty(&mut self, fid: usize, expected: Option<&Ty>, span: Span) -> Ty {
         let sig = self.fn_sigs[fid].clone();
         if sig.meta.is_naked || sig.meta.is_entry || sig.meta.is_irq {
@@ -5738,14 +5948,21 @@ impl<'a> Checker<'a> {
             return Ty::Error;
         }
         self.address_taken_fns.insert(fid);
-        let (exp_no_alloc, exp_extern_c, exp_stack) = match expected {
+        let (exp_no_alloc, exp_extern_c, exp_stack, exp_forbids, exp_requires) = match expected {
             Some(Ty::FnPtr {
                 no_alloc,
                 is_extern_c,
                 max_stack,
+                custom,
                 ..
-            }) => (*no_alloc, *is_extern_c, *max_stack),
-            _ => (false, false, None),
+            }) => {
+                let (fb, rq) = match custom {
+                    Some(c) => (c.forbids.clone(), c.requires.clone()),
+                    None => (BTreeSet::new(), BTreeSet::new()),
+                };
+                (*no_alloc, *is_extern_c, *max_stack, fb, Some(rq))
+            }
+            _ => (false, false, None, BTreeSet::new(), None),
         };
         if exp_no_alloc {
             self.fn_value_no_alloc_checks.push((fid, span));
@@ -5753,12 +5970,27 @@ impl<'a> Checker<'a> {
         if let Some(cap) = exp_stack {
             self.fn_ptr_stack_caps.push((fid, cap, span));
         }
+        let mut ptr_forbids = sig.meta.custom_forbids.clone();
+        for f in &exp_forbids {
+            ptr_forbids.insert(f.clone());
+        }
+        let target_requires = exp_requires.unwrap_or_else(|| sig.meta.custom_requires.clone());
+        if !exp_forbids.is_empty() || sig.meta.is_mono_generic {
+            self.fn_value_custom_effect_checks
+                .push(FnValueCustomEffectCheck {
+                    fid,
+                    exp_forbids,
+                    exp_requires: target_requires,
+                    span,
+                });
+        }
         Ty::FnPtr {
             params: sig.params.iter().map(|(_, t)| t.clone()).collect(),
             ret: Box::new(sig.ret_ty.clone()),
             no_fp: sig.meta.effects.no_fp,
             irq_safe: sig.meta.effects.irq_safe,
             no_alloc: sig.meta.effects.no_alloc || !sig.meta.is_alloc,
+            custom: CustomFnPtrEffects::into_opt(ptr_forbids, sig.meta.custom_requires.clone()),
             is_extern_c: sig.meta.is_extern || exp_extern_c,
             max_stack: exp_stack,
         }
@@ -5850,6 +6082,13 @@ impl<'a> Checker<'a> {
             }
             self.indirect_call_sites
                 .push((cur, callee_ty.clone(), self.critical_depth > 0, span));
+            self.custom_indirect_calls.push(CustomIndirectCall {
+                caller: cur,
+                fp_ty: callee_ty.clone(),
+                scope_provides: self.current_scope_provides(),
+                scope_forbids: self.current_scope_forbids(),
+                span,
+            });
             self.indirect_call_expr_types.insert(id, callee_ty);
         }
         self.expr_res[id.0 as usize] = ExprResolution::IndirectCall {
@@ -5867,10 +6106,16 @@ impl<'a> Checker<'a> {
             no_fp,
             irq_safe,
             no_alloc,
+            custom,
             ..
         } = fp_ty
         else {
             return Vec::new();
+        };
+        let empty = BTreeSet::new();
+        let (forbids, requires) = match custom {
+            Some(c) => (&c.forbids, &c.requires),
+            None => (&empty, &empty),
         };
         let mut out = Vec::new();
         for &fid in &self.address_taken_fns {
@@ -5895,10 +6140,65 @@ impl<'a> Checker<'a> {
             if *no_alloc && sig.meta.is_alloc {
                 continue;
             }
+            if forbids.iter().any(|f| sig.meta.custom_effects.contains(f)) {
+                continue;
+            }
+            if !sig.meta.custom_requires.is_subset(requires) {
+                continue;
+            }
             out.push(fid);
         }
         out.sort_unstable();
         out
+    }
+
+    fn infer_mono_custom_requires(&mut self) {
+        loop {
+            let mut changed = false;
+            for call in &self.custom_indirect_calls {
+                if !self.fn_sigs[call.caller].meta.is_mono_generic {
+                    continue;
+                }
+                if let Ty::FnPtr {
+                    custom: Some(c), ..
+                } = &call.fp_ty
+                {
+                    for r in &c.requires {
+                        if !self.fn_sigs[call.caller].meta.custom_provides.contains(r)
+                            && !call.scope_provides.contains(r)
+                            && self.fn_sigs[call.caller]
+                                .meta
+                                .custom_requires
+                                .insert(r.clone())
+                        {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            for call in &self.custom_direct_calls {
+                if !self.fn_sigs[call.caller].meta.is_mono_generic {
+                    continue;
+                }
+                let callee_reqs: Vec<String> = self.fn_sigs[call.callee]
+                    .meta
+                    .custom_requires
+                    .iter()
+                    .cloned()
+                    .collect();
+                for r in callee_reqs {
+                    if !self.fn_sigs[call.caller].meta.custom_provides.contains(&r)
+                        && !call.scope_provides.contains(&r)
+                        && self.fn_sigs[call.caller].meta.custom_requires.insert(r)
+                    {
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
     }
 
     fn link_indirect_call_edges(&mut self) {
@@ -6196,6 +6496,52 @@ impl<'a> Checker<'a> {
                 .clone()
                 .unwrap_or_else(|| self.interner.resolve(self.enums[*ei].name).to_owned()),
             Ty::MmioHandle(bi) => self.interner.resolve(self.mmio_blocks[*bi].name).to_owned(),
+            Ty::FnPtr {
+                params,
+                ret,
+                no_fp,
+                irq_safe,
+                no_alloc,
+                custom,
+                is_extern_c,
+                max_stack,
+            } => {
+                let mut s = String::from("fn");
+                if *irq_safe {
+                    s.push_str("_iq");
+                } else {
+                    if *no_fp {
+                        s.push_str("_nf");
+                    }
+                    if *no_alloc {
+                        s.push_str("_na");
+                    }
+                }
+                if *is_extern_c {
+                    s.push_str("_ec");
+                }
+                if let Some(cap) = max_stack {
+                    s.push_str(&format!("_st{cap}"));
+                }
+                if let Some(c) = custom {
+                    for f in &c.forbids {
+                        s.push_str("_fb_");
+                        s.push_str(f);
+                    }
+                    for r in &c.requires {
+                        s.push_str("_rq_");
+                        s.push_str(r);
+                    }
+                }
+                s.push_str(&format!("_p{}", params.len()));
+                for p in params {
+                    s.push('_');
+                    s.push_str(&self.mangle_ty(p));
+                }
+                s.push_str("_r_");
+                s.push_str(&self.mangle_ty(ret));
+                s
+            }
             _ => "err".into(),
         }
     }
@@ -6751,6 +7097,27 @@ impl<'a> Checker<'a> {
                     meta.explicit_no_alloc = true;
                 }
                 AttrKind::Alloc => meta.is_alloc = true,
+                AttrKind::Effect(tags) => {
+                    for (t, _) in tags {
+                        meta.custom_effects.insert(t.clone());
+                    }
+                }
+                AttrKind::Forbid(tags) => {
+                    for (t, _) in tags {
+                        meta.custom_forbids.insert(t.clone());
+                    }
+                }
+                AttrKind::Requires(tags) => {
+                    for (t, _) in tags {
+                        meta.custom_requires.insert(t.clone());
+                        meta.explicit_custom_requires.insert(t.clone());
+                    }
+                }
+                AttrKind::Provides(tags) => {
+                    for (t, _) in tags {
+                        meta.custom_provides.insert(t.clone());
+                    }
+                }
                 AttrKind::Allow(AllowRule::Recursion { max_depth }) => {
                     meta.allow_recursion = true;
                     if max_depth.is_some() {
@@ -6778,6 +7145,7 @@ impl<'a> Checker<'a> {
                 ),
             );
         }
+        self.validate_custom_effect_meta(&meta, &raw_name, f_clone.span);
 
         let prev_mod = self.current_mod;
         let prev_ty = std::mem::take(&mut self.active_type_params);
@@ -7048,6 +7416,27 @@ impl<'a> Checker<'a> {
                     meta.explicit_no_alloc = true;
                 }
                 AttrKind::Alloc => meta.is_alloc = true,
+                AttrKind::Effect(tags) => {
+                    for (t, _) in tags {
+                        meta.custom_effects.insert(t.clone());
+                    }
+                }
+                AttrKind::Forbid(tags) => {
+                    for (t, _) in tags {
+                        meta.custom_forbids.insert(t.clone());
+                    }
+                }
+                AttrKind::Requires(tags) => {
+                    for (t, _) in tags {
+                        meta.custom_requires.insert(t.clone());
+                        meta.explicit_custom_requires.insert(t.clone());
+                    }
+                }
+                AttrKind::Provides(tags) => {
+                    for (t, _) in tags {
+                        meta.custom_provides.insert(t.clone());
+                    }
+                }
                 AttrKind::Allow(AllowRule::Recursion { max_depth }) => {
                     meta.allow_recursion = true;
                     if max_depth.is_some() {
@@ -7072,6 +7461,7 @@ impl<'a> Checker<'a> {
                 ),
             );
         }
+        self.validate_custom_effect_meta(&meta, &raw_name, f_clone.span);
 
         let receiver = if let Some(first) = f_clone.params.first() {
             match self.ast.ty(first.ty).kind {
@@ -7206,6 +7596,22 @@ impl<'a> Checker<'a> {
             TypeKind::Slice { elem, .. } => {
                 if let Ty::Slice { elem: ce, .. } = concrete {
                     self.unify_ast_ty(*elem, ce, param_map, inferred);
+                }
+            }
+            TypeKind::FnPtr { params, ret_ty, .. } => {
+                if let Ty::FnPtr {
+                    params: cp,
+                    ret: cr,
+                    ..
+                } = concrete
+                    && params.len() == cp.len()
+                {
+                    for (ap, cparam) in params.iter().zip(cp.iter()) {
+                        self.unify_ast_ty(*ap, cparam, param_map, inferred);
+                    }
+                    if let Some(rt) = ret_ty {
+                        self.unify_ast_ty(*rt, cr, param_map, inferred);
+                    }
                 }
             }
             TypeKind::Array { elem, len } => {
@@ -8353,6 +8759,22 @@ impl<'a> Checker<'a> {
                 let diverges = self.check_block(body, ret_ty);
                 self.pop_scope();
                 self.critical_depth -= 1;
+                diverges
+            }
+            StmtKind::EffectScope {
+                provides,
+                forbids,
+                body,
+            } => {
+                let prov_set: BTreeSet<String> = provides.iter().map(|(s, _)| s.clone()).collect();
+                let forb_set: BTreeSet<String> = forbids.iter().map(|(s, _)| s.clone()).collect();
+                self.scope_provides_stack.push(prov_set);
+                self.scope_forbids_stack.push(forb_set);
+                self.push_scope();
+                let diverges = self.check_block(body, ret_ty);
+                self.pop_scope();
+                self.scope_forbids_stack.pop();
+                self.scope_provides_stack.pop();
                 diverges
             }
             StmtKind::If {
@@ -12258,6 +12680,8 @@ impl<'a> Checker<'a> {
         }
         // Sound effect subtyping & stack-cap widening for function pointers:
         // `@irq_safe fn(...)` -> `@no_fp fn(...)` / `@no_alloc fn(...)` -> `fn(...)`
+        // `@forbid(E) fn(...)` -> `fn(...)` (covariant guarantee: E_forbid ⊆ A_forbid)
+        // `fn(...)` -> `@requires(R) fn(...)` (contravariant requirement: A_req ⊆ E_req)
         if let (
             Ty::FnPtr {
                 params: ep,
@@ -12265,6 +12689,7 @@ impl<'a> Checker<'a> {
                 no_fp: e_nofp,
                 irq_safe: e_irq,
                 no_alloc: e_noalloc,
+                custom: e_custom,
                 max_stack: e_stk,
                 ..
             },
@@ -12274,6 +12699,7 @@ impl<'a> Checker<'a> {
                 no_fp: a_nofp,
                 irq_safe: a_irq,
                 no_alloc: a_noalloc,
+                custom: a_custom,
                 max_stack: a_stk,
                 ..
             },
@@ -12281,22 +12707,45 @@ impl<'a> Checker<'a> {
             && ep == ap
             && er == ar
         {
-            let effects_ok =
+            let empty = BTreeSet::new();
+            let (e_forbids, e_requires) = match e_custom {
+                Some(c) => (&c.forbids, &c.requires),
+                None => (&empty, &empty),
+            };
+            let (a_forbids, a_requires) = match a_custom {
+                Some(c) => (&c.forbids, &c.requires),
+                None => (&empty, &empty),
+            };
+            let builtin_effects_ok =
                 (!*e_irq || *a_irq) && (!*e_nofp || *a_nofp) && (!*e_noalloc || *a_noalloc);
+            let custom_effects_ok =
+                e_forbids.is_subset(a_forbids) && a_requires.is_subset(e_requires);
             let stack_ok = match (e_stk, a_stk) {
                 (None, _) => true,
                 (Some(ec), Some(ac)) => *ac <= *ec,
                 (Some(_), None) => false,
             };
-            if effects_ok && stack_ok {
+            if builtin_effects_ok && custom_effects_ok && stack_ok {
                 return;
             }
-            if !effects_ok {
+            if !builtin_effects_ok {
                 self.diags.error(
                     "E0303",
                     span,
                     format!(
                         "function pointer effect mismatch: expected '{}', found '{}'",
+                        expected.display(),
+                        actual.display()
+                    ),
+                );
+                return;
+            }
+            if !custom_effects_ok {
+                self.diags.error(
+                    "E0714",
+                    span,
+                    format!(
+                        "function pointer custom effect mismatch: expected '{}', found '{}'",
                         expected.display(),
                         actual.display()
                     ),
@@ -13553,6 +14002,13 @@ impl<'a> Checker<'a> {
                 self.critical_depth > 0,
                 method_span,
             ));
+            self.custom_direct_calls.push(CustomDirectCall {
+                caller: cur,
+                callee: fn_id,
+                scope_provides: self.current_scope_provides(),
+                scope_forbids: self.current_scope_forbids(),
+                span: method_span,
+            });
         }
         let expected_explicit = sig.params.len().saturating_sub(1);
         if args.len() != expected_explicit {
@@ -13609,6 +14065,13 @@ impl<'a> Checker<'a> {
                 self.critical_depth > 0,
                 callee_span,
             ));
+            self.custom_direct_calls.push(CustomDirectCall {
+                caller: cur,
+                callee: fn_id,
+                scope_provides: self.current_scope_provides(),
+                scope_forbids: self.current_scope_forbids(),
+                span: callee_span,
+            });
         }
         if args.len() != sig.params.len() {
             self.diags.error(
@@ -13632,6 +14095,7 @@ impl<'a> Checker<'a> {
             any_vol |= self.expr_volatile[arg.0 as usize];
         }
         self.expr_volatile[id.0 as usize] = any_vol;
+        self.expr_types[id.0 as usize] = sig.ret_ty.clone();
         sig.ret_ty
     }
 
@@ -15297,6 +15761,9 @@ impl<'a> Checker<'a> {
             }
         }
 
+        // 1b. User-defined static call-graph effects (@effect / @forbid / @requires / @provides)
+        self.check_custom_effects();
+
         // 2. Call-graph cycle detection (static stack-depth bound check)
         let mut visited: HashSet<usize> = HashSet::new();
         let mut on_stack: Vec<usize> = Vec::new();
@@ -15304,6 +15771,301 @@ impl<'a> Checker<'a> {
         for f in 0..self.fn_sigs.len() {
             if !visited.contains(&f) {
                 self.dfs_cycles(f, &mut visited, &mut on_stack, &mut reported_cycles);
+            }
+        }
+    }
+
+    fn check_custom_effects(&mut self) {
+        #[derive(Clone, Copy)]
+        enum PerformReason {
+            Direct,
+            IndirectCall,
+            ViaCallee(usize),
+        }
+
+        // Collect all effect tags that are forbidden anywhere (fn attrs, scoped blocks, fn ptr conversions).
+        let mut forbidden_tags: BTreeSet<String> = BTreeSet::new();
+        for sig in &self.fn_sigs {
+            forbidden_tags.extend(sig.meta.custom_forbids.iter().cloned());
+        }
+        for call in &self.custom_direct_calls {
+            forbidden_tags.extend(call.scope_forbids.iter().cloned());
+        }
+        for ic in &self.custom_indirect_calls {
+            forbidden_tags.extend(ic.scope_forbids.iter().cloned());
+        }
+        for chk in &self.fn_value_custom_effect_checks {
+            forbidden_tags.extend(chk.exp_forbids.iter().cloned());
+        }
+
+        // For each forbidden tag, compute the transitive set of functions that may perform it.
+        let mut may_perform_by_tag: HashMap<String, HashMap<usize, PerformReason>> = HashMap::new();
+        for tag in &forbidden_tags {
+            let mut map: HashMap<usize, PerformReason> = HashMap::new();
+            for sig in &self.fn_sigs {
+                if sig.meta.custom_effects.contains(tag) {
+                    map.insert(sig.id, PerformReason::Direct);
+                }
+            }
+            for ic in &self.custom_indirect_calls {
+                if let Ty::FnPtr { custom, .. } = &ic.fp_ty
+                    && !custom.as_ref().is_some_and(|c| c.forbids.contains(tag))
+                {
+                    map.entry(ic.caller).or_insert(PerformReason::IndirectCall);
+                }
+            }
+            loop {
+                let mut changed = false;
+                for call in &self.custom_direct_calls {
+                    if map.contains_key(&call.caller) {
+                        continue;
+                    }
+                    if map.contains_key(&call.callee) {
+                        map.insert(call.caller, PerformReason::ViaCallee(call.callee));
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            may_perform_by_tag.insert(tag.clone(), map);
+        }
+
+        let format_chain = |start: usize, map: &HashMap<usize, PerformReason>| -> String {
+            let mut parts = Vec::new();
+            let mut cur = start;
+            let mut seen = HashSet::new();
+            while seen.insert(cur) {
+                let name = self.interner.resolve(self.fn_sigs[cur].name).to_owned();
+                match map.get(&cur) {
+                    Some(PerformReason::Direct) => {
+                        parts.push(name);
+                        break;
+                    }
+                    Some(PerformReason::IndirectCall) => {
+                        parts.push(format!("{name} (indirect call)"));
+                        break;
+                    }
+                    Some(PerformReason::ViaCallee(next)) => {
+                        parts.push(name);
+                        cur = *next;
+                    }
+                    None => {
+                        parts.push(name);
+                        break;
+                    }
+                }
+            }
+            parts.join(" -> ")
+        };
+
+        // A. Function-value conversions to @forbid(...) / @requires(...) function pointers
+        let fn_val_checks = self.fn_value_custom_effect_checks.clone();
+        for chk in fn_val_checks {
+            let fname = self.interner.resolve(self.fn_sigs[chk.fid].name).to_owned();
+            for tag in &chk.exp_forbids {
+                if let Some(map) = may_perform_by_tag.get(tag)
+                    && let Some(&reason) = map.get(&chk.fid)
+                {
+                    let diag = match reason {
+                        PerformReason::Direct => Diagnostic::error(
+                            "E0714",
+                            chk.span,
+                            format!(
+                                "function '{fname}' has '@effect({tag})' and cannot be converted to a '@forbid({tag})' function pointer"
+                            ),
+                        ),
+                        PerformReason::IndirectCall => Diagnostic::error(
+                            "E0714",
+                            chk.span,
+                            format!(
+                                "function '{fname}' performs an indirect call without '@forbid({tag})' and cannot be converted to a '@forbid({tag})' function pointer"
+                            ),
+                        ),
+                        PerformReason::ViaCallee(_) => {
+                            let chain = format_chain(chk.fid, map);
+                            Diagnostic::error(
+                                "E0714",
+                                chk.span,
+                                format!(
+                                    "function '{fname}' transitively performs effect '{tag}' and cannot be converted to a '@forbid({tag})' function pointer"
+                                ),
+                            )
+                            .with_note(format!("effect '{tag}' chain: {chain}"))
+                        }
+                    };
+                    self.diags.push(diag);
+                }
+            }
+            let inferred_reqs: Vec<String> = self.fn_sigs[chk.fid]
+                .meta
+                .custom_requires
+                .iter()
+                .filter(|r| {
+                    !self.fn_sigs[chk.fid]
+                        .meta
+                        .explicit_custom_requires
+                        .contains(*r)
+                })
+                .cloned()
+                .collect();
+            for req in inferred_reqs {
+                if !chk.exp_requires.contains(&req) {
+                    self.diags.error(
+                        "E0714",
+                        chk.span,
+                        format!(
+                            "monomorphized function '{fname}' requires effect '{req}' and cannot be converted to a function pointer without '@requires({req})'"
+                        ),
+                    );
+                }
+            }
+        }
+
+        // B. Direct and method calls
+        let direct_calls = self.custom_direct_calls.clone();
+        for call in direct_calls {
+            let caller_sig = &self.fn_sigs[call.caller];
+            let callee_sig = &self.fn_sigs[call.callee];
+            let caller_name = self.interner.resolve(caller_sig.name).to_owned();
+            let callee_name = self.interner.resolve(callee_sig.name).to_owned();
+
+            // Check @forbid (function-level + scoped blocks)
+            let mut active_forbids: BTreeSet<&str> = caller_sig
+                .meta
+                .custom_forbids
+                .iter()
+                .map(String::as_str)
+                .collect();
+            for tag in &call.scope_forbids {
+                active_forbids.insert(tag.as_str());
+            }
+            for tag in active_forbids {
+                if let Some(map) = may_perform_by_tag.get(tag)
+                    && let Some(&reason) = map.get(&call.callee)
+                {
+                    let ctx_desc = if caller_sig.meta.custom_forbids.contains(tag) {
+                        format!("'@forbid({tag})' function '{caller_name}'")
+                    } else {
+                        format!("'@forbid({tag})' block in '{caller_name}'")
+                    };
+                    let diag = match reason {
+                        PerformReason::Direct => Diagnostic::error(
+                            "E0712",
+                            call.span,
+                            format!(
+                                "{ctx_desc} cannot call '{callee_name}' (which has '@effect({tag})')"
+                            ),
+                        ),
+                        PerformReason::IndirectCall => Diagnostic::error(
+                            "E0712",
+                            call.span,
+                            format!(
+                                "{ctx_desc} cannot call '{callee_name}' (which performs an indirect call without '@forbid({tag})')"
+                            ),
+                        ),
+                        PerformReason::ViaCallee(_) => {
+                            let chain = format_chain(call.callee, map);
+                            Diagnostic::error(
+                                "E0712",
+                                call.span,
+                                format!(
+                                    "{ctx_desc} cannot call '{callee_name}' (which transitively performs effect '{tag}')"
+                                ),
+                            )
+                            .with_note(format!("effect '{tag}' chain: {chain}"))
+                        }
+                    };
+                    self.diags.push(diag);
+                }
+            }
+
+            // Check @requires
+            let callee_reqs: Vec<String> =
+                callee_sig.meta.custom_requires.iter().cloned().collect();
+            for req in callee_reqs {
+                let satisfied = caller_sig.meta.custom_requires.contains(&req)
+                    || caller_sig.meta.custom_provides.contains(&req)
+                    || call.scope_provides.contains(&req);
+                if !satisfied {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0713",
+                            call.span,
+                            format!(
+                                "function '{caller_name}' cannot call '{callee_name}' without required effect '{req}'"
+                            ),
+                        )
+                        .with_note(format!(
+                            "propagate with '@requires({req})' on '{caller_name}' or establish it with '@provides({req})' / '@provides({req}) {{ ... }}'"
+                        )),
+                    );
+                }
+            }
+        }
+
+        // C. Indirect calls through function pointers
+        let indirect_calls = self.custom_indirect_calls.clone();
+        let empty_set = BTreeSet::new();
+        for ic in indirect_calls {
+            let Ty::FnPtr { custom, .. } = &ic.fp_ty else {
+                continue;
+            };
+            let (fp_forbids, fp_requires) = match custom {
+                Some(c) => (&c.forbids, &c.requires),
+                None => (&empty_set, &empty_set),
+            };
+            let caller_sig = &self.fn_sigs[ic.caller];
+            let caller_name = self.interner.resolve(caller_sig.name).to_owned();
+            let fp_disp = ic.fp_ty.display();
+
+            // Check @forbid
+            let mut active_forbids: BTreeSet<&str> = caller_sig
+                .meta
+                .custom_forbids
+                .iter()
+                .map(String::as_str)
+                .collect();
+            for tag in &ic.scope_forbids {
+                active_forbids.insert(tag.as_str());
+            }
+            for tag in active_forbids {
+                if !fp_forbids.contains(tag) {
+                    let ctx_desc = if caller_sig.meta.custom_forbids.contains(tag) {
+                        format!("'@forbid({tag})' function '{caller_name}'")
+                    } else {
+                        format!("'@forbid({tag})' block in '{caller_name}'")
+                    };
+                    self.diags.error(
+                        "E0712",
+                        ic.span,
+                        format!(
+                            "{ctx_desc} cannot perform indirect call through '{fp_disp}' without '@forbid({tag})'"
+                        ),
+                    );
+                }
+            }
+
+            // Check @requires
+            for req in fp_requires {
+                let satisfied = caller_sig.meta.custom_requires.contains(req)
+                    || caller_sig.meta.custom_provides.contains(req)
+                    || ic.scope_provides.contains(req);
+                if !satisfied {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0713",
+                            ic.span,
+                            format!(
+                                "function '{caller_name}' cannot perform indirect call through '{fp_disp}' without required effect '{req}'"
+                            ),
+                        )
+                        .with_note(format!(
+                            "propagate with '@requires({req})' on '{caller_name}' or establish it with '@provides({req})' / '@provides({req}) {{ ... }}'"
+                        )),
+                    );
+                }
             }
         }
     }
@@ -15486,6 +16248,7 @@ fn block_has_break(ast: &Ast, stmts: &[StmtId]) -> bool {
                 ..
             } if block_has_break(ast, on_timeout) => return true,
             StmtKind::Critical { body } if block_has_break(ast, body) => return true,
+            StmtKind::EffectScope { body, .. } if block_has_break(ast, body) => return true,
             _ => {}
         }
     }

@@ -8035,3 +8035,668 @@ fn good() -> usize {
         .expect("cross-module API consumption of linear handle should succeed");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn custom_effects_forbid_and_effect_positive_and_negative() {
+    // 1. Positive: clean unannotated helpers callable from @forbid, scoped @forbid, @irq + @forbid, methods & extern
+    let ok_src = r#"
+@effect(blocking)
+extern fn ext_sleep(ms: u32);
+
+@forbid(blocking)
+extern fn ext_fast_tick() -> u32;
+
+struct Queue {
+    count: u32,
+}
+
+impl Queue {
+    fn pure_inc(&mut self) -> u32 {
+        self.count += 1;
+        return self.count;
+    }
+
+    @effect(blocking, io)
+    fn flush_blocking(&mut self) {
+        ext_sleep(1);
+    }
+}
+
+@irq_safe
+fn pure_add(a: u32, b: u32) -> u32 {
+    return a + b;
+}
+
+@forbid(blocking)
+@forbid(io)
+fn fast_path(q: *Queue) -> u32 {
+    let t = ext_fast_tick();
+    return pure_add(t, q.pure_inc());
+}
+
+@irq
+@forbid(blocking)
+fn timer_isr() {
+    let _ = pure_add(1, 2);
+}
+
+fn mixed_fn(q: *Queue) {
+    // Allowed outside @forbid block
+    q.flush_blocking();
+    @forbid(blocking) {
+        let _ = pure_add(3, 4);
+        let _ = q.pure_inc();
+    }
+    ext_sleep(5);
+}
+"#;
+    check_ok(ok_src);
+
+    // 2. Direct @forbid violation (E0712)
+    check_err_code(
+        r#"
+@effect(blocking)
+fn sleep_ms() {}
+
+@forbid(blocking)
+fn fast() {
+    sleep_ms();
+}
+"#,
+        "E0712",
+    );
+
+    // 3. Transitive @forbid violation with chain note (E0712)
+    let trans_src = r#"
+@effect(blocking)
+fn sleep_ms() {}
+
+fn mid() {
+    sleep_ms();
+}
+
+@forbid(blocking)
+fn isr_helper() {
+    mid();
+}
+"#;
+    let err = mantle::driver::check_source(
+        "trans.mantle",
+        trans_src,
+        &mantle::layout::BoardProfile::riscv64_qemu_virt(),
+    )
+    .expect_err("expected E0712 for transitive @forbid violation");
+    let rendered = err.render_all("trans.mantle", trans_src);
+    assert!(rendered.contains("E0712"), "got:\n{rendered}");
+    assert!(
+        rendered.contains("mid -> sleep_ms"),
+        "expected transitive effect chain note, got:\n{rendered}"
+    );
+
+    // 4. Scoped @forbid block catches direct and transitive violations (E0712)
+    check_err_code(
+        r#"
+@effect(blocking)
+fn sleep_ms() {}
+
+fn helper() { sleep_ms(); }
+
+fn outer() {
+    @forbid(blocking) {
+        helper();
+    }
+}
+"#,
+        "E0712",
+    );
+
+    // 5. Method with @effect called from @forbid function (E0712)
+    check_err_code(
+        r#"
+struct Dev { x: u32 }
+impl Dev {
+    @effect(dma_init)
+    fn reset(&mut self) { self.x = 0; }
+}
+@forbid(dma_init)
+fn run(d: *Dev) {
+    d.reset();
+}
+"#,
+        "E0712",
+    );
+
+    // 6. @irq + @forbid(blocking) calling transitive blocking helper (E0712)
+    check_err_code(
+        r#"
+@irq_safe
+@effect(blocking)
+fn yield_now() {}
+@irq_safe
+fn wake() { yield_now(); }
+@irq
+@forbid(blocking)
+fn irq_handler() {
+    wake();
+}
+"#,
+        "E0712",
+    );
+}
+
+#[test]
+fn custom_effects_requires_and_provides_positive_and_negative() {
+    // 1. Positive: @requires propagation, @provides fn/entry/irq discharge, scoped @provides + @forbid, defer, methods
+    let ok_src = r#"
+@requires(ring0)
+extern fn write_cr3(val: u64);
+
+struct RunQueue {
+    len: u32,
+}
+
+impl RunQueue {
+    @requires(sched_lock)
+    fn enqueue(&mut self, tid: u32) {
+        self.len +%= tid;
+    }
+
+    @requires(sched_lock, ring0)
+    fn switch_to(&mut self, cr3: u64) {
+        write_cr3(cr3);
+        self.len +%= 1;
+    }
+}
+
+@effect(blocking)
+fn sleep_ms() {}
+
+@requires(sched_lock)
+fn enqueue_helper(q: *RunQueue, tid: u32) {
+    q.enqueue(tid);
+}
+
+@requires(sched_lock)
+fn unlock_assert() {}
+
+@provides(sched_lock)
+fn with_sched_lock(cb: @requires(sched_lock) @forbid(blocking) fn() -> u32) -> u32 {
+    return cb();
+}
+
+@requires(sched_lock)
+@forbid(blocking)
+fn locked_work() -> u32 {
+    return 42;
+}
+
+@entry
+@provides(ring0)
+fn kmain() -> ! {
+    let mut q = RunQueue { len: 0 };
+    write_cr3(0x8000_0000);
+    @provides(sched_lock) @forbid(blocking) {
+        defer {
+            unlock_assert();
+        }
+        enqueue_helper(&mut q, 7);
+        q.switch_to(0x8000_1000);
+    }
+    @forbid(blocking) @provides(sched_lock) {
+        q.enqueue(1);
+    }
+    let _ = with_sched_lock(locked_work);
+    sleep_ms();
+    loop {}
+}
+"#;
+    check_ok(ok_src);
+
+    // 2. Calling @requires(sched_lock) without context -> E0713
+    check_err_code(
+        r#"
+@requires(sched_lock)
+fn enqueue() {}
+
+fn caller() {
+    enqueue();
+}
+"#,
+        "E0713",
+    );
+
+    // 3. Calling @requires outside @provides block -> E0713
+    check_err_code(
+        r#"
+@requires(sched_lock)
+fn enqueue() {}
+
+fn caller() {
+    @provides(sched_lock) {
+        enqueue();
+    }
+    enqueue();
+}
+"#,
+        "E0713",
+    );
+
+    // 4. Multi-tag @requires missing one context -> E0713
+    check_err_code(
+        r#"
+@requires(ring0, sched_lock)
+fn switch_mm() {}
+
+@provides(ring0)
+fn caller() {
+    switch_mm();
+}
+"#,
+        "E0713",
+    );
+
+    // 5. Combined @provides + @forbid block rejects forbidden effect even while providing context -> E0712
+    check_err_code(
+        r#"
+@requires(sched_lock)
+@effect(blocking)
+fn bad_locked_sleep() {}
+
+fn caller() {
+    @provides(sched_lock) @forbid(blocking) {
+        bad_locked_sleep();
+    }
+}
+"#,
+        "E0712",
+    );
+
+    // 6. Calling @requires const fn in static initializer -> E0713
+    check_err_code(
+        r#"
+struct S { v: u32 }
+impl S {
+    @requires(ring0)
+    const fn new() -> Self { return S { v: 1 }; }
+}
+static G: S = S::new();
+"#,
+        "E0713",
+    );
+}
+
+#[test]
+fn custom_effects_generics_and_function_pointers() {
+    // 1. Positive: generic inference for @requires and @forbid, fn-ptr subtyping, static fn-ptr tables
+    let ok_src = r#"
+@requires(sched_lock)
+fn locked_add(x: u32) -> u32 {
+    return x + 1;
+}
+
+@forbid(blocking)
+fn fast_add(x: u32) -> u32 {
+    return x + 2;
+}
+
+fn plain_add(x: u32) -> u32 {
+    return x + 3;
+}
+
+// Unannotated generic wrapper infers custom effects per concrete instantiation
+fn apply<F>(cb: F, x: u32) -> u32 {
+    return cb(x);
+}
+
+// Generic lock guard inferring return type R from fn pointer argument
+@provides(sched_lock)
+fn with_lock<R>(cb: @requires(sched_lock) fn() -> R) -> R {
+    return cb();
+}
+
+@requires(sched_lock)
+fn read_sched() -> u64 {
+    return 99;
+}
+
+static FAST_HOOK: @forbid(blocking) fn(u32) -> u32 = plain_add;
+static LOCKED_HOOK: @requires(sched_lock) fn(u32) -> u32 = locked_add;
+
+@forbid(blocking)
+fn run_fast() -> u32 {
+    let f1: @forbid(blocking) fn(u32) -> u32 = fast_add;
+    let f2: @forbid(blocking) fn(u32) -> u32 = plain_add; // clean fn converts to @forbid fn ptr
+    let a = apply(f1, 10);
+    let b = apply(f2, 20);
+    let c = FAST_HOOK(30);
+    return a + b + c;
+}
+
+fn run_subtyping() -> u32 {
+    // Covariant widening: @forbid(blocking) fn(...) -> fn(...)
+    let f: @forbid(blocking) fn(u32) -> u32 = fast_add;
+    let w: fn(u32) -> u32 = f;
+    let a = apply(w, 1);
+
+    // Contravariant widening: fn(...) -> @requires(sched_lock) fn(...)
+    let req_cb: @requires(sched_lock) fn(u32) -> u32 = plain_add;
+    let mut b: u32 = 0;
+    @provides(sched_lock) {
+        let locked_fp: @requires(sched_lock) fn(u32) -> u32 = locked_add;
+        b = apply(locked_fp, 2) + apply(req_cb, 3) + LOCKED_HOOK(4);
+    }
+    let c = with_lock(read_sched) as u32;
+    return a + b + c;
+}
+"#;
+    let ir = check_ok(ok_src);
+    // Verify distinct mangling for different effect-typed FnPtr instantiations of `apply<F>`
+    assert!(ir.contains("apply__fn_fb_blocking_"), "got IR:\n{ir}");
+    assert!(ir.contains("apply__fn_rq_sched_lock_"), "got IR:\n{ir}");
+
+    // 2. Generic instantiation inferring @requires(sched_lock) fails when called without sched_lock -> E0713
+    check_err_code(
+        r#"
+@requires(sched_lock)
+fn locked_add(x: u32) -> u32 { return x + 1; }
+
+fn apply<F>(cb: F, x: u32) -> u32 { return cb(x); }
+
+fn bad() -> u32 {
+    let f: @requires(sched_lock) fn(u32) -> u32 = locked_add;
+    return apply(f, 10);
+}
+"#,
+        "E0713",
+    );
+
+    // 3. Generic instantiation with unconstrained fn() fails when called from @forbid(blocking) -> E0712
+    check_err_code(
+        r#"
+fn apply<F>(cb: F) { cb(); }
+
+@forbid(blocking)
+fn bad(cb: fn()) {
+    apply(cb);
+}
+"#,
+        "E0712",
+    );
+
+    // 4. Function pointer narrowing: fn() -> @forbid(blocking) fn() rejected -> E0714
+    check_err_code(
+        r#"
+fn bad(p: fn()) {
+    let _: @forbid(blocking) fn() = p;
+}
+"#,
+        "E0714",
+    );
+
+    // 5. Function pointer requirement erasure: @requires(sched_lock) fn() -> fn() rejected -> E0714
+    check_err_code(
+        r#"
+@requires(sched_lock)
+fn locked() {}
+
+fn bad() {
+    let _: fn() = locked;
+}
+"#,
+        "E0714",
+    );
+
+    // 6. Function pointer requirement narrowing: @requires(a, b) fn() -> @requires(a) fn() rejected -> E0714
+    check_err_code(
+        r#"
+fn bad(p: @requires(a, b) fn()) {
+    let _: @requires(a) fn() = p;
+}
+"#,
+        "E0714",
+    );
+
+    // 7. Converting direct or transitive @effect(blocking) fn to @forbid(blocking) fn() -> E0714
+    check_err_code(
+        r#"
+@effect(blocking)
+fn sleep_ms() {}
+
+fn mid() { sleep_ms(); }
+
+fn bad() {
+    let _: @forbid(blocking) fn() = mid;
+}
+"#,
+        "E0714",
+    );
+
+    // 8. Generic struct method infers @requires per concrete instantiation (ok for plain fn(), E0713 for @requires fn())
+    check_ok(
+        r#"
+struct Runner<F> { cb: F }
+impl<F> Runner<F> {
+    fn go(&self) { (self.cb)(); }
+}
+@requires(sched_lock)
+fn locked() {}
+fn plain() {}
+
+fn run_plain() {
+    let f: fn() = plain;
+    let r = Runner { cb: f };
+    r.go();
+}
+@provides(sched_lock)
+fn run_locked() {
+    let f: @requires(sched_lock) fn() = locked;
+    let r = Runner { cb: f };
+    r.go();
+}
+"#,
+    );
+    check_err_code(
+        r#"
+struct Runner<F> { cb: F }
+impl<F> Runner<F> {
+    fn go(&self) { (self.cb)(); }
+}
+@requires(sched_lock)
+fn locked() {}
+
+fn bad_locked() {
+    let f: @requires(sched_lock) fn() = locked;
+    let r = Runner { cb: f };
+    r.go();
+}
+"#,
+        "E0713",
+    );
+
+    // 9. Direct indirect call through plain fn() inside @forbid(blocking) -> E0712
+    check_err_code(
+        r#"
+@forbid(blocking)
+fn bad(cb: fn()) {
+    cb();
+}
+"#,
+        "E0712",
+    );
+
+    // 10. Direct indirect call through @requires(sched_lock) fn() without context -> E0713
+    check_err_code(
+        r#"
+fn bad(cb: @requires(sched_lock) fn()) {
+    cb();
+}
+"#,
+        "E0713",
+    );
+}
+
+#[test]
+fn custom_effects_validation_zero_cost_fmt_and_lsp() {
+    // 1. Reserved built-in effect names rejected with E0710
+    for reserved in ["irq_safe", "no_fp", "no_alloc", "alloc"] {
+        check_err_code(&format!("@effect({reserved})\nfn f() {{}}"), "E0710");
+        check_err_code(&format!("@forbid({reserved})\nfn f() {{}}"), "E0710");
+        check_err_code(&format!("@requires({reserved})\nfn f() {{}}"), "E0710");
+        check_err_code(&format!("@provides({reserved})\nfn f() {{}}"), "E0710");
+        check_err_code(
+            &format!("fn f(cb: @forbid({reserved}) fn()) {{ let _ = cb; }}"),
+            "E0710",
+        );
+        check_err_code(&format!("fn f() {{ @provides({reserved}) {{}} }}"), "E0710");
+    }
+
+    // 2. Empty effect tag list rejected with E0710
+    check_err_code("@effect()\nfn f() {}", "E0710");
+    check_err_code("@forbid()\nfn f() {}", "E0710");
+    check_err_code("@requires()\nfn f() {}", "E0710");
+    check_err_code("@provides()\nfn f() {}", "E0710");
+
+    // 3. Contradictions and invalid placements rejected with E0711 / E0014
+    check_err_code("@effect(blocking)\n@forbid(blocking)\nfn f() {}", "E0711");
+    check_err_code("@requires(ring0)\n@provides(ring0)\nfn f() {}", "E0711");
+    check_err_code(
+        "@entry\n@requires(ring0)\nfn kmain() -> ! { loop {} }",
+        "E0711",
+    );
+    check_err_code("@irq\n@requires(ring0)\nfn isr() {}", "E0711");
+    check_err_code(
+        "@task(stack = 1024)\n@requires(ring0)\nfn worker() -> ! { loop {} }",
+        "E0711",
+    );
+    check_err_code("@test\n@requires(ring0)\nfn t() {}", "E0711");
+    check_err_code("@provides(ring0)\nextern fn ext_f();", "E0711");
+    check_err_code("@effect(io)\nstruct S { x: u32 }", "E0014");
+    check_err_code("@forbid(io)\nenum E { A }", "E0014");
+    check_err_code("@requires(ring0)\nstatic G: u32 = 0;", "E0014");
+
+    // 4. Zero-cost LLVM IR proof: identical IR with and without custom effect annotations / scopes
+    let plain_ir = check_ok(
+        r#"
+fn leaf(x: u32) -> u32 {
+    return x + 1;
+}
+fn caller(x: u32) -> u32 {
+    let mut y: u32 = x;
+    y = leaf(y);
+    return y;
+}
+"#,
+    );
+    let annotated_ir = check_ok(
+        r#"
+@requires(sched_lock)
+@forbid(blocking)
+fn leaf(x: u32) -> u32 {
+    return x + 1;
+}
+@forbid(blocking)
+fn caller(x: u32) -> u32 {
+    let mut y: u32 = x;
+    @provides(sched_lock) @forbid(io) {
+        y = leaf(y);
+    }
+    return y;
+}
+"#,
+    );
+    assert_eq!(
+        plain_ir, annotated_ir,
+        "custom static effects must emit byte-for-byte identical LLVM IR"
+    );
+
+    // 5. Formatter preserves custom effect attributes, scoped blocks, and fn-ptr types idempotently
+    let unformatted = r#"
+@effect(blocking,io)
+fn sleep_io(){}
+@forbid(blocking)
+@requires(sched_lock)
+fn step(cb:@forbid(blocking)@requires(sched_lock)fn(u32)->u32,x:u32)->u32{
+@provides(ring0)@forbid(io){
+return cb(x);
+}
+}
+"#;
+    let formatted = mantle::fmt::format_source(unformatted).expect("format custom effects failed");
+    assert!(
+        formatted.contains("@effect(blocking, io)"),
+        "got:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("cb: @forbid(blocking) @requires(sched_lock) fn(u32) -> u32"),
+        "got:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("@provides(ring0) @forbid(io) {"),
+        "got:\n{formatted}"
+    );
+    let reformatted = mantle::fmt::format_source(&formatted).expect("reformat failed");
+    assert_eq!(formatted, reformatted, "formatter must be idempotent");
+
+    // 6. LSP hover displays custom effect attributes & reports E0713 diagnostic
+    let mut server = mantle::lsp::LspServer::new(mantle::layout::BoardProfile::riscv64_qemu_virt());
+    let uri = "file:///custom_effects.mantle";
+    let lsp_src = "@forbid(blocking)\n@requires(sched_lock)\nfn enqueue(x: u32) -> u32 {\n    return x + 1;\n}\nfn bad() -> u32 {\n    return enqueue(1);\n}\n";
+    let open = mantle::lsp::JsonVal::Obj(vec![
+        ("jsonrpc".into(), mantle::lsp::JsonVal::Str("2.0".into())),
+        (
+            "method".into(),
+            mantle::lsp::JsonVal::Str("textDocument/didOpen".into()),
+        ),
+        (
+            "params".into(),
+            mantle::lsp::JsonVal::Obj(vec![(
+                "textDocument".into(),
+                mantle::lsp::JsonVal::Obj(vec![
+                    ("uri".into(), mantle::lsp::JsonVal::Str(uri.into())),
+                    ("text".into(), mantle::lsp::JsonVal::Str(lsp_src.into())),
+                ]),
+            )]),
+        ),
+    ]);
+    let (open_msgs, _) = server.handle_message(&open);
+    let open_json: String = open_msgs.iter().map(|m| m.serialize()).collect();
+    assert!(
+        open_json.contains("E0713"),
+        "expected LSP publishDiagnostics to contain E0713, got:\n{open_json}"
+    );
+
+    // Hover on `enqueue` at line 2, char 4
+    let hover_req = mantle::lsp::JsonVal::Obj(vec![
+        ("jsonrpc".into(), mantle::lsp::JsonVal::Str("2.0".into())),
+        ("id".into(), mantle::lsp::JsonVal::Num(1)),
+        (
+            "method".into(),
+            mantle::lsp::JsonVal::Str("textDocument/hover".into()),
+        ),
+        (
+            "params".into(),
+            mantle::lsp::JsonVal::Obj(vec![
+                (
+                    "textDocument".into(),
+                    mantle::lsp::JsonVal::Obj(vec![(
+                        "uri".into(),
+                        mantle::lsp::JsonVal::Str(uri.into()),
+                    )]),
+                ),
+                (
+                    "position".into(),
+                    mantle::lsp::JsonVal::Obj(vec![
+                        ("line".into(), mantle::lsp::JsonVal::Num(2)),
+                        ("character".into(), mantle::lsp::JsonVal::Num(4)),
+                    ]),
+                ),
+            ]),
+        ),
+    ]);
+    let (hres, _) = server.handle_message(&hover_req);
+    let hover_json = hres[0].serialize();
+    assert!(
+        hover_json.contains("@forbid(blocking)") && hover_json.contains("@requires(sched_lock)"),
+        "expected hover to show custom effects, got:\n{hover_json}"
+    );
+}

@@ -35,8 +35,10 @@ Untyped integer literals (`42`, `0x1000_0000`, `0b1010_0101`, `0o755`, `'A'`, `'
 - Literal array indices and sub-slice bounds against `[T; N]` are checked at compile time (`E0502`); dynamic out-of-bounds array/slice indexing and sub-slicing trap via `@llvm.trap()` (single target trap instruction, zero runtime calls). Raw pointer indexing (`ptr[i]`) remains unchecked.
 
 ### Function Pointers (`fn(...) -> R`)
-- First-class effect-typed function pointers: `fn(A, B) -> R`, `@no_fp fn(...)`, `@no_alloc fn(...)`, `@irq_safe fn(...)`, `@stack(N) fn(...)`, and `extern "C" fn(...)`.
-- Sound effect widening: `@irq_safe fn(...)` widens to `@no_fp fn(...)` / `@no_alloc fn(...)` / `fn(...)`; narrowing or invoking an insufficiently-annotated function pointer inside `@irq_safe` / `@no_fp` / `@no_alloc` is rejected (`E0303`).
+- First-class effect-typed function pointers: `fn(A, B) -> R`, `@no_fp fn(...)`, `@no_alloc fn(...)`, `@irq_safe fn(...)`, `@forbid(e1, ...) fn(...)`, `@requires(r1, ...) fn(...)`, `@stack(N) fn(...)`, and `extern "C" fn(...)`.
+- Sound effect subtyping:
+  - Built-in effects (`E0303`): `@irq_safe fn(...)` widens to `@no_fp fn(...)` / `@no_alloc fn(...)` / `fn(...)`.
+  - User-defined effects (`E0714`): `@forbid(...)` is covariant (`@forbid(a, b) fn(...)` widens to `@forbid(a) fn(...)` / `fn(...)`) and `@requires(...)` is contravariant (`fn(...)` widens to `@requires(sched_lock) fn(...)`, while erasing `@requires(...)` is rejected).
 - Supports static vtables and dispatch tables in `.rodata` (`static OPS: Ops = Ops { apply: my_fn };`, `static TABLE: [fn(u32) -> u32; 2] = [f1, f2];`), indirect calls (`cb(x)`, `ops.apply(x)`, `TABLE[i](x)`), and `fn_ptr as usize` casts.
 - By default, Mantle analyzes indirect calls against the closed set of signature- and effect-compatible address-taken functions, keeping `.stack_sizes`, `E0401`, `E0601`, and `E0201` sound with zero annotation tax. Opt-in `@stack(N)` caps are verified post-link against `.stack_sizes`.
 
@@ -472,9 +474,56 @@ fn enter_supervisor(hartid: usize, dtb: usize) -> ! {
 | `@irq_safe` | Implies `@no_fp` + `@no_alloc`; statically forbids calls to non-`@irq_safe` functions. |
 | `@no_alloc` | Statically forbids calling any `@alloc` function directly or transitively (`E0303`). Automatically implied by `@irq` and `@irq_safe`. |
 | `@alloc` | Marks opt-in pool/arena allocation boundaries; cannot combine with `@no_alloc`, `@irq`, or `@irq_safe` (`E0303`). |
+| `@effect(tag, ...)` | Marks a function, method, or `extern fn` as performing user-defined static effect(s) (e.g. `@effect(blocking)`, `@effect(dma_init, io)`). Built-in names (`irq_safe`, `no_fp`, `no_alloc`, `alloc`) are reserved (`E0710`). |
+| `@forbid(tag, ...)` | Statically forbids performing or calling (directly, transitively, or through an unannotated function pointer) any code with `@effect(tag)` (`E0712`). Also usable on `fn(...)` types and scoped blocks (`@forbid(blocking) { ... }`). |
+| `@requires(tag, ...)` | Requires context/capability `tag` at every call site (`E0713`). Callers must propagate `@requires(tag)` or establish it via `@provides(tag)` (or a scoped `@provides(tag) { ... }` block). Also usable on `fn(...)` types; unannotated monomorphized generics infer `@requires(...)` per concrete instantiation. |
+| `@provides(tag, ...)` | Establishes/discharges context `tag` for a function body (e.g. `@entry @provides(ring0)`, lock-guard wrappers `with_sched_lock`) or lexically inside a scoped `@provides(tag) { ... }` block (combinable with `@forbid(...)`, e.g. `@provides(sched_lock) @forbid(blocking) { ... }`). Zero runtime cost. |
 | `@no_mangle` | Preserves unmangled symbol linkage. |
 | `@section(".name")` | Places function in a custom ELF section. |
 | `@allow(<rule>[; k = v, ...])` | Stackable explicit safety opt-out, e.g. `@allow(recursion)` or `@allow(recursion; max_depth = 16)`. |
+
+### User-Defined Static Call-Graph Effects (`@effect`, `@forbid`, `@requires`, `@provides`)
+
+Mantle generalizes its built-in `@no_fp`/`@irq_safe`/`@no_alloc` effects into arbitrary **zero-runtime-cost user-defined static call-graph effects**—useful for enforcing lock-ordering invariants, non-blocking critical sections, and privilege boundaries (e.g., Ring 0 / EL1 / M-mode) without traits, runtime DI, or generated overhead (emits byte-for-byte identical LLVM IR and `.stack_sizes`):
+
+```rust
+@effect(blocking)
+fn sleep_ms(ms: u32) { ... }
+
+@requires(ring0)
+@forbid(blocking)
+fn write_cr3(val: u64) { ... }
+
+@requires(sched_lock)
+@forbid(blocking)
+fn enqueue_task(tid: u32) { ... }
+
+// Auditable lock-guard discharge: establishes `sched_lock` and enforces `@forbid(blocking)`
+@provides(sched_lock)
+@forbid(blocking)
+fn with_sched_lock<R>(cb: @requires(sched_lock) @forbid(blocking) fn() -> R) -> R {
+    let g = SchedGuard::acquire(&SCHED_LOCK);
+    defer g.release();
+    return cb();
+}
+
+@entry
+@provides(ring0)
+fn kmain() -> ! {
+    write_cr3(0x8000_0000);
+    // Scoped lexical discharge + exclusion block (zero runtime instructions)
+    @provides(sched_lock) @forbid(blocking) {
+        enqueue_task(1);
+        // sleep_ms(5); // compile error E0712!
+    }
+    sleep_ms(5); // OK outside `@forbid(blocking)`
+    loop { cpu_wait(); }
+}
+```
+
+- **Stackable & comma-separated:** Write `@forbid(blocking, io)` or stack `@forbid(blocking) @forbid(io)`. Clean unannotated helpers callable from `@forbid(E)` need no redundant annotations unless they directly/transitively perform `E` or make an unconstrained indirect call.
+- **Auditable discharge:** Every context establishment in a codebase is findable via `grep '@provides('` (function-level `@provides(...)` or lexical `@provides(...) { ... }`). Root functions (`@entry`, `@irq`, `@task`, `@test`) cannot declare `@requires(...)` (`E0711`); use `@provides(...)` to establish root contexts.
+- **Generics & function pointers:** Monomorphized generic functions/methods infer `@requires(...)` and propagate `@forbid(...)` per concrete instantiation (e.g. `apply<F>(cb: F)` with `F = @requires(sched_lock) fn()` vs `F = fn()`). Function pointers support `@forbid(...)` (covariant) and `@requires(...)` (contravariant) with sound checking (`E0712`–`E0714`).
 
 ---
 

@@ -612,7 +612,7 @@ fn needs_space(
     prev_text: &str,
     cur: TokenKind,
     cur_text: &str,
-    _next: Option<(TokenKind, &str)>,
+    next: Option<(TokenKind, &str)>,
 ) -> bool {
     // Tightly glued tokens: never insert a space
     if matches!(
@@ -650,9 +650,15 @@ fn needs_space(
         return false;
     }
 
-    // Attributes `@entry`, `@irq(...)`, `@no_alloc fn(...)` vs MMIO binding `@ 0x1000_0000`
+    // Attributes `@entry`, `@irq(...)`, `@no_alloc fn(...)`, `@forbid(...) fn(...)`,
+    // `@provides(...) { ... }` vs MMIO binding `@ 0x1000_0000`
     if prev == TokenKind::At {
-        if matches!(cur_text, "irq_safe" | "no_fp" | "no_alloc" | "stack") {
+        if matches!(cur_text, "irq_safe" | "no_fp" | "no_alloc")
+            || (matches!(
+                cur_text,
+                "stack" | "effect" | "forbid" | "requires" | "provides"
+            ) && matches!(next, Some((TokenKind::LParen, _))))
+        {
             return false;
         }
         return !matches!(prev_prev, None | Some(TokenKind::LBrace | TokenKind::Semi))
