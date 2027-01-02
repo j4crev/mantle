@@ -1394,6 +1394,44 @@ impl<'a> FnBuilder<'a> {
                     .unwrap()
                     .insert(*name, LocalBinding::Local(lid, init_ty));
             }
+            StmtKind::LetDestructure { init, .. } => {
+                let Some(destr) = self.checked.struct_destructures.get(&stmt_id).cloned() else {
+                    return;
+                };
+                let init_ty = self.resolved_expr_ty(*init);
+                let tmp_lid = self.alloc_local(init_ty.clone());
+                let tmp_place = MirPlace {
+                    base: MirPlaceBase::Local(tmp_lid),
+                    projs: Vec::new(),
+                    ty: init_ty,
+                    volatile: false,
+                };
+                self.lower_expr_into_place_with_freshness(tmp_place.clone(), *init, true);
+                for f in &destr.fields {
+                    let Some((bname, _)) = f.binding else {
+                        continue;
+                    };
+                    let mut src_field = tmp_place.clone();
+                    src_field.projs.push(MirProj::Field {
+                        struct_idx: destr.struct_idx,
+                        field_idx: f.field_idx,
+                        field_ty: f.field_ty.clone(),
+                    });
+                    src_field.ty = f.field_ty.clone();
+                    let flid = self.alloc_local(f.field_ty.clone());
+                    let dst_field = MirPlace {
+                        base: MirPlaceBase::Local(flid),
+                        projs: Vec::new(),
+                        ty: f.field_ty.clone(),
+                        volatile: false,
+                    };
+                    self.lower_copy_place_to_place(dst_field, src_field, &f.field_ty);
+                    self.scopes
+                        .last_mut()
+                        .unwrap()
+                        .insert(bname, LocalBinding::Local(flid, f.field_ty.clone()));
+                }
+            }
             StmtKind::Assign { op, value, .. } => {
                 let Some(target) = self.checked.assign_targets.get(&stmt_id).cloned() else {
                     return;
@@ -6135,6 +6173,14 @@ fn find_nrvo_let(
                 }
                 StmtKind::Let { name, init, .. } => {
                     s.all_bindings.push(*name);
+                    scan_expr(ast, checked, *init, s);
+                }
+                StmtKind::LetDestructure { fields, init, .. } => {
+                    for f in fields {
+                        if let Some((bname, _, _)) = f.binding {
+                            s.all_bindings.push(bname);
+                        }
+                    }
                     scan_expr(ast, checked, *init, s);
                 }
                 StmtKind::Assign { target, value, .. } => {

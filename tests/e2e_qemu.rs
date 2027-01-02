@@ -6602,3 +6602,176 @@ fn test_rvalue_self_ref_chains_in_qemu() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_linear_handles_frames_guards_defer_and_try_in_qemu() {
+    let dir = temp_build_dir("linear_handles_qemu");
+    let src_path = dir.join("linear_handles.mantle");
+    let src = r#"
+static LIVE_FRAMES: AtomicUsize = 0;
+static LOCK_STATE: AtomicBool = false;
+static mut SHARED_COUNTER: u64 = 0;
+
+@linear
+@transparent
+pub struct PhysFrame {
+    paddr: usize,
+}
+
+impl PhysFrame {
+    pub fn alloc(paddr: usize) -> Self {
+        let _ = LIVE_FRAMES.add(1, Order::AcqRel);
+        return PhysFrame { paddr: paddr };
+    }
+
+    pub fn paddr(&self) -> usize {
+        return self.paddr;
+    }
+
+    pub fn remap(self, delta: usize) -> Self {
+        let PhysFrame { paddr } = self;
+        return PhysFrame { paddr: paddr + delta };
+    }
+
+    pub fn free(self) -> usize {
+        let PhysFrame { paddr } = self;
+        let _ = LIVE_FRAMES.sub(1, Order::AcqRel);
+        return paddr;
+    }
+}
+
+@linear
+pub struct SpinLockGuard<T> {
+    lock: *const AtomicBool,
+    data: *T,
+}
+
+impl<T> SpinLockGuard<T> {
+    pub fn acquire(lock: *const AtomicBool, data: *T) -> Self {
+        while !lock.cas(false, true, Order::Acquire, Order::Relaxed) {
+            cpu_relax();
+        }
+        return SpinLockGuard { lock: lock, data: data };
+    }
+
+    pub fn read(&self) -> T {
+        return *self.data;
+    }
+
+    pub fn write(&mut self, val: T) {
+        *self.data = val;
+    }
+
+    pub fn unlock(self) {
+        let SpinLockGuard { lock, data: _ } = self;
+        lock.store(false, Order::Release);
+    }
+}
+
+@linear
+struct DmaBuf {
+    frame: PhysFrame,
+    len: usize,
+}
+
+enum Option<T> {
+    None,
+    Some(T),
+}
+
+impl<T> Option<T> {
+    fn is_some(&self) -> bool {
+        return match *self {
+            Option::Some(_) => true,
+            Option::None => false,
+        };
+    }
+}
+
+enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+
+fn try_alloc_frame(ok: bool, addr: usize) -> Result<PhysFrame, u32> {
+    if ok {
+        return Result::Ok(PhysFrame::alloc(addr));
+    }
+    return Result::Err(42);
+}
+
+fn update_under_guard(should_fail: bool, delta: u64) -> Result<u64, u32> {
+    let mut guard = SpinLockGuard::acquire(&LOCK_STATE, &mut SHARED_COUNTER);
+    defer guard.unlock();
+    let frame = try_alloc_frame(!should_fail, 0x8000_1000)?;
+    defer {
+        let _ = frame.free();
+    }
+    let cur = guard.read();
+    guard.write(cur + delta + (frame.paddr() as u64 & 0xfff));
+    return Result::Ok(guard.read());
+}
+
+@test
+fn test_linear_handles_zero_leak_execution() {
+    assert_eq(LIVE_FRAMES.load(Order::Acquire), 0);
+    assert(!LOCK_STATE.load(Order::Acquire));
+
+    // 1. Success path: acquires guard + frame, mutates via `&mut self` after `defer`, releases both.
+    let r1 = update_under_guard(false, 10);
+    let v1: u64 = match r1 {
+        Result::Ok(v) => v,
+        Result::Err(_) => 0,
+    };
+    assert_eq(v1, 10);
+    assert_eq(LIVE_FRAMES.load(Order::Acquire), 0);
+    assert(!LOCK_STATE.load(Order::Acquire));
+
+    // 2. Error path via `?`: guard MUST be unlocked by `defer`, zero frames leaked.
+    let r2 = update_under_guard(true, 99);
+    let err_code: u32 = match r2 {
+        Result::Ok(_) => 0,
+        Result::Err(e) => e,
+    };
+    assert_eq(err_code, 42);
+    assert_eq(LIVE_FRAMES.load(Order::Acquire), 0);
+    assert(!LOCK_STATE.load(Order::Acquire));
+
+    // 3. Nested linear struct, `Option<PhysFrame>`, loop re-init, and `loop` break consumption.
+    let mut buf = DmaBuf {
+        frame: PhysFrame::alloc(0x1000),
+        len: 512,
+    };
+    buf.len = 1024;
+    let DmaBuf { frame: mut f, len } = buf;
+    assert_eq(len, 1024);
+    let mut i: usize = 0;
+    while i < 3 {
+        f = f.remap(0x1000);
+        i += 1;
+    }
+    let opt: Option<PhysFrame> = Option::Some(f);
+    assert(opt.is_some());
+    let freed_addr: usize = match opt {
+        Option::Some(fr) => fr.free(),
+        Option::None => 0,
+    };
+    assert_eq(freed_addr, 0x4000);
+    assert_eq(LIVE_FRAMES.load(Order::Acquire), 0);
+}
+"#;
+    fs::write(&src_path, src).unwrap();
+
+    let opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("test_build"),
+        ..CompileOptions::default()
+    };
+    let report =
+        mantle::driver::test_file(&src_path, &opts).expect("QEMU test failed for @linear handles");
+    assert_eq!(report.passed, 1, "stdout:\n{}", report.raw_stdout);
+    assert_eq!(report.failed, 0, "stdout:\n{}", report.raw_stdout);
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -139,6 +139,14 @@ struct Header { kind: u8, len: u16 }
 @transparent
 struct PhysAddr { raw: usize }
 
+@linear
+@transparent
+pub struct PhysFrame { paddr: usize } // move-only must-consume-once handle (zero drop glue; E0701-E0707)
+impl PhysFrame {
+    pub fn paddr(&self) -> usize { return self.paddr; }
+    pub fn free(self) { let PhysFrame { paddr: _ } = self; } // destructuring respects `pub` (E0085)
+}
+
 enum Mode: u8 { Off, Active = 3 }
 pub enum ErrorCode: i32 { Ok = 0, InvalidOp = -1, InvalidArg = -2 } // signed negative discriminants on signed backing types
 pub const OP_NOP: u16 = 0x0000;
@@ -220,5 +228,6 @@ Avoid these frequent first-try errors:
 - **Hardware FP (`E0304`) & 32-bit 64-bit div (`E0608`):** `f32`/`f64` require a hardware-FPU board (`riscv64-qemu-virt-fp`, `aarch64-qemu-virt`, or `arm-cortex-m4f` for `f32` only) and are forbidden inside `@no_fp`/`@irq`/`@irq_safe` (`E0304`). On 32-bit targets, `u64`/`i64` `/` and `%` are rejected (`E0608`) to avoid hidden `__aeabi_uldivmod` libcalls.
 - **Warnings (`W0001`/`W0002`/`W0003`):** Prefix intentionally unused local variables with `_` to silence `W0001`; avoid `|=`/`&=` on `w1c` MMIO registers (`W0002`)—assign a bitmask with `=` or write the specific bitfield; `W0003` flags `extern symbol` names that aren't in Mantle's auto-generated `link.ld` (pass `--linker-script` or `--link-obj` if defined externally).
 - **Encapsulated `static` constructors (`const fn`):** Cross-module `pub` privacy (`E0085`) prevents constructing a struct with private fields via struct literal outside its defining module. Expose `pub const fn new(...) -> Self` (like `SpinLock::new`, `Ring::new`, `RamDisk::zeroed`) so callers can initialize `static` / `static mut` directly at compile time with zero runtime startup code.
+- **Move-only `@linear` handles (`E0701`–`E0707`):** Annotate resource handles (`PhysFrame`, `SpinLockGuard<T>`, `DmaBuf`, `CapToken`) with `@linear` on `struct`/`enum` declarations (combinable with `@transparent` and generics; `Option<T>`/`Result<T, E>` inherit linearity automatically). Values are move-only and must be consumed exactly once on every exit path (`return`, `?`, `break`, `continue`, block exit) via by-value call/method, `return`, `defer g.unlock();` (allows `&g`/`&mut g` borrows until LIFO exit), `match`, or `let Struct { ... } = val;` destructuring (respecting `pub` field privacy `E0085`). Linear types are forbidden in `static`, `extern "C"` FFI, `MaybeUninit`, `[T; N]`, `as`, `==`/`!=`, and `asm` (`E0702`).
 - **Zero-bloat `core/` package:** Add `core = { path = "../core" }` under `[dependencies]` to reuse auditable `Option<T>`, `Result<T, E>`, `Ring<T, N>`, `Slab<T, N>` (`@alloc`), `Arena` (`@alloc`), `SpinLock<T>` / `IrqSpinLock<T>`, `PhysAddr` / `VirtAddr` / `UserPtr<T>`, `BufWriter<N>`, and `VirtioMmio` / `VirtQueue<N>` building blocks (`mantle test core`). See `examples/virtio_unikernel/`, `examples/virtio_net/`, and `examples/bootloader/` for full multi-file references.
 - **Debugging, testing & formatting:** Run `mantle size <target> [--json]` for Flash/RAM section totals and a call-graph `.stack_sizes` tree (or CI JSON), `mantle disasm <target>` for annotated disassembly, `mantle test <target> [--filter <substr>]` to run `@test` and `@test(should_trap)` functions headlessly in QEMU, `mantle fmt [--check] <paths...>` to format `.mantle` source files, `mantle lsp` for editor diagnostics/completion/hover/go-to-def/symbols/references/inlay-hints (auto-detects `mantle.toml`), `mantle build -g <target>` for DWARF debug info, `mantle run --gdb <target>` to pause QEMU for GDB on `tcp::1234`, and `mantle build <target> --emit-ll --emit-ld` to inspect LLVM IR and `link.ld`.

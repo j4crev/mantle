@@ -1790,15 +1790,32 @@ fn infer_ident_ty(doc: &AnalyzedDoc, ident: &str) -> Option<Ty> {
             }
         }
     }
-    // Scan local `let` statements
-    for stmt in &doc.ast.stmts {
-        if let StmtKind::Let { name, init, .. } = &stmt.kind
-            && doc.interner.resolve(*name) == ident
-        {
-            let t = &doc.checked.expr_types[init.0 as usize];
-            if *t != Ty::Error {
-                return Some(t.clone());
+    // Scan local `let` and destructuring statements
+    for (idx, stmt) in doc.ast.stmts.iter().enumerate() {
+        match &stmt.kind {
+            StmtKind::Let { name, init, .. } if doc.interner.resolve(*name) == ident => {
+                let t = &doc.checked.expr_types[init.0 as usize];
+                if *t != Ty::Error {
+                    return Some(t.clone());
+                }
             }
+            StmtKind::LetDestructure { .. } => {
+                if let Some(destr) = doc
+                    .checked
+                    .struct_destructures
+                    .get(&crate::ast::StmtId(idx as u32))
+                {
+                    for f in &destr.fields {
+                        if let Some((bname, _)) = f.binding
+                            && doc.interner.resolve(bname) == ident
+                            && f.field_ty != Ty::Error
+                        {
+                            return Some(f.field_ty.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
     None
@@ -2426,6 +2443,10 @@ fn lookup_hover_markdown(
     for item in &doc.ast.items[..doc.checked.orig_item_count] {
         match item {
             Item::Struct(s) if doc.interner.resolve(s.name) == ident => {
+                let ast_linear = s
+                    .attrs
+                    .iter()
+                    .any(|a| matches!(a.kind, crate::ast::AttrKind::Linear));
                 if let Some(st) = doc
                     .checked
                     .structs
@@ -2433,6 +2454,9 @@ fn lookup_hover_markdown(
                     .find(|st| doc.interner.resolve(st.name) == ident)
                 {
                     let mut attrs_prefix = String::new();
+                    if st.linear || ast_linear {
+                        attrs_prefix.push_str("@linear\n");
+                    }
                     if st.packed {
                         attrs_prefix.push_str("@packed\n");
                     }
@@ -2467,19 +2491,45 @@ fn lookup_hover_markdown(
                         }
                         return Some(body);
                     }
+                    let note = if st.linear || ast_linear {
+                        "\nLinear move-only handle: must be consumed exactly once on every exit path."
+                    } else {
+                        ""
+                    };
                     return Some(format!(
-                        "```mantle\n{attrs_prefix}struct {ident} {{ /* {} fields */ }}\n```",
+                        "```mantle\n{attrs_prefix}struct {ident} {{ /* {} fields */ }}\n```{note}",
                         s.fields.len()
                     ));
                 }
+                let lin_prefix = if ast_linear { "@linear\n" } else { "" };
+                let note = if ast_linear {
+                    "\nLinear move-only handle: must be consumed exactly once on every exit path."
+                } else {
+                    ""
+                };
                 return Some(format!(
-                    "```mantle\nstruct {ident} {{ /* {} fields */ }}\n```",
+                    "```mantle\n{lin_prefix}struct {ident} {{ /* {} fields */ }}\n```{note}",
                     s.fields.len()
                 ));
             }
             Item::Enum(e) if doc.interner.resolve(e.name) == ident => {
+                let is_linear = e
+                    .attrs
+                    .iter()
+                    .any(|a| matches!(a.kind, crate::ast::AttrKind::Linear))
+                    || doc
+                        .checked
+                        .enums
+                        .iter()
+                        .any(|en| doc.interner.resolve(en.name) == ident && en.linear);
+                let lin_prefix = if is_linear { "@linear\n" } else { "" };
+                let note = if is_linear {
+                    "\nLinear move-only enum: must be consumed exactly once on every exit path."
+                } else {
+                    ""
+                };
                 return Some(format!(
-                    "```mantle\nenum {ident} {{ /* {} variants */ }}\n```",
+                    "```mantle\n{lin_prefix}enum {ident} {{ /* {} variants */ }}\n```{note}",
                     e.variants.len()
                 ));
             }
