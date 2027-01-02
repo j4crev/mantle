@@ -8950,6 +8950,120 @@ extra_objects = []
     .unwrap();
     assert!(load_manifest(&pkg.join("mantle.toml")).is_err());
 
+    // 6. LSP keeps base `[target]` board for `main.mantle` when `[test]` omits `entry`
+    //    (arm-cortex-m4 is 32-bit so `@entry fn boot(a: u64)` triggers E0302, whereas x86_64-pvh would allow it)
+    std::fs::write(
+        pkg.join("mantle.toml"),
+        r#"[package]
+name = "ptr32-pkg"
+entry = "main.mantle"
+
+[target]
+board = "arm-cortex-m4"
+
+[test]
+board = "x86_64-pvh"
+"#,
+    )
+    .unwrap();
+    let ptr32_src = "@entry\nfn boot(a: u64) -> ! {\n    let _ = a;\n    loop {}\n}\n";
+    std::fs::write(pkg.join("main.mantle"), ptr32_src).unwrap();
+    let mut lsp_32 = mantle::lsp::LspServer::new(BoardProfile::riscv64_qemu_virt());
+    let main_uri = format!("file://{}", pkg.join("main.mantle").display());
+    let open_main = mantle::lsp::JsonVal::Obj(vec![
+        ("jsonrpc".into(), mantle::lsp::JsonVal::Str("2.0".into())),
+        (
+            "method".into(),
+            mantle::lsp::JsonVal::Str("textDocument/didOpen".into()),
+        ),
+        (
+            "params".into(),
+            mantle::lsp::JsonVal::Obj(vec![(
+                "textDocument".into(),
+                mantle::lsp::JsonVal::Obj(vec![
+                    ("uri".into(), mantle::lsp::JsonVal::Str(main_uri)),
+                    ("text".into(), mantle::lsp::JsonVal::Str(ptr32_src.into())),
+                ]),
+            )]),
+        ),
+    ]);
+    let (msgs_32, _) = lsp_32.handle_message(&open_main);
+    let json_32: String = msgs_32.iter().map(|msg| msg.serialize()).collect();
+    assert!(
+        json_32.contains("E0302"),
+        "LSP must use base arm-cortex-m4 (32-bit) board for main.mantle when [test].entry is omitted, got:\n{json_32}"
+    );
+
+    // 7. Broken `[test.dependencies]` must not break `load_manifest` or LSP for `main.mantle`,
+    //    duplicate base+test deps reuse base resolution, and `try_to_test_compile_options()` surfaces the error.
+    std::fs::write(
+        pkg.join("main.mantle"),
+        "import types from \"abi/types.mantle\";\n@entry\nfn kmain() -> ! {\n    let _ = types.MAGIC;\n    loop { cpu_wait(); }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("mantle.toml"),
+        r#"[package]
+name = "resilient-pkg"
+entry = "main.mantle"
+
+[target]
+board = "riscv64-qemu-virt"
+
+[dependencies]
+abi = { path = "../../abi" }
+
+[test]
+board = "x86_64-pvh"
+
+[test.dependencies]
+abi = { path = "../../abi" }
+missing = { path = "../../does_not_exist" }
+"#,
+    )
+    .unwrap();
+    let m_res = load_manifest(&pkg.join("mantle.toml"))
+        .expect("broken [test.dependencies] must not fail load_manifest");
+    assert!(m_res.package_roots.contains_key("abi"));
+    let test_err = m_res
+        .try_to_test_compile_options()
+        .expect_err("try_to_test_compile_options must report missing [test.dependencies]");
+    assert!(
+        test_err.contains("missing"),
+        "unexpected test dep error: {test_err}"
+    );
+    let mut lsp_res = mantle::lsp::LspServer::new(BoardProfile::arm_cortex_m4());
+    let main_src_res = std::fs::read_to_string(pkg.join("main.mantle")).unwrap();
+    let open_res = mantle::lsp::JsonVal::Obj(vec![
+        ("jsonrpc".into(), mantle::lsp::JsonVal::Str("2.0".into())),
+        (
+            "method".into(),
+            mantle::lsp::JsonVal::Str("textDocument/didOpen".into()),
+        ),
+        (
+            "params".into(),
+            mantle::lsp::JsonVal::Obj(vec![(
+                "textDocument".into(),
+                mantle::lsp::JsonVal::Obj(vec![
+                    (
+                        "uri".into(),
+                        mantle::lsp::JsonVal::Str(format!(
+                            "file://{}",
+                            pkg.join("main.mantle").display()
+                        )),
+                    ),
+                    ("text".into(), mantle::lsp::JsonVal::Str(main_src_res)),
+                ]),
+            )]),
+        ),
+    ]);
+    let (res_msgs, _) = lsp_res.handle_message(&open_res);
+    let res_json: String = res_msgs.iter().map(|msg| msg.serialize()).collect();
+    assert!(
+        res_json.contains("\"diagnostics\":[]"),
+        "LSP must still resolve main.mantle cleanly when [test.dependencies] is broken:\n{res_json}"
+    );
+
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -9063,6 +9177,107 @@ exclude = [
     )
     .unwrap();
     assert!(load_workspace(&tmp.join("bad4.toml")).is_err());
+
+    // Security & normalization: reject absolute paths, leading `/`/`\\`, `/*`, and `..` traversal
+    for bad_pat in [
+        "/abs/pkg",
+        "/",
+        "/*",
+        "\\abs\\pkg",
+        "../outside",
+        "user/../abi",
+        "user/../*",
+        "",
+    ] {
+        let p = tmp.join("bad_path.toml");
+        let escaped = bad_pat.replace('\\', "\\\\");
+        std::fs::write(&p, format!("[workspace]\nmembers = [\"{escaped}\"]\n")).unwrap();
+        assert!(
+            load_workspace(&p).is_err(),
+            "expected workspace member pattern '{bad_pat}' to be rejected"
+        );
+    }
+
+    // Collapsing redundant `/` and `.` segments normalizes cleanly
+    let norm_ws_path = tmp.join("norm_ws.toml");
+    std::fs::write(
+        &norm_ws_path,
+        "[workspace]\nmembers = [\".//abi\", \"user//netd/\"]\n",
+    )
+    .unwrap();
+    let norm_ws = load_workspace(&norm_ws_path).expect("normalized relative paths");
+    let norm_rels: Vec<&str> = norm_ws
+        .members
+        .iter()
+        .map(|m| m.rel_path.as_str())
+        .collect();
+    assert_eq!(norm_rels, vec!["abi", "user/netd"]);
+
+    // TOML parser strictness: unclosed quotes, missing comma across lines, empty array elements, unescaped interior quote
+    for (label, content) in [
+        (
+            "unclosed quote at EOL",
+            "[workspace]\nmembers = [\n  \"abi\n]\n",
+        ),
+        (
+            "missing comma in multiline array",
+            "[workspace]\nmembers = [\n  \"abi\"\n  \"kernel\"\n]\n",
+        ),
+        (
+            "empty middle array element",
+            "[workspace]\nmembers = [\"abi\", , \"kernel\"]\n",
+        ),
+        (
+            "leading comma in array",
+            "[workspace]\nmembers = [, \"abi\"]\n",
+        ),
+        (
+            "double trailing comma in array",
+            "[workspace]\nmembers = [\"abi\", ,]\n",
+        ),
+        ("lone comma in array", "[workspace]\nmembers = [,]\n"),
+        ("unescaped interior quote", "[package]\nname = \"a\"b\"\n"),
+    ] {
+        let p = tmp.join("bad_toml.toml");
+        std::fs::write(&p, content).unwrap();
+        let res = if content.contains("[workspace]") {
+            load_workspace(&p).map(|_| ())
+        } else {
+            load_manifest(&p).map(|_| ())
+        };
+        assert!(res.is_err(), "expected TOML error for case: {label}");
+    }
+
+    // JSON control-character escaping in `format_workspace_size_json`
+    let dummy_audit = mantle::stack_audit::ElfAuditReport {
+        entry_addr: 0x8000_0000,
+        text_bytes: 16,
+        rodata_bytes: 0,
+        data_bytes: 0,
+        bss_bytes: 0,
+        sections: Vec::new(),
+        frame_sizes: std::collections::HashMap::new(),
+        call_graph: std::collections::HashMap::new(),
+        stack: mantle::stack_audit::StackUsage::Bounded {
+            max_bytes: 0,
+            main_bytes: 0,
+            budget_bytes: 65536,
+            chain: Vec::new(),
+            irq_layers: Vec::new(),
+        },
+        task_stacks: Vec::new(),
+    };
+    let board = BoardProfile::riscv64_qemu_virt();
+    let ws_json = mantle::stack_audit::format_workspace_size_json(&[(
+        "ctrl\x07\x1bname",
+        "pkg/a",
+        &board,
+        &dummy_audit,
+    )]);
+    assert!(
+        ws_json.contains("ctrl\\u0007\\u001bname"),
+        "expected control chars escaped as \\uXXXX, got:\n{ws_json}"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

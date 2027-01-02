@@ -24,6 +24,9 @@ pub struct TestProfile {
     pub extra_objects: Vec<PathBuf>,
     pub dependencies: BTreeMap<String, DependencySpec>,
     pub package_roots: HashMap<String, PathBuf>,
+    /// Deferred resolution error from `[test.dependencies]` so non-test commands and LSP
+    /// remain unaffected while `mantle test` reports the error.
+    pub deps_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -604,9 +607,9 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
         });
     }
 
-    let (package_roots, test_package_roots) =
+    let (package_roots, test_package_roots, test_deps_error) =
         if dependencies.is_empty() && test_dependencies.is_empty() {
-            (HashMap::new(), HashMap::new())
+            (HashMap::new(), HashMap::new(), None)
         } else {
             resolve_all_dependencies(&root_dir, &dependencies, &test_dependencies)?
         };
@@ -698,6 +701,7 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
             extra_objects: test_extra_objects,
             dependencies: merged_test_deps,
             package_roots: test_package_roots,
+            deps_error: test_deps_error,
         })
     } else {
         None
@@ -743,6 +747,16 @@ impl ProjectManifest {
             .as_ref()
             .map(|t| t.entry.as_path())
             .unwrap_or(self.entry.as_path())
+    }
+
+    /// Like `to_test_compile_options`, but returns any deferred `[test.dependencies]` resolution error.
+    pub fn try_to_test_compile_options(&self) -> Result<CompileOptions, String> {
+        if let Some(ref test) = self.test
+            && let Some(ref err) = test.deps_error
+        {
+            return Err(err.clone());
+        }
+        Ok(self.to_test_compile_options())
     }
 
     /// Returns `CompileOptions` for `mantle test`, applying `[test]` overrides (if present)
@@ -1028,13 +1042,70 @@ pub fn clean_workspace(
 }
 
 fn normalize_rel_path(p: &str) -> String {
-    let s = p.replace('\\', "/");
-    let s = s.trim_start_matches("./");
-    let s = s.trim_end_matches('/');
-    if s.is_empty() {
+    let slashed = p.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in slashed.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
         ".".to_owned()
     } else {
-        s.to_owned()
+        parts.join("/")
+    }
+}
+
+fn validate_workspace_pattern(pattern: &str, manifest_path: &Path) -> Result<String, String> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "{}: workspace member pattern cannot be empty",
+            manifest_path.display()
+        ));
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') || Path::new(trimmed).is_absolute() {
+        return Err(format!(
+            "{}: workspace member pattern '{pattern}' must be a relative path inside the workspace",
+            manifest_path.display()
+        ));
+    }
+    let slashed = trimmed.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in slashed.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(format!(
+                "{}: workspace member pattern '{pattern}' cannot contain '..' path traversal",
+                manifest_path.display()
+            ));
+        }
+        parts.push(seg);
+    }
+    for comp in Path::new(&slashed).components() {
+        match comp {
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return Err(format!(
+                    "{}: workspace member pattern '{pattern}' must be a relative path inside the workspace",
+                    manifest_path.display()
+                ));
+            }
+            std::path::Component::ParentDir => {
+                return Err(format!(
+                    "{}: workspace member pattern '{pattern}' cannot contain '..' path traversal",
+                    manifest_path.display()
+                ));
+            }
+            _ => {}
+        }
+    }
+    if parts.is_empty() {
+        Ok(".".to_owned())
+    } else {
+        Ok(parts.join("/"))
     }
 }
 
@@ -1044,7 +1115,7 @@ fn expand_workspace_pattern(
     manifest_path: &Path,
     allow_empty: bool,
 ) -> Result<Vec<(PathBuf, String)>, String> {
-    let norm = normalize_rel_path(pattern);
+    let norm = validate_workspace_pattern(pattern, manifest_path)?;
     if norm == "*" || norm.ends_with("/*") {
         let prefix = if norm == "*" {
             ""
@@ -1287,7 +1358,7 @@ fn resolve_all_dependencies(
     root_dir: &Path,
     base_deps: &BTreeMap<String, DependencySpec>,
     test_deps: &BTreeMap<String, DependencySpec>,
-) -> Result<(PackageRootsMap, PackageRootsMap), String> {
+) -> Result<(PackageRootsMap, PackageRootsMap, Option<String>), String> {
     let mut base_roots = HashMap::new();
     let mut lock_entries: Vec<(String, String)> = Vec::new();
 
@@ -1298,28 +1369,40 @@ fn resolve_all_dependencies(
     }
 
     let mut test_roots = base_roots.clone();
+    let mut test_deps_error: Option<String> = None;
     for (name, spec) in test_deps {
-        let (canon, entry) = resolve_single_dependency(root_dir, name, spec)?;
-        test_roots.insert(name.clone(), canon);
-        if base_deps.get(name) != Some(spec) {
-            lock_entries.push((name.clone(), entry));
+        if base_deps.get(name) == Some(spec) {
+            continue;
+        }
+        match resolve_single_dependency(root_dir, name, spec) {
+            Ok((canon, entry)) => {
+                test_roots.insert(name.clone(), canon);
+                lock_entries.push((name.clone(), entry));
+            }
+            Err(err) => {
+                if test_deps_error.is_none() {
+                    test_deps_error = Some(err);
+                }
+            }
         }
     }
 
-    lock_entries.sort();
-    lock_entries.dedup();
-    let mut lock_body =
-        String::from("# Auto-generated by Mantle — deterministic dependency lockfile\n");
-    for (_, entry) in lock_entries {
-        lock_body.push_str(&entry);
-    }
+    if !lock_entries.is_empty() {
+        lock_entries.sort();
+        lock_entries.dedup();
+        let mut lock_body =
+            String::from("# Auto-generated by Mantle — deterministic dependency lockfile\n");
+        for (_, entry) in lock_entries {
+            lock_body.push_str(&entry);
+        }
 
-    let lock_path = root_dir.join("mantle.lock");
-    let existing = fs::read_to_string(&lock_path).ok();
-    if existing.as_deref() != Some(lock_body.as_str()) {
-        let _ = fs::write(&lock_path, lock_body);
+        let lock_path = root_dir.join("mantle.lock");
+        let existing = fs::read_to_string(&lock_path).ok();
+        if existing.as_deref() != Some(lock_body.as_str()) {
+            let _ = fs::write(&lock_path, lock_body);
+        }
     }
-    Ok((base_roots, test_roots))
+    Ok((base_roots, test_roots, test_deps_error))
 }
 
 fn validate_dep_name(name: &str, path: &Path, line_no: usize) -> Result<(), String> {
@@ -1720,6 +1803,8 @@ fn parse_logical_lines(raw: &str, manifest_path: &Path) -> Result<Vec<(usize, St
     let mut start_line = 0usize;
     let mut bracket_depth = 0usize;
     let mut brace_depth = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
 
     for (idx, raw_line) in raw.lines().enumerate() {
         let line_no = idx + 1;
@@ -1734,8 +1819,6 @@ fn parse_logical_lines(raw: &str, manifest_path: &Path) -> Result<Vec<(usize, St
             buf.push(' ');
             buf.push_str(stripped);
         }
-        let mut in_quotes = false;
-        let mut escaped = false;
         for b in stripped.bytes() {
             if in_quotes {
                 if escaped {
@@ -1773,6 +1856,13 @@ fn parse_logical_lines(raw: &str, manifest_path: &Path) -> Result<Vec<(usize, St
                 }
                 _ => {}
             }
+        }
+        if in_quotes {
+            return Err(format!(
+                "{}:{}: unterminated string literal",
+                manifest_path.display(),
+                line_no
+            ));
         }
         if bracket_depth == 0 && brace_depth == 0 {
             out.push((start_line, std::mem::take(&mut buf)));
@@ -1857,11 +1947,51 @@ fn strip_comment(line: &str) -> &str {
 }
 
 fn parse_toml_string(val: &str, path: &Path, line_no: usize) -> Result<String, String> {
-    let inner = val
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .ok_or_else(|| format!("{}:{}: expected quoted string", path.display(), line_no))?;
-    Ok(inner.to_owned())
+    let bytes = val.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'"' || bytes[bytes.len() - 1] != b'"' {
+        return Err(format!(
+            "{}:{}: expected quoted string",
+            path.display(),
+            line_no
+        ));
+    }
+    let inner = &val[1..val.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                return Err(format!(
+                    "{}:{}: unexpected unescaped '\"' in string (missing comma?)",
+                    path.display(),
+                    line_no
+                ));
+            }
+            '\\' => match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(other) => {
+                    return Err(format!(
+                        "{}:{}: unsupported escape sequence '\\{other}' in string",
+                        path.display(),
+                        line_no
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "{}:{}: unterminated escape sequence in string",
+                        path.display(),
+                        line_no
+                    ));
+                }
+            },
+            other => out.push(other),
+        }
+    }
+    Ok(out)
 }
 
 fn parse_toml_string_array(val: &str, path: &Path, line_no: usize) -> Result<Vec<String>, String> {
@@ -1875,6 +2005,9 @@ fn parse_toml_string_array(val: &str, path: &Path, line_no: usize) -> Result<Vec
                 line_no
             )
         })?;
+    if inner.trim().is_empty() {
+        return Ok(Vec::new());
+    }
     let mut parts = Vec::new();
     let mut start = 0usize;
     let mut in_quotes = false;
@@ -1899,12 +2032,27 @@ fn parse_toml_string_array(val: &str, path: &Path, line_no: usize) -> Result<Vec
             _ => {}
         }
     }
+    if in_quotes {
+        return Err(format!(
+            "{}:{}: unterminated string literal in array",
+            path.display(),
+            line_no
+        ));
+    }
     parts.push(&inner[start..]);
+    let last_idx = parts.len() - 1;
     let mut out = Vec::new();
-    for part in parts {
+    for (idx, part) in parts.into_iter().enumerate() {
         let p = part.trim();
         if p.is_empty() {
-            continue;
+            if idx == last_idx && idx > 0 {
+                continue;
+            }
+            return Err(format!(
+                "{}:{}: unexpected empty element in string array",
+                path.display(),
+                line_no
+            ));
         }
         out.push(parse_toml_string(p, path, line_no)?);
     }

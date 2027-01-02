@@ -1088,22 +1088,27 @@ pub fn format_size_report(board: &BoardProfile, audit: &ElfAuditReport) -> Strin
     out
 }
 
+fn escape_json_str(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(o, "\\u{:04x}", c as u32);
+            }
+            other => o.push(other),
+        }
+    }
+    o
+}
+
 /// Formats `mantle size --json` output for CI footprint and stack-budget tracking.
 pub fn format_size_json(board: &BoardProfile, audit: &ElfAuditReport) -> String {
-    fn esc(s: &str) -> String {
-        let mut o = String::with_capacity(s.len());
-        for c in s.chars() {
-            match c {
-                '"' => o.push_str("\\\""),
-                '\\' => o.push_str("\\\\"),
-                '\n' => o.push_str("\\n"),
-                '\r' => o.push_str("\\r"),
-                '\t' => o.push_str("\\t"),
-                other => o.push(other),
-            }
-        }
-        o
-    }
+    let esc = escape_json_str;
 
     let is_extra_region_sec = |sec: &ElfSectionInfo| -> bool {
         board.extra_regions.iter().any(|r| {
@@ -1322,21 +1327,6 @@ pub fn format_size_json(board: &BoardProfile, audit: &ElfAuditReport) -> String 
 pub fn format_workspace_size_json(
     members: &[(&str, &str, &BoardProfile, &ElfAuditReport)],
 ) -> String {
-    fn esc(s: &str) -> String {
-        let mut o = String::with_capacity(s.len());
-        for c in s.chars() {
-            match c {
-                '"' => o.push_str("\\\""),
-                '\\' => o.push_str("\\\\"),
-                '\n' => o.push_str("\\n"),
-                '\r' => o.push_str("\\r"),
-                '\t' => o.push_str("\\t"),
-                other => o.push(other),
-            }
-        }
-        o
-    }
-
     let mut out = String::new();
     writeln!(out, "{{").unwrap();
     writeln!(out, "  \"members\": [").unwrap();
@@ -1344,8 +1334,8 @@ pub fn format_workspace_size_json(
         let inner = format_size_json(board, audit);
         let comma = if idx + 1 < members.len() { "," } else { "" };
         writeln!(out, "    {{").unwrap();
-        writeln!(out, "      \"name\": \"{}\",", esc(name)).unwrap();
-        writeln!(out, "      \"path\": \"{}\",", esc(rel_path)).unwrap();
+        writeln!(out, "      \"name\": \"{}\",", escape_json_str(name)).unwrap();
+        writeln!(out, "      \"path\": \"{}\",", escape_json_str(rel_path)).unwrap();
         let trimmed = inner.trim_end();
         let mut lines = trimmed.lines();
         if let Some(first) = lines.next() {

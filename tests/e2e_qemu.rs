@@ -7194,6 +7194,96 @@ testkit = { path = "../../testkit" }
     assert!(lock.contains("source = \"path:../../testkit\""));
     assert!(!lock.contains(dir.to_str().unwrap()));
 
+    // 7. CLI `--board` swap clears inherited `linker_script` and `extra_objects` even without `[test]`
+    let cli_swap_dir = dir.join("cli_swap");
+    fs::create_dir_all(&cli_swap_dir).unwrap();
+    fs::write(
+        cli_swap_dir.join("main.mantle"),
+        "@test\nfn test_cli_swap() { assert_eq(3 + 4, 7); }\n@entry\nfn kmain() -> ! { loop { cpu_wait(); } }\n",
+    )
+    .unwrap();
+    fs::write(
+        cli_swap_dir.join("mantle.toml"),
+        r#"[package]
+name = "cli-swap"
+entry = "main.mantle"
+
+[target]
+board = "x86_64-freestanding"
+
+[memory]
+linker_script = "../user/link.ld"
+
+[build]
+extra_objects = ["nonexistent_x86_only.o"]
+"#,
+    )
+    .unwrap();
+    let swap_out = Command::new(bin)
+        .args([
+            "test",
+            cli_swap_dir.to_str().unwrap(),
+            "--board",
+            "riscv64-qemu-virt",
+        ])
+        .output()
+        .expect("run mantle test --board swap");
+    assert!(
+        swap_out.status.success(),
+        "CLI --board swap should clear inherited linker_script/extra_objects:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&swap_out.stdout),
+        String::from_utf8_lossy(&swap_out.stderr)
+    );
+
+    // 8. Broken `[test.dependencies]` does not break `check`/`build`, but fails `mantle test`
+    let broken_td_dir = dir.join("broken_test_dep");
+    fs::create_dir_all(&broken_td_dir).unwrap();
+    fs::write(
+        broken_td_dir.join("main.mantle"),
+        "@entry\nfn kmain() -> ! { loop { cpu_wait(); } }\n",
+    )
+    .unwrap();
+    fs::write(
+        broken_td_dir.join("mantle.toml"),
+        r#"[package]
+name = "broken-td"
+entry = "main.mantle"
+
+[target]
+board = "riscv64-qemu-virt"
+
+[test.dependencies]
+missing_dep = { path = "../does_not_exist" }
+"#,
+    )
+    .unwrap();
+    let btd_str = broken_td_dir.to_str().unwrap();
+    assert!(
+        Command::new(bin)
+            .args(["check", btd_str])
+            .output()
+            .unwrap()
+            .status
+            .success(),
+        "mantle check must ignore broken [test.dependencies]"
+    );
+    assert!(
+        Command::new(bin)
+            .args(["build", btd_str])
+            .output()
+            .unwrap()
+            .status
+            .success(),
+        "mantle build must ignore broken [test.dependencies]"
+    );
+    let btd_test = Command::new(bin).args(["test", btd_str]).output().unwrap();
+    assert_eq!(btd_test.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&btd_test.stderr).contains("missing_dep"),
+        "expected missing_dep error on stderr, got:\n{}",
+        String::from_utf8_lossy(&btd_test.stderr)
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -7380,6 +7470,35 @@ members = [
         .output()
         .expect("workspace test unmatched filter");
     assert_eq!(miss_out.status.code(), Some(1));
+
+    // Reject `-o` with multi-member `test --host` (prevents shared binary race)
+    let race_out = Command::new(bin)
+        .args([
+            "test",
+            "--host",
+            ws_str,
+            "-o",
+            dir.join("shared_host_bin").to_str().unwrap(),
+        ])
+        .output()
+        .expect("workspace test --host -o");
+    assert_eq!(race_out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&race_out.stderr).contains("'-o' cannot be used"),
+        "unexpected stderr:\n{}",
+        String::from_utf8_lossy(&race_out.stderr)
+    );
+
+    // Workspace `size --emit-ll` serializes output cleanly even with `-j 2`
+    let size_ll_out = Command::new(bin)
+        .args(["size", ws_str, "--emit-ll", "-j", "2"])
+        .output()
+        .expect("workspace size --emit-ll");
+    assert!(
+        size_ll_out.status.success(),
+        "workspace size --emit-ll failed:\n{}",
+        String::from_utf8_lossy(&size_ll_out.stderr)
+    );
 
     // 5. Workspace `mantle size --json -j 2`: valid JSON with all 4 members in order
     let size_out = Command::new(bin)

@@ -381,7 +381,13 @@ fn main() {
                 if selected.len() == 1 {
                     match load_manifest(&selected[0].manifest_path) {
                         Ok(m) => {
-                            let (file, opts) = manifest_entry_and_opts(cmd, &m);
+                            let (file, opts) = match manifest_entry_and_opts(cmd, &m) {
+                                Ok(pair) => pair,
+                                Err(e) => {
+                                    err_println!("error: {e}");
+                                    process::exit(1);
+                                }
+                            };
                             run_single_target(cmd, file, opts, &cli);
                             return;
                         }
@@ -396,16 +402,25 @@ fn main() {
                 );
                 process::exit(2);
             }
-            if cmd == "build" && selected.len() > 1 && cli.output.is_some() {
+            if selected.len() > 1
+                && cli.output.is_some()
+                && (cmd == "build" || (cmd == "test" && cli.host))
+            {
                 err_println!(
-                    "error: '-o' cannot be used when building multiple workspace members (use '-p <member>' to target one)"
+                    "error: '-o' cannot be used across multiple workspace members (use '-p <member>' to target one)"
                 );
                 process::exit(2);
             }
             run_workspace_command(cmd, &ws, &selected, &cli, jobs);
         }
         ResolvedTarget::Package(manifest) => {
-            let (file, opts) = manifest_entry_and_opts(cmd, &manifest);
+            let (file, opts) = match manifest_entry_and_opts(cmd, &manifest) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    err_println!("error: {e}");
+                    process::exit(1);
+                }
+            };
             run_single_target(cmd, file, opts, &cli);
         }
         ResolvedTarget::SingleFile(file, opts) => {
@@ -488,14 +503,17 @@ fn validate_cli_flags(cmd: &str, cli: &CliOverrides) {
     }
 }
 
-fn manifest_entry_and_opts(cmd: &str, manifest: &ProjectManifest) -> (PathBuf, CompileOptions) {
+fn manifest_entry_and_opts(
+    cmd: &str,
+    manifest: &ProjectManifest,
+) -> Result<(PathBuf, CompileOptions), String> {
     if cmd == "test" {
-        (
+        Ok((
             manifest.test_entry().to_path_buf(),
-            manifest.to_test_compile_options(),
-        )
+            manifest.try_to_test_compile_options()?,
+        ))
     } else {
-        (manifest.entry.clone(), manifest.to_compile_options())
+        Ok((manifest.entry.clone(), manifest.to_compile_options()))
     }
 }
 
@@ -516,6 +534,10 @@ fn apply_cli_overrides(
         opts.extra_objects = cli.extra_objects.clone();
     } else {
         if let Some(ref b) = cli.board {
+            if b.name != opts.board.name {
+                opts.linker_script = None;
+                opts.extra_objects.clear();
+            }
             opts.board = b.clone();
         }
         if let Some(p) = cli.privilege {
@@ -884,7 +906,7 @@ fn load_member_target(
     cli: &CliOverrides,
 ) -> Result<(PathBuf, CompileOptions), String> {
     let manifest = load_manifest(&member.manifest_path)?;
-    let (file, mut opts) = manifest_entry_and_opts(cmd, &manifest);
+    let (file, mut opts) = manifest_entry_and_opts(cmd, &manifest)?;
     apply_cli_overrides(cmd, &mut opts, cli)?;
     Ok((file, opts))
 }
@@ -1007,8 +1029,9 @@ fn run_workspace_command(
             }
         }
         "size" => {
+            let effective_jobs = if cli.emit_ll || cli.emit_ld { 1 } else { jobs };
             let results: Vec<Result<(BoardProfile, BuildOutput), String>> =
-                run_parallel(members, jobs, |m| {
+                run_parallel(members, effective_jobs, |m| {
                     let (file, opts) = load_member_target(cmd, m, cli)?;
                     let out = build_file(&file, &opts)?;
                     Ok((opts.board, out))
