@@ -246,7 +246,7 @@ impl VirtioBlk {
 
         let used_idx_ptr: *const volatile u16 = &DMA_USED.used.idx as *const volatile u16;
         let target: u16 = self.last_used +% 1;
-        wait *used_idx_ptr == target or 5_000_000 {
+        wait *used_idx_ptr == target or 500_000_000 {
             return res.Result::Err(BlkErr::Timeout);
         }
         self.last_used = target;
