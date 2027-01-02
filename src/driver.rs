@@ -1,13 +1,14 @@
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::ast::{Ast, Item, ModuleId, ModuleImport};
 use crate::codegen_llvm::{
-    CodegenOptions, emit_llvm_ir_with_options, emit_test_llvm_ir_with_options,
+    CodegenOptions, emit_llvm_ir_with_options, emit_test_llvm_ir_with_options, validate_host_mir,
 };
 use crate::diag::{Diagnostics, FileMap};
 use crate::intern::Interner;
@@ -66,6 +67,7 @@ pub struct CompileOptions {
     pub board: BoardProfile,
     pub opt: OptLevel,
     pub format: OutputFormat,
+    pub host: bool,
     pub emit_ll: bool,
     pub emit_ld: bool,
     pub debug_info: bool,
@@ -82,6 +84,7 @@ impl Default for CompileOptions {
             board: BoardProfile::riscv64_qemu_virt(),
             opt: OptLevel::O2,
             format: OutputFormat::Elf,
+            host: false,
             emit_ll: false,
             emit_ld: false,
             debug_info: false,
@@ -91,6 +94,28 @@ impl Default for CompileOptions {
             extra_objects: Vec::new(),
             package_roots: HashMap::new(),
         }
+    }
+}
+
+#[derive(Debug)]
+pub struct HostBuildOutput {
+    pub obj_path: PathBuf,
+    pub obj_bytes: usize,
+    pub ll_path: PathBuf,
+    pub target_triple: String,
+}
+
+fn effective_board(opts: &CompileOptions) -> BoardProfile {
+    if opts.host {
+        if opts.board.name == "host" {
+            opts.board.clone()
+        } else {
+            let mut b = BoardProfile::host();
+            b.smp = opts.board.smp;
+            b
+        }
+    } else {
+        opts.board.clone()
     }
 }
 
@@ -153,6 +178,7 @@ pub fn check_source(
             pvh_boot: board.pvh_boot,
             privilege: board.privilege,
             smp: board.smp,
+            host_mode: false,
         },
         None,
     );
@@ -166,17 +192,20 @@ pub fn check_source(
 
 pub fn check_file(path: &Path, board: &BoardProfile) -> Result<CheckOutput, String> {
     let empty = HashMap::new();
-    check_file_inner(path, board, false, false, true, &empty)
+    check_file_inner(path, board, false, false, true, false, &empty)
 }
 
 pub fn check_file_with_options(path: &Path, opts: &CompileOptions) -> Result<CheckOutput, String> {
-    let validate_builtin = opts.linker_script.is_none() && opts.extra_objects.is_empty();
+    let board = effective_board(opts);
+    let validate_builtin =
+        !opts.host && opts.linker_script.is_none() && opts.extra_objects.is_empty();
     check_file_inner(
         path,
-        &opts.board,
+        &board,
         opts.opt == OptLevel::Oz,
         opts.debug_info,
         validate_builtin,
+        opts.host,
         &opts.package_roots,
     )
 }
@@ -187,13 +216,16 @@ pub fn check_file_with_debug(
     debug_info: bool,
 ) -> Result<CheckOutput, String> {
     let empty = HashMap::new();
-    check_file_inner(path, board, false, debug_info, true, &empty)
+    check_file_inner(path, board, false, debug_info, true, false, &empty)
 }
 
 /// Runs lex -> parse -> semantic & bare-metal safety checks without lowering MIR or emitting LLVM IR.
 /// Used by `mantle check` when `--emit-ll` is not requested (3x+ faster on large codebases).
+/// When `opts.host` is enabled, also lowers MIR and validates host-mode guardrails (`E0801`).
 pub fn check_file_frontend_only(path: &Path, opts: &CompileOptions) -> Result<Diagnostics, String> {
-    let validate_builtin = opts.linker_script.is_none() && opts.extra_objects.is_empty();
+    let board = effective_board(opts);
+    let validate_builtin =
+        !opts.host && opts.linker_script.is_none() && opts.extra_objects.is_empty();
     let mut files = FileMap::new();
     let mut diags = Diagnostics::new();
     let mut interner = Interner::new();
@@ -215,18 +247,25 @@ pub fn check_file_frontend_only(path: &Path, opts: &CompileOptions) -> Result<Di
         return Err(diags.render_all_with_files(&files));
     }
 
-    let builtin_syms = validate_builtin.then(|| opts.board.builtin_linker_symbols());
-    let _checked = check_with_full_options(
+    let builtin_syms = validate_builtin.then(|| board.builtin_linker_symbols());
+    let checked = check_with_full_options(
         &mut ast,
         &interner,
-        opts.board.ptr_bits,
-        opts.board.has_fpu,
-        opts.board.smp,
+        board.ptr_bits,
+        board.has_fpu,
+        board.smp,
         builtin_syms.as_deref(),
         &mut diags,
     );
     if diags.has_errors() {
         return Err(diags.render_all_with_files(&files));
+    }
+    if opts.host {
+        let mir = lower(&ast, &checked, &interner);
+        validate_host_mir(&mir, false, None, &mut diags);
+        if diags.has_errors() {
+            return Err(diags.render_all_with_files(&files));
+        }
     }
     if diags.has_warnings() {
         write_stderr_quiet(&diags.render_all_with_files(&files));
@@ -234,12 +273,14 @@ pub fn check_file_frontend_only(path: &Path, opts: &CompileOptions) -> Result<Di
     Ok(diags)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_file_inner(
     path: &Path,
     board: &BoardProfile,
     opt_for_size: bool,
     debug_info: bool,
     validate_builtin_linker_symbols: bool,
+    host_mode: bool,
     package_roots: &HashMap<String, PathBuf>,
 ) -> Result<CheckOutput, String> {
     let mut files = FileMap::new();
@@ -276,22 +317,30 @@ fn check_file_inner(
     if diags.has_errors() {
         return Err(diags.render_all_with_files(&files));
     }
+
+    let mir = lower(&ast, &checked, &interner);
+    if host_mode {
+        validate_host_mir(&mir, false, None, &mut diags);
+        if diags.has_errors() {
+            return Err(diags.render_all_with_files(&files));
+        }
+    }
     if diags.has_warnings() {
         write_stderr_quiet(&diags.render_all_with_files(&files));
     }
 
-    let mir = lower(&ast, &checked, &interner);
     let llvm_ir = emit_llvm_ir_with_options(
         &mir,
         &board.target_triple,
         board.ptr_bits,
-        board.flash_origin.is_some(),
+        !host_mode && board.flash_origin.is_some(),
         CodegenOptions {
             opt_for_size,
-            elide_empty_reset_sections: validate_builtin_linker_symbols,
-            pvh_boot: board.pvh_boot,
+            elide_empty_reset_sections: !host_mode && validate_builtin_linker_symbols,
+            pvh_boot: !host_mode && board.pvh_boot,
             privilege: board.privilege,
             smp: board.smp,
+            host_mode,
         },
         debug_info.then_some(&files),
     );
@@ -575,6 +624,12 @@ pub fn build_file(path: &Path, opts: &CompileOptions) -> Result<BuildOutput, Str
                 .map_err(|e| format!("failed to write '{}': {e}", out_path.display()))?;
             (out_path, len)
         }
+        OutputFormat::Obj => {
+            return Err(
+                "'--format obj' requires '--host' (use 'mantle build --host --format obj <target> -o out.o')"
+                    .to_owned(),
+            );
+        }
     };
 
     Ok(BuildOutput {
@@ -586,6 +641,107 @@ pub fn build_file(path: &Path, opts: &CompileOptions) -> Result<BuildOutput, Str
         elf_bytes: elf_data.len(),
         entry_addr: audit.entry_addr,
         audit,
+    })
+}
+
+/// Compiles a Mantle file or project into a relocatable native host object file (`.o`) for
+/// linking into external C/Rust/Blood model checkers and test harnesses (`mantle build --host --format obj`).
+/// Rejects bare-metal-only constructs (`E0801`) and skips bare-metal linker scripts and ELF audits.
+pub fn build_host_object(path: &Path, opts: &CompileOptions) -> Result<HostBuildOutput, String> {
+    let mut host_opts = opts.clone();
+    host_opts.host = true;
+    host_opts.format = OutputFormat::Obj;
+    let board = effective_board(&host_opts);
+    host_opts.board = board.clone();
+
+    let checked = check_file_with_options(path, &host_opts)?;
+
+    fs::create_dir_all(&host_opts.build_dir).map_err(|e| {
+        format!(
+            "failed to create build directory '{}': {e}",
+            host_opts.build_dir.display()
+        )
+    })?;
+
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mantle_out");
+
+    let ll_path = host_opts.build_dir.join(format!("{stem}_host.ll"));
+    let obj_path = host_opts
+        .output
+        .clone()
+        .unwrap_or_else(|| host_opts.build_dir.join(format!("{stem}_host.o")));
+
+    let cache_key = compute_host_cache_key(
+        "host-obj",
+        &checked.llvm_ir,
+        "",
+        &obj_path,
+        None,
+        &board.target_triple,
+        &host_opts,
+    );
+    let cache_path = host_opts
+        .build_dir
+        .join(format!("{stem}_host_obj.mantle.hash"));
+    let cache_hit = obj_path.is_file()
+        && fs::read_to_string(&cache_path)
+            .map(|s| s.trim() == cache_key)
+            .unwrap_or(false);
+
+    if !cache_hit || host_opts.emit_ll {
+        fs::write(&ll_path, &checked.llvm_ir)
+            .map_err(|e| format!("failed to write '{}': {e}", ll_path.display()))?;
+    }
+    if host_opts.emit_ll {
+        write_stdout_quiet(&format!(
+            "--- {} ---\n{}\n",
+            ll_path.display(),
+            checked.llvm_ir
+        ))?;
+    }
+
+    if !cache_hit {
+        if let Some(parent) = obj_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create '{}': {e}", parent.display()))?;
+        }
+        let mut clang_cmd = Command::new("clang");
+        clang_cmd
+            .arg(format!("--target={}", board.target_triple))
+            .arg(host_opts.opt.flag())
+            .arg("-fPIC")
+            .arg("-Wno-override-module");
+        if host_opts.debug_info {
+            clang_cmd.arg("-g");
+        }
+        let clang_out = clang_cmd
+            .arg("-c")
+            .arg(&ll_path)
+            .arg("-o")
+            .arg(&obj_path)
+            .output()
+            .map_err(|e| format!("failed to run 'clang' (is clang installed on PATH?): {e}"))?;
+        if !clang_out.status.success() {
+            let stderr = String::from_utf8_lossy(&clang_out.stderr);
+            return Err(format!("clang host object compilation failed:\n{stderr}"));
+        }
+        let _ = fs::write(&cache_path, &cache_key);
+    }
+
+    let obj_bytes = fs::metadata(&obj_path)
+        .map_err(|e| format!("failed to stat '{}': {e}", obj_path.display()))?
+        .len() as usize;
+
+    Ok(HostBuildOutput {
+        obj_path,
+        obj_bytes,
+        ll_path,
+        target_triple: board.target_triple,
     })
 }
 
@@ -611,11 +767,15 @@ pub fn test_file(path: &Path, opts: &CompileOptions) -> Result<TestRunReport, St
 }
 
 /// Like `test_file`, optionally running only `@test` functions whose name contains `filter`.
+/// When `opts.host` is `true`, compiles and executes tests natively on the host instead of QEMU.
 pub fn test_file_filtered(
     path: &Path,
     opts: &CompileOptions,
     filter: Option<&str>,
 ) -> Result<TestRunReport, String> {
+    if opts.host {
+        return test_file_host_filtered(path, opts, filter);
+    }
     let mut files = FileMap::new();
     let mut diags = Diagnostics::new();
     let mut interner = Interner::new();
@@ -686,6 +846,7 @@ pub fn test_file_filtered(
             pvh_boot: opts.board.pvh_boot,
             privilege: opts.board.privilege,
             smp: opts.board.smp,
+            host_mode: false,
         },
         opts.debug_info.then_some(&files),
         &files,
@@ -818,12 +979,408 @@ pub fn test_file_filtered(
     )?;
 
     let res = qemu::run_captured_test(&opts.board, &elf_path, Duration::from_secs(10))?;
+    Ok(parse_test_report(res.stdout))
+}
 
+/// Compiles all `@test` and `@test(should_trap)` functions in `path` into a native host
+/// executable with a minimal POSIX signal-handling C harness (`sigaction` + `sigsetjmp`/`siglongjmp`),
+/// executes them directly on the host CPU without QEMU, and returns per-test results.
+pub fn test_file_host_filtered(
+    path: &Path,
+    opts: &CompileOptions,
+    filter: Option<&str>,
+) -> Result<TestRunReport, String> {
+    let mut host_opts = opts.clone();
+    host_opts.host = true;
+    let board = effective_board(&host_opts);
+    host_opts.board = board.clone();
+
+    let mut files = FileMap::new();
+    let mut diags = Diagnostics::new();
+    let mut interner = Interner::new();
+    let mut ast = Ast::new();
+    let mut loaded: HashMap<PathBuf, ModuleId> = HashMap::new();
+
+    load_module_recursive(
+        path,
+        true,
+        &host_opts.package_roots,
+        &mut files,
+        &mut interner,
+        &mut ast,
+        &mut diags,
+        &mut loaded,
+    )?;
+
+    if diags.has_errors() {
+        return Err(diags.render_all_with_files(&files));
+    }
+
+    let checked = check_with_full_options(
+        &mut ast,
+        &interner,
+        board.ptr_bits,
+        board.has_fpu,
+        board.smp,
+        None,
+        &mut diags,
+    );
+    if diags.has_errors() {
+        return Err(diags.render_all_with_files(&files));
+    }
+
+    let mir = lower(&ast, &checked, &interner);
+    let tests: Vec<(String, bool)> = mir
+        .functions
+        .iter()
+        .filter(|f| f.meta.is_test && filter.is_none_or(|flt| f.name.contains(flt)))
+        .map(|f| (f.name.clone(), f.meta.test_should_trap))
+        .collect();
+    if tests.is_empty() {
+        if let Some(flt) = filter {
+            return Err(format!(
+                "no '@test' functions matching '{flt}' found in '{}'",
+                path.display()
+            ));
+        }
+        return Err(format!(
+            "no '@test' functions found in '{}'",
+            path.display()
+        ));
+    }
+
+    validate_host_mir(&mir, true, filter, &mut diags);
+    if diags.has_errors() {
+        return Err(diags.render_all_with_files(&files));
+    }
+    if diags.has_warnings() {
+        write_stderr_quiet(&diags.render_all_with_files(&files));
+    }
+
+    let llvm_ir = emit_test_llvm_ir_with_options(
+        &mir,
+        &board.target_triple,
+        board.ptr_bits,
+        false,
+        CodegenOptions {
+            opt_for_size: host_opts.opt == OptLevel::Oz,
+            elide_empty_reset_sections: false,
+            pvh_boot: false,
+            privilege: board.privilege,
+            smp: board.smp,
+            host_mode: true,
+        },
+        host_opts.debug_info.then_some(&files),
+        &files,
+        filter,
+    );
+
+    let harness_c = generate_host_test_harness_c(&tests);
+
+    fs::create_dir_all(&host_opts.build_dir).map_err(|e| {
+        format!(
+            "failed to create build directory '{}': {e}",
+            host_opts.build_dir.display()
+        )
+    })?;
+
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mantle_test");
+    let ll_path = host_opts.build_dir.join(format!("{stem}_host_test.ll"));
+    let harness_path = host_opts.build_dir.join(format!("{stem}_host_harness.c"));
+    let obj_path = host_opts.build_dir.join(format!("{stem}_host_test.o"));
+    let bin_path = host_opts
+        .output
+        .clone()
+        .unwrap_or_else(|| host_opts.build_dir.join(format!("{stem}_host_test")));
+
+    let cache_key = compute_host_cache_key(
+        "host-test",
+        &llvm_ir,
+        &harness_c,
+        &bin_path,
+        filter,
+        &board.target_triple,
+        &host_opts,
+    );
+    let cache_path = host_opts
+        .build_dir
+        .join(format!("{stem}_host_test.mantle.hash"));
+    let cache_hit = bin_path.is_file()
+        && fs::read_to_string(&cache_path)
+            .map(|s| s.trim() == cache_key)
+            .unwrap_or(false);
+
+    if !cache_hit || host_opts.emit_ll {
+        fs::write(&ll_path, &llvm_ir)
+            .map_err(|e| format!("failed to write '{}': {e}", ll_path.display()))?;
+    }
+    if !cache_hit {
+        fs::write(&harness_path, &harness_c)
+            .map_err(|e| format!("failed to write '{}': {e}", harness_path.display()))?;
+    }
+    if host_opts.emit_ll {
+        write_stdout_quiet(&format!("--- {} ---\n{}\n", ll_path.display(), llvm_ir))?;
+    }
+
+    if !cache_hit {
+        if let Some(parent) = bin_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create '{}': {e}", parent.display()))?;
+        }
+
+        // Step 1: Compile Mantle LLVM IR (.ll) -> relocatable host object (.o)
+        let mut clang_obj = Command::new("clang");
+        clang_obj
+            .arg(format!("--target={}", board.target_triple))
+            .arg(host_opts.opt.flag())
+            .arg("-fPIC")
+            .arg("-Wno-override-module");
+        if host_opts.debug_info {
+            clang_obj.arg("-g");
+        }
+        let obj_out = clang_obj
+            .arg("-c")
+            .arg(&ll_path)
+            .arg("-o")
+            .arg(&obj_path)
+            .output()
+            .map_err(|e| format!("failed to run 'clang' (is clang installed on PATH?): {e}"))?;
+        if !obj_out.status.success() {
+            let stderr = String::from_utf8_lossy(&obj_out.stderr);
+            return Err(format!("clang host test codegen failed:\n{stderr}"));
+        }
+
+        // Step 2: Compile tiny POSIX harness + link with host libc into native executable
+        let mut clang_link = Command::new("clang");
+        clang_link
+            .arg(format!("--target={}", board.target_triple))
+            .arg(host_opts.opt.flag());
+        if host_opts.debug_info {
+            clang_link.arg("-g");
+        }
+        clang_link.arg(&harness_path).arg(&obj_path);
+        for extra in &host_opts.extra_objects {
+            clang_link.arg(extra);
+        }
+        let link_out = clang_link
+            .arg("-o")
+            .arg(&bin_path)
+            .output()
+            .map_err(|e| format!("failed to run 'clang' (is clang installed on PATH?): {e}"))?;
+        if !link_out.status.success() {
+            let stderr = String::from_utf8_lossy(&link_out.stderr);
+            return Err(format!("clang host test linking failed:\n{stderr}"));
+        }
+
+        let _ = fs::write(&cache_path, &cache_key);
+    }
+
+    let (stdout, stderr) = run_host_binary_captured(&bin_path, Duration::from_secs(30))?;
+    let report = parse_test_report(stdout);
+    if report.cases.is_empty() && !stderr.trim().is_empty() {
+        return Err(format!(
+            "host test runner '{}' produced no test results:\n{stderr}",
+            bin_path.display()
+        ));
+    }
+    Ok(report)
+}
+
+fn generate_host_test_harness_c(tests: &[(String, bool)]) -> String {
+    let mut c = String::with_capacity(2048 + tests.len() * 96);
+    c.push_str(
+        r#"/* Auto-generated by Mantle (`mantle test --host`) */
+#define _POSIX_C_SOURCE 200809L
+#include <setjmp.h>
+#include <signal.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <unistd.h>
+
+static sigjmp_buf __mantle_host_jmpbuf;
+static volatile sig_atomic_t __mantle_host_in_test = 0;
+
+static void __mantle_host_write_all(const char *buf, size_t len) {
+    while (len > 0) {
+        ssize_t n = write(STDOUT_FILENO, buf, len);
+        if (n <= 0) break;
+        buf += (size_t)n;
+        len -= (size_t)n;
+    }
+}
+
+void __mantle_test_fail(const char *msg, size_t len) {
+    __mantle_host_write_all(msg, len);
+    if (__mantle_host_in_test) {
+        __mantle_host_in_test = 0;
+        siglongjmp(__mantle_host_jmpbuf, 2);
+    }
+    _exit(1);
+}
+
+static void __mantle_host_sig_handler(int sig) {
+    if (__mantle_host_in_test) {
+        __mantle_host_in_test = 0;
+        siglongjmp(__mantle_host_jmpbuf, 1);
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void __mantle_host_install_signals(void) {
+    struct sigaction sa;
+    sa.sa_handler = __mantle_host_sig_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGILL, &sa, NULL);
+    sigaction(SIGTRAP, &sa, NULL);
+    sigaction(SIGFPE, &sa, NULL);
+    sigaction(SIGABRT, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+    sigaction(SIGSEGV, &sa, NULL);
+}
+
+static int __mantle_host_invoke_test(void (*fn)(void)) {
+    int rc = sigsetjmp(__mantle_host_jmpbuf, 1);
+    if (rc == 0) {
+        __mantle_host_in_test = 1;
+        fn();
+        __mantle_host_in_test = 0;
+    }
+    return rc;
+}
+
+"#,
+    );
+
+    for (name, _) in tests {
+        writeln!(c, "extern void {name}(void);").unwrap();
+    }
+    c.push_str(
+        r#"
+struct __mantle_host_test_case {
+    const char *name;
+    void (*fn)(void);
+    int should_trap;
+};
+
+static const struct __mantle_host_test_case __mantle_host_tests[] = {
+"#,
+    );
+    for (name, should_trap) in tests {
+        let trap_flag = if *should_trap { 1 } else { 0 };
+        writeln!(c, "    {{ \"{name}\", {name}, {trap_flag} }},").unwrap();
+    }
+    c.push_str(
+        r#"};
+
+int main(void) {
+    __mantle_host_install_signals();
+    int failed = 0;
+    size_t count = sizeof(__mantle_host_tests) / sizeof(__mantle_host_tests[0]);
+    for (size_t i = 0; i < count; i++) {
+        const char *name = __mantle_host_tests[i].name;
+        int should_trap = __mantle_host_tests[i].should_trap;
+        printf("[mantle-test] RUN %s\n", name);
+        fflush(stdout);
+
+        int rc = __mantle_host_invoke_test(__mantle_host_tests[i].fn);
+        if (rc == 1) {
+            printf("[mantle-test] TRAP\n");
+            fflush(stdout);
+        }
+        int ok = should_trap ? (rc != 0) : (rc == 0);
+        if (ok) {
+            printf("[mantle-test] PASS %s\n", name);
+        } else {
+            if (should_trap) {
+                printf("[mantle-test] NO_TRAP\n");
+            }
+            printf("[mantle-test] FAIL %s\n", name);
+            failed++;
+        }
+        fflush(stdout);
+    }
+    printf("[mantle-test] DONE\n");
+    fflush(stdout);
+    return failed == 0 ? 0 : 1;
+}
+"#,
+    );
+    c
+}
+
+fn run_host_binary_captured(
+    bin_path: &Path,
+    timeout: Duration,
+) -> Result<(String, String), String> {
+    let mut child = Command::new(bin_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            format!(
+                "failed to execute host test binary '{}': {e}",
+                bin_path.display()
+            )
+        })?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_string(&mut s);
+        }
+        s
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_string(&mut s);
+        }
+        s
+    });
+
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(format!(
+                        "host test runner timed out after {:.1}s running '{}'",
+                        timeout.as_secs_f64(),
+                        bin_path.display()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => return Err(format!("failed waiting on host test runner: {e}")),
+        }
+    }
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok((stdout, stderr))
+}
+
+fn parse_test_report(stdout: String) -> TestRunReport {
     let mut cases: Vec<TestCaseResult> = Vec::new();
     let mut cur_name: Option<String> = None;
     let mut cur_detail: Option<String> = None;
 
-    for raw_line in res.stdout.lines() {
+    for raw_line in stdout.lines() {
         let line = raw_line.trim_end_matches('\r');
         if let Some(name) = line.strip_prefix("[mantle-test] RUN ") {
             cur_name = Some(name.to_owned());
@@ -862,12 +1419,62 @@ pub fn test_file_filtered(
 
     let passed = cases.iter().filter(|c| c.passed).count();
     let failed = cases.len() - passed;
-    Ok(TestRunReport {
+    TestRunReport {
         cases,
         passed,
         failed,
-        raw_stdout: res.stdout,
-    })
+        raw_stdout: stdout,
+    }
+}
+
+fn compute_host_cache_key(
+    kind: &str,
+    llvm_ir: &str,
+    harness_c: &str,
+    out_path: &Path,
+    filter: Option<&str>,
+    target_triple: &str,
+    opts: &CompileOptions,
+) -> String {
+    fn fnv1a_step(mut h: u64, bytes: &[u8]) -> u64 {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x1000_0000_01b3);
+        }
+        h
+    }
+    let mut h1 = 0xcbf2_9ce4_8422_2325u64;
+    let mut h2 = 0x8422_2325_cbf2_9ce4u64;
+    let out_str = out_path.to_string_lossy();
+    for piece in [
+        kind.as_bytes(),
+        b"\0",
+        out_str.as_bytes(),
+        b"\0",
+        target_triple.as_bytes(),
+        b"\0",
+        opts.opt.flag().as_bytes(),
+        if opts.debug_info { b"dbg1" } else { b"dbg0" },
+        b"\0",
+        filter.unwrap_or("").as_bytes(),
+        b"\0",
+        harness_c.as_bytes(),
+        b"\0",
+        llvm_ir.as_bytes(),
+    ] {
+        h1 = fnv1a_step(h1, piece);
+        h2 = fnv1a_step(h2 ^ 0x9e37_79b9_7f4a_7c15, piece);
+    }
+    for extra in &opts.extra_objects {
+        let p_bytes = extra.to_string_lossy();
+        h1 = fnv1a_step(h1, p_bytes.as_bytes());
+        h2 = fnv1a_step(h2 ^ 0x9e37_79b9_7f4a_7c15, p_bytes.as_bytes());
+        if let Ok(bytes) = fs::read(extra) {
+            h1 = fnv1a_step(h1, &bytes);
+            h2 = fnv1a_step(h2 ^ 0x9e37_79b9_7f4a_7c15, &bytes);
+        }
+    }
+    format!("{kind}:{h1:016x}{h2:016x}")
 }
 
 /// Disassembles a compiled ELF image using `llvm-objdump` (or `objdump` fallback).

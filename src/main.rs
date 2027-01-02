@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::process;
 
 use mantle::driver::{
-    CompileOptions, OptLevel, build_file, check_file_frontend_only, check_file_with_options,
-    disasm_elf, test_file_filtered,
+    CompileOptions, OptLevel, build_file, build_host_object, check_file_frontend_only,
+    check_file_with_options, disasm_elf, test_file_filtered,
 };
 use mantle::fmt::format_source;
 use mantle::layout::{BoardProfile, PrivilegeMode};
@@ -75,10 +75,10 @@ USAGE:
     mantle svd <file.svd> [-o <out.mantle>]
 
 COMMANDS:
-    check  [target]     Lex, parse, typecheck, and run static bare-metal safety checks
-    build  [target]     Compile and link into a freestanding ELF/BIN/HEX binary
+    check  [target]     Lex, parse, typecheck, and run static safety checks (or `--host`)
+    build  [target]     Compile and link a freestanding ELF/BIN/HEX (or host `.o` with `--host`)
     run    [target]     Build and boot directly in QEMU (or custom target.runner)
-    test   [target]     Build and run `@test` functions headlessly in QEMU
+    test   [target]     Build and run `@test` functions in QEMU (or natively with `--host`)
     size   [target]     Show Flash/RAM section sizes and call-graph `.stack_sizes` tree (`--json`)
     disasm [target]     Build and disassemble the linked ELF binary via llvm-objdump/objdump
     init                Initialize a Mantle project (`mantle.toml` + `src/main.mantle`) in `.`
@@ -92,9 +92,10 @@ COMMANDS:
 
 OPTIONS:
     --board <name>      Target board profile ({boards})
+    --host              Compile/test natively on the host CPU (for 'test', 'build --format obj', 'check')
     --privilege <mode>  Target privilege mode (machine|supervisor on RISC-V, el1|el2 on AArch64)
     --opt <0|2|z>       Optimization level (default: 2)
-    --format <elf|bin|hex> Output image format for 'build' (default: elf)
+    --format <elf|bin|hex|obj> Output format for 'build' (default: elf; 'obj' with --host)
     --json              For 'size': emit machine-readable JSON for CI tracking
     -g, --debug         Emit DWARF debug info (.debug_info / .debug_line)
     --gdb               For 'run': enable DWARF debug info and pause QEMU for GDB on tcp::1234 (-s -S)
@@ -162,6 +163,7 @@ fn main() {
 
     let mut input: Option<PathBuf> = None;
     let mut cli_board: Option<BoardProfile> = None;
+    let mut cli_host = false;
     let mut cli_privilege: Option<PrivilegeMode> = None;
     let mut cli_opt: Option<OptLevel> = None;
     let mut cli_format: Option<OutputFormat> = None;
@@ -195,6 +197,7 @@ fn main() {
                     }
                 }
             }
+            "--host" => cli_host = true,
             "--privilege" => {
                 i += 1;
                 let Some(val) = args.get(i) else {
@@ -230,13 +233,15 @@ fn main() {
             "--format" => {
                 i += 1;
                 let Some(val) = args.get(i) else {
-                    err_println!("error: --format requires a value (elf, bin, or hex)");
+                    err_println!("error: --format requires a value (elf, bin, hex, or obj)");
                     process::exit(2);
                 };
                 match OutputFormat::parse(val) {
                     Some(f) => cli_format = Some(f),
                     None => {
-                        err_println!("error: invalid --format '{val}' (expected elf, bin, or hex)");
+                        err_println!(
+                            "error: invalid --format '{val}' (expected elf, bin, hex, or obj)"
+                        );
                         process::exit(2);
                     }
                 }
@@ -349,29 +354,77 @@ fn main() {
         Some(p) => (p, CompileOptions::default()),
     };
 
-    if let Some(b) = cli_board {
-        opts.board = b;
-    }
-    if let Some(p) = cli_privilege {
-        opts.board.privilege = p;
-    }
-    if let Err(e) = opts.board.validate_privilege() {
-        err_println!("error: {e}");
-        process::exit(2);
+    if cli_host {
+        if !matches!(cmd, "check" | "build" | "test") {
+            err_println!("error: --host is only supported with 'check', 'build', and 'test'");
+            process::exit(2);
+        }
+        if cli_board.is_some() {
+            err_println!("error: --host cannot be combined with --board");
+            process::exit(2);
+        }
+        if cli_privilege.is_some() {
+            err_println!("error: --host cannot be combined with --privilege");
+            process::exit(2);
+        }
+        if cli_linker_script.is_some() || cli_emit_ld {
+            err_println!(
+                "error: --host does not use bare-metal linker scripts (--linker-script / --emit-ld)"
+            );
+            process::exit(2);
+        }
+        if cli_gdb {
+            err_println!("error: --host cannot be combined with --gdb");
+            process::exit(2);
+        }
+        if cmd == "build" {
+            if let Some(f) = cli_format
+                && f != OutputFormat::Obj
+            {
+                err_println!(
+                    "error: --host build only supports '--format obj' (relocatable host object file)"
+                );
+                process::exit(2);
+            }
+            opts.format = OutputFormat::Obj;
+        }
+        let smp = opts.board.smp;
+        opts.board = BoardProfile::host();
+        opts.board.smp = smp;
+        opts.host = true;
+        opts.linker_script = None;
+        opts.extra_objects = cli_extra_objects;
+    } else {
+        if let Some(b) = cli_board {
+            opts.board = b;
+        }
+        if let Some(p) = cli_privilege {
+            opts.board.privilege = p;
+        }
+        if let Err(e) = opts.board.validate_privilege() {
+            err_println!("error: {e}");
+            process::exit(2);
+        }
+        if let Some(f) = cli_format {
+            opts.format = f;
+        }
+        if cmd == "build" && opts.format == OutputFormat::Obj {
+            err_println!(
+                "error: '--format obj' requires '--host' (e.g. 'mantle build --host --format obj <target> -o out.o')"
+            );
+            process::exit(2);
+        }
+        if let Some(ls) = cli_linker_script {
+            opts.linker_script = Some(ls);
+        }
+        opts.extra_objects.extend(cli_extra_objects);
     }
     if let Some(o) = cli_opt {
         opts.opt = o;
     }
-    if let Some(f) = cli_format {
-        opts.format = f;
-    }
     opts.emit_ll = cli_emit_ll;
     opts.emit_ld = cli_emit_ld;
     opts.debug_info = cli_debug;
-    if let Some(ls) = cli_linker_script {
-        opts.linker_script = Some(ls);
-    }
-    opts.extra_objects.extend(cli_extra_objects);
     if let Some(out) = cli_output {
         opts.output = Some(out);
     }
@@ -402,41 +455,63 @@ fn main() {
                 }
             }
         }
-        "build" => match build_file(&file, &opts) {
-            Ok(out) => {
-                let stack_summary = match &out.audit.stack {
-                    StackUsage::Bounded {
-                        max_bytes,
-                        main_bytes,
-                        budget_bytes,
-                        irq_layers,
-                        ..
-                    } => {
-                        if irq_layers.is_empty() {
-                            format!("max stack {max_bytes}/{budget_bytes} B")
-                        } else {
-                            let irq_sum: u64 = irq_layers.iter().map(|l| l.total_bytes).sum();
-                            format!(
-                                "max stack {max_bytes}/{budget_bytes} B ({main_bytes} B main + {irq_sum} B @irq)"
-                            )
-                        }
+        "build" => {
+            if opts.host {
+                match build_host_object(&file, &opts) {
+                    Ok(out) => {
+                        err_println!(
+                            "built host object '{}' ({} B, target {})",
+                            out.obj_path.display(),
+                            out.obj_bytes,
+                            out.target_triple,
+                        );
                     }
-                    StackUsage::Unbounded { .. } => "stack unbounded (@allow(recursion))".into(),
-                };
-                err_println!(
-                    "built '{}' (.text {} B, output {} B, entry 0x{:08x}, {})",
-                    out.artifact_path.display(),
-                    out.audit.text_bytes,
-                    out.artifact_bytes,
-                    out.entry_addr,
-                    stack_summary,
-                );
+                    Err(err) => {
+                        err_println!("{err}");
+                        process::exit(1);
+                    }
+                }
+            } else {
+                match build_file(&file, &opts) {
+                    Ok(out) => {
+                        let stack_summary = match &out.audit.stack {
+                            StackUsage::Bounded {
+                                max_bytes,
+                                main_bytes,
+                                budget_bytes,
+                                irq_layers,
+                                ..
+                            } => {
+                                if irq_layers.is_empty() {
+                                    format!("max stack {max_bytes}/{budget_bytes} B")
+                                } else {
+                                    let irq_sum: u64 =
+                                        irq_layers.iter().map(|l| l.total_bytes).sum();
+                                    format!(
+                                        "max stack {max_bytes}/{budget_bytes} B ({main_bytes} B main + {irq_sum} B @irq)"
+                                    )
+                                }
+                            }
+                            StackUsage::Unbounded { .. } => {
+                                "stack unbounded (@allow(recursion))".into()
+                            }
+                        };
+                        err_println!(
+                            "built '{}' (.text {} B, output {} B, entry 0x{:08x}, {})",
+                            out.artifact_path.display(),
+                            out.audit.text_bytes,
+                            out.artifact_bytes,
+                            out.entry_addr,
+                            stack_summary,
+                        );
+                    }
+                    Err(err) => {
+                        err_println!("{err}");
+                        process::exit(1);
+                    }
+                }
             }
-            Err(err) => {
-                err_println!("{err}");
-                process::exit(1);
-            }
-        },
+        }
         "run" => match build_file(&file, &opts) {
             Ok(out) => {
                 if cli_gdb {

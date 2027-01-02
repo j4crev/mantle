@@ -136,10 +136,10 @@ Install **Mantle Language Support** (`mantle-lang.mantle`) from the [VS Code Mar
 ```sh
 mantle new   <name> [--board <name>]   # Create a new Mantle project directory with starter code
 mantle init  [--board <name>]          # Initialize mantle.toml + src/main.mantle in `.`
-mantle check [target]                  # Lex, parse, typecheck, and run static safety checks
-mantle build [target] [options]        # Compile, link, and run ELF + .stack_sizes audit
+mantle check [target] [--host]         # Lex, parse, typecheck, and run static safety checks
+mantle build [target] [options]        # Compile, link, and run ELF + .stack_sizes audit (or host `.o` with `--host`)
 mantle run   [target] [options]        # Build and boot in QEMU (or custom target.runner)
-mantle test  [target] [options]        # Build and run @test functions headlessly in QEMU
+mantle test  [target] [options]        # Build and run @test functions in QEMU (or natively with `--host`)
 mantle size  [target] [--json]         # Display Flash/RAM section sizes & .stack_sizes call tree
 mantle disasm [target] [options]       # Build and disassemble linked ELF via llvm-objdump/objdump
 mantle clean [target]                  # Remove .mantle/ build artifacts
@@ -154,9 +154,10 @@ For editor integration and syntax highlighting (VS Code extension in [editors/vs
 
 Common options:
 - `--board <name>` — target board profile (`riscv64-qemu-virt`, `riscv64-qemu-virt-fp`, `riscv32-esp32c3`, `aarch64-qemu-virt`, `arm-cortex-m0+`, `arm-cortex-m4`, `arm-cortex-m4f`, `arm-cortex-m4-qemu`, `arm-cortex-m33`, `x86_64-freestanding`, `x86_64-pvh`; default: `riscv64-qemu-virt`)
+- `--host` — compile/test natively on the host CPU (auto-detects Linux/macOS `x86_64`/`aarch64` triple) for `test`, `build --format obj`, and `check`; skips QEMU, linker scripts, and bare-metal ELF audits while rejecting hardware-only constructs (`E0801`)
 - `--privilege <mode>` — target privilege mode (`machine` or `supervisor` on RISC-V, `el1` or `el2` on AArch64)
 - `--opt <0|2|z>` — optimization level (default: `2`)
-- `--format <elf|bin|hex>` — output image format for `build` (`elf`, flat binary `bin`, or Intel HEX `hex`; default: `elf`)
+- `--format <elf|bin|hex|obj>` — output format for `build` (`elf`, flat binary `bin`, Intel HEX `hex`, or relocatable host object `obj` with `--host`; default: `elf`, or `obj` when `--host` is passed)
 - `--json` — for `size`, emit machine-readable JSON for CI footprint/stack tracking
 - `--link-obj <path>` — link an additional external `.o`/`.a` object or archive (repeatable; also configurable via `extra_objects` / `libs` in `mantle.toml`)
 - `--filter <substr>` — for `test`, run only `@test` / `@test(should_trap)` functions matching substring
@@ -209,7 +210,8 @@ Point your coding agent at [`skills/mantle/SKILL.md`](skills/mantle/SKILL.md) (s
 - [Architecture & Design](DESIGN.md) — compiler pipeline, MIR/LLVM IR lowering, linker generation, and roadmap
 - [Roadmap & Gap Tracker](docs/roadmap.md) — Tier 1/2/3 safety hardening, language expansions, and tooling progress
 - [Examples](examples/README.md) — flagship programs (`hello_uart`, `timer_scheduler`, `uart_shell`, `cortex_m4_blinky`, `aarch64_uart`, `hello_unikernel`, `virtio_unikernel`, `virtio_net`, `bootloader`) and inspection recipes
-- [`core/` Library](core/) — zero-bloat auditable `Option`, `Result`, `Ring<T, N>`, `Slab<T, N>`, `Arena`, `SpinLock`/`IrqSpinLock`, `PhysAddr`/`VirtAddr`/`UserPtr<T>`, `BufWriter`, and VirtIO MMIO/queue reference building blocks (run `mantle test core`)
+- [`core/` Library](core/) — zero-bloat auditable `Option`, `Result`, `Ring<T, N>`, `Slab<T, N>`, `Arena`, `SpinLock`/`IrqSpinLock`, `PhysAddr`/`VirtAddr`/`UserPtr<T>`, `BufWriter`, and VirtIO MMIO/queue reference building blocks (run `mantle test core` or `mantle test --host core`)
+- [`examples/host_model_check.mantle`](examples/host_model_check.mantle) — native host bounded model checking & 70k-step property testing (`mantle test --host examples/host_model_check.mantle`) plus relocatable host `.o` C-ABI interop (`mantle build --host --format obj`)
 
 ## License
 

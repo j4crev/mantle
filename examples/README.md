@@ -114,3 +114,16 @@ mantle build examples/bootloader/payload
 ```
 
 See [`examples/bootloader/README.md`](bootloader/README.md) for the live 2-stage VirtIO-Blk disk boot command.
+
+## 10. `host_model_check.mantle` (Native Host Model Checking & Property Testing)
+
+Demonstrates fast native host execution (`--host`) with zero QEMU overhead:
+- Exhaustive bounded BFS state-space exploration of a 2-core capability & spinlock state machine verifying mutual exclusion, ownership conservation, and monotonic revocation across every reachable state.
+- Deterministic PRNG differential property testing of [`core/ring.mantle`](../core/ring.mantle) (50,000 steps) and [`core/slab.mantle`](../core/slab.mantle) (20,000 steps) running natively in milliseconds.
+- POSIX signal-based `@test(should_trap)` verification on checked arithmetic overflow.
+- `@no_mangle` C-ABI step functions (`cap_model_init`, `cap_model_step`, `cap_model_check_invariants`) exportable as a relocatable host `.o` object file for external Rust, C, or Blood `pkg/verify` harnesses.
+
+```sh
+mantle test --host examples/host_model_check.mantle
+mantle build --host --format obj examples/host_model_check.mantle -o cap_model.o
+```

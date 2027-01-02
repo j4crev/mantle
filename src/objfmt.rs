@@ -6,6 +6,7 @@ pub enum OutputFormat {
     Elf,
     Bin,
     Hex,
+    Obj,
 }
 
 impl OutputFormat {
@@ -14,6 +15,7 @@ impl OutputFormat {
             "elf" => Some(OutputFormat::Elf),
             "bin" | "binary" => Some(OutputFormat::Bin),
             "hex" | "ihex" => Some(OutputFormat::Hex),
+            "obj" | "object" | "o" => Some(OutputFormat::Obj),
             _ => None,
         }
     }
@@ -23,6 +25,7 @@ impl OutputFormat {
             OutputFormat::Elf => "elf",
             OutputFormat::Bin => "bin",
             OutputFormat::Hex => "hex",
+            OutputFormat::Obj => "o",
         }
     }
 }
