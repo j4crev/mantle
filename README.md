@@ -161,6 +161,7 @@ Common options:
 - `--json` — for `size`, emit machine-readable JSON for CI footprint/stack tracking (`{ "members": [...] }` for workspaces)
 - `--link-obj <path>` — link an additional external `.o`/`.a` object or archive (repeatable; also configurable via `extra_objects` / `libs` in `mantle.toml`)
 - `--filter <substr>` — for `test`, run only `@test` / `@test(should_trap)` functions matching substring
+- `--timeout <secs>` — for `test`, set runner timeout in seconds (default: `30`; overrides `[test].timeout`)
 - `--workspace` — run `check`/`build`/`test`/`size`/`clean` across all members of the enclosing `[workspace]`
 - `-p`, `--member <name-or-path>` — target specific workspace member(s) by package name or path (repeatable)
 - `-j`, `--jobs <N>` — parallel worker threads for workspace commands (default: available CPU parallelism)
@@ -198,6 +199,7 @@ stack = "64K"
 # board = "x86_64-pvh"
 # ram = { origin = 0x0010_0000, length = "64M" }
 # stack = "64K"
+# timeout = 60               # runner timeout in seconds (default: 30)
 ```
 
 Multi-package repositories can declare a root `[workspace]` manifest (`members = ["abi", "kernel", "user/*"]`, optional `exclude = [...]`) to run `mantle check`, `build`, `test`, `size [--json]`, and `clean` across members in parallel (`-j <N>`, `--workspace`, `-p <member>`).

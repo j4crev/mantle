@@ -2,8 +2,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
-use crate::driver::{CompileOptions, OptLevel};
+use crate::driver::{CompileOptions, DEFAULT_TEST_TIMEOUT_SECS, OptLevel};
 use crate::layout::{BoardProfile, MemoryRegion, PrivilegeMode};
 use crate::objfmt::OutputFormat;
 
@@ -24,6 +25,7 @@ pub struct TestProfile {
     pub extra_objects: Vec<PathBuf>,
     pub dependencies: BTreeMap<String, DependencySpec>,
     pub package_roots: HashMap<String, PathBuf>,
+    pub timeout_secs: Option<u64>,
     /// Deferred resolution error from `[test.dependencies]` so non-test commands and LSP
     /// remain unaffected while `mantle test` reports the error.
     pub deps_error: Option<String>,
@@ -133,6 +135,7 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
     let mut test_privilege_override: Option<PrivilegeMode> = None;
     let mut test_smp_override: Option<bool> = None;
     let mut test_clang_flags_override: Option<Vec<String>> = None;
+    let mut test_timeout_override: Option<u64> = None;
     let mut test_dependencies: BTreeMap<String, DependencySpec> = BTreeMap::new();
 
     let mut has_workspace_section = false;
@@ -380,6 +383,14 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
             ("test", "clang_flags") => {
                 test_clang_flags_override =
                     Some(parse_toml_string_array(val, manifest_path, line_no)?);
+            }
+            ("test", "timeout") => {
+                test_timeout_override = Some(parse_positive_u64(
+                    val,
+                    "[test].timeout",
+                    manifest_path,
+                    line_no,
+                )?);
             }
             ("test.dependencies", dep_name) => {
                 validate_dep_name(dep_name, manifest_path, line_no)?;
@@ -701,6 +712,7 @@ pub fn load_manifest(manifest_path: &Path) -> Result<ProjectManifest, String> {
             extra_objects: test_extra_objects,
             dependencies: merged_test_deps,
             package_roots: test_package_roots,
+            timeout_secs: test_timeout_override,
             deps_error: test_deps_error,
         })
     } else {
@@ -737,6 +749,7 @@ impl ProjectManifest {
             linker_script: self.linker_script.clone(),
             extra_objects: self.extra_objects.clone(),
             package_roots: self.package_roots.clone(),
+            test_timeout: Duration::from_secs(DEFAULT_TEST_TIMEOUT_SECS),
         }
     }
 
@@ -776,6 +789,9 @@ impl ProjectManifest {
                 linker_script: test.linker_script.clone(),
                 extra_objects: test.extra_objects.clone(),
                 package_roots: test.package_roots.clone(),
+                test_timeout: Duration::from_secs(
+                    test.timeout_secs.unwrap_or(DEFAULT_TEST_TIMEOUT_SECS),
+                ),
             }
         } else {
             let mut opts = self.to_compile_options();
@@ -2109,4 +2125,40 @@ pub fn parse_size_or_int(val: &str, path: &Path, line_no: usize) -> Result<u64, 
     })?;
     base.checked_mul(mult)
         .ok_or_else(|| format!("{}:{}: size '{val}' overflows u64", path.display(), line_no))
+}
+
+fn parse_positive_u64(val: &str, field: &str, path: &Path, line_no: usize) -> Result<u64, String> {
+    if val.is_empty()
+        || val.starts_with('_')
+        || val.ends_with('_')
+        || val.contains("__")
+        || !val.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+    {
+        return Err(format!(
+            "{}:{}: invalid {field} '{val}' (expected positive integer seconds >= 1)",
+            path.display(),
+            line_no
+        ));
+    }
+    let cleaned: String = val.chars().filter(|&c| c != '_').collect();
+    let parsed = cleaned.parse::<u64>().map_err(|e| match e.kind() {
+        std::num::IntErrorKind::PosOverflow => format!(
+            "{}:{}: {field} '{val}' overflows u64",
+            path.display(),
+            line_no
+        ),
+        _ => format!(
+            "{}:{}: invalid {field} '{val}' (expected positive integer seconds >= 1)",
+            path.display(),
+            line_no
+        ),
+    })?;
+    if parsed == 0 {
+        return Err(format!(
+            "{}:{}: {field} must be greater than 0",
+            path.display(),
+            line_no
+        ));
+    }
+    Ok(parsed)
 }

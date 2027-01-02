@@ -62,6 +62,9 @@ impl OptLevel {
     }
 }
 
+/// Default timeout (in seconds) for `mantle test` runners (QEMU and `--host`).
+pub const DEFAULT_TEST_TIMEOUT_SECS: u64 = 30;
+
 #[derive(Debug, Clone)]
 pub struct CompileOptions {
     pub board: BoardProfile,
@@ -76,6 +79,7 @@ pub struct CompileOptions {
     pub linker_script: Option<PathBuf>,
     pub extra_objects: Vec<PathBuf>,
     pub package_roots: HashMap<String, PathBuf>,
+    pub test_timeout: Duration,
 }
 
 impl Default for CompileOptions {
@@ -93,6 +97,7 @@ impl Default for CompileOptions {
             linker_script: None,
             extra_objects: Vec::new(),
             package_roots: HashMap::new(),
+            test_timeout: Duration::from_secs(DEFAULT_TEST_TIMEOUT_SECS),
         }
     }
 }
@@ -1002,7 +1007,7 @@ pub fn test_file_filtered_allow_empty(
         opts.board.irq_hw_frame_bytes,
     )?;
 
-    let res = qemu::run_captured_test(&opts.board, &elf_path, Duration::from_secs(10))?;
+    let res = qemu::run_captured_test(&opts.board, &elf_path, opts.test_timeout)?;
     Ok(TestRunOutcome::Ran(parse_test_report(res.stdout)))
 }
 
@@ -1218,7 +1223,7 @@ fn test_file_host_filtered_allow_empty(
         let _ = fs::write(&cache_path, &cache_key);
     }
 
-    let (stdout, stderr) = run_host_binary_captured(&bin_path, Duration::from_secs(30))?;
+    let (stdout, stderr) = run_host_binary_captured(&bin_path, host_opts.test_timeout)?;
     let report = parse_test_report(stdout);
     if report.cases.is_empty() && !stderr.trim().is_empty() {
         return Err(format!(

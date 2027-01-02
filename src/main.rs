@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use mantle::driver::{
     BuildOutput, CompileOptions, HostBuildOutput, OptLevel, TestRunOutcome, build_file,
@@ -114,6 +115,7 @@ OPTIONS:
     --linker-script <p> Use a custom linker script instead of generating one
     --link-obj <path>   Link an additional .o/.a object or archive (repeatable)
     --filter <substr>   For 'test': run only '@test' functions matching substring
+    --timeout <secs>    For 'test': test runner timeout in seconds (default: 30)
     --workspace         Run across all members of the enclosing `[workspace]`
     -p, --member <id>   Select workspace member(s) by package name or path (repeatable)
     -j, --jobs <N>      Parallel worker threads for workspace commands (default: CPU count)
@@ -188,6 +190,7 @@ fn main() {
     let mut cli_linker_script: Option<PathBuf> = None;
     let mut cli_extra_objects: Vec<PathBuf> = Vec::new();
     let mut cli_filter: Option<String> = None;
+    let mut cli_timeout: Option<Duration> = None;
     let mut cli_output: Option<PathBuf> = None;
     let mut cli_workspace = false;
     let mut cli_members: Vec<String> = Vec::new();
@@ -203,6 +206,11 @@ fn main() {
         }
         if let Some(jval) = arg.strip_prefix("--jobs=") {
             cli_jobs = Some(parse_jobs_arg(jval));
+            i += 1;
+            continue;
+        }
+        if let Some(tval) = arg.strip_prefix("--timeout=") {
+            cli_timeout = Some(parse_timeout_arg(tval));
             i += 1;
             continue;
         }
@@ -305,6 +313,14 @@ fn main() {
                 };
                 cli_filter = Some(f.clone());
             }
+            "--timeout" => {
+                i += 1;
+                let Some(tval) = args.get(i) else {
+                    err_println!("error: --timeout requires a positive integer (seconds)");
+                    process::exit(2);
+                };
+                cli_timeout = Some(parse_timeout_arg(tval));
+            }
             "--workspace" => cli_workspace = true,
             "-p" | "--member" => {
                 i += 1;
@@ -363,6 +379,7 @@ fn main() {
         linker_script: cli_linker_script,
         extra_objects: cli_extra_objects,
         filter: cli_filter,
+        timeout: cli_timeout,
         output: cli_output,
     };
     validate_cli_flags(cmd, &cli);
@@ -443,6 +460,7 @@ struct CliOverrides {
     linker_script: Option<PathBuf>,
     extra_objects: Vec<PathBuf>,
     filter: Option<String>,
+    timeout: Option<Duration>,
     output: Option<PathBuf>,
 }
 
@@ -462,7 +480,23 @@ fn parse_jobs_arg(val: &str) -> usize {
     }
 }
 
+fn parse_timeout_arg(val: &str) -> Duration {
+    if !val.is_empty()
+        && val.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(secs) = val.parse::<u64>()
+        && secs >= 1
+    {
+        return Duration::from_secs(secs);
+    }
+    err_println!("error: invalid --timeout value '{val}' (expected positive integer seconds >= 1)");
+    process::exit(2);
+}
+
 fn validate_cli_flags(cmd: &str, cli: &CliOverrides) {
+    if cli.timeout.is_some() && cmd != "test" {
+        err_println!("error: --timeout is only supported with 'test'");
+        process::exit(2);
+    }
     if cli.host {
         if !matches!(cmd, "check" | "build" | "test") {
             err_println!("error: --host is only supported with 'check', 'build', and 'test'");
@@ -564,6 +598,9 @@ fn apply_cli_overrides(
     opts.emit_ll = cli.emit_ll;
     opts.emit_ld = cli.emit_ld;
     opts.debug_info = cli.debug;
+    if let Some(t) = cli.timeout {
+        opts.test_timeout = t;
+    }
     if let Some(ref out) = cli.output {
         opts.output = Some(out.clone());
     }
