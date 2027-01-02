@@ -115,7 +115,7 @@ fn kmain() -> ! {
 
     // 3. Arm CLINT timer IRQ and wait for at least 2 live hardware ticks
     irq.init_timer();
-    wait irq.total_irqs() >= 2 or 10_000_000 {
+    wait irq.total_irqs() >= 2 or 500_000_000 {
         con.log("irq", "timer tick timeout");
         con.shutdown(false);
     }
