@@ -6775,3 +6775,187 @@ fn test_linear_handles_zero_leak_execution() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_qemu_custom_static_effects_zero_overhead() {
+    let dir =
+        std::env::temp_dir().join(format!("mantle_e2e_custom_effects_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let src_path = dir.join("custom_effects_test.mantle");
+
+    let src = r#"
+static SCHED_LOCK: AtomicBool = false;
+static RUN_SUM: AtomicU64 = 0;
+static RING0_WRITES: AtomicU64 = 0;
+
+@linear
+struct SchedGuard {
+    lock: *const AtomicBool,
+}
+
+impl SchedGuard {
+    fn acquire(lock: *const AtomicBool) -> Self {
+        while !lock.cas(false, true, Order::Acquire, Order::Relaxed) {
+            cpu_relax();
+        }
+        return SchedGuard { lock: lock };
+    }
+
+    fn release(self) {
+        let SchedGuard { lock } = self;
+        lock.store(false, Order::Release);
+    }
+}
+
+@effect(blocking)
+fn simulate_sleep(ticks: u64) -> u64 {
+    return ticks * 2;
+}
+
+@requires(ring0)
+@forbid(blocking)
+fn privileged_write_csr(val: u64) {
+    let _ = RING0_WRITES.add(val, Order::AcqRel);
+}
+
+@requires(sched_lock)
+@forbid(blocking)
+fn enqueue_task(weight: u64) -> u64 {
+    return RUN_SUM.add(weight, Order::AcqRel) + weight;
+}
+
+// Generic lock-guard helper establishing `sched_lock` and forbidding `blocking`
+@provides(sched_lock)
+@forbid(blocking)
+fn with_sched_lock<R>(cb: @requires(sched_lock) @forbid(blocking) fn() -> R) -> R {
+    let g = SchedGuard::acquire(&SCHED_LOCK);
+    defer g.release();
+    return cb();
+}
+
+@requires(sched_lock)
+@forbid(blocking)
+fn bump_batch() -> u64 {
+    let _ = enqueue_task(10);
+    return enqueue_task(15);
+}
+
+// Unannotated generic forwarding wrapper inferring `@requires` & `@forbid` per instantiation
+fn run_op<F>(cb: F, arg: u64) -> u64 {
+    return cb(arg);
+}
+
+@test
+@provides(ring0)
+fn test_custom_effects_kernel_workflow() {
+    assert(!SCHED_LOCK.load(Order::Acquire));
+
+    // 1. Generic lock-guard discharge via @provides(sched_lock)
+    let sum1 = with_sched_lock(bump_batch);
+    assert_eq(sum1, 25);
+    assert(!SCHED_LOCK.load(Order::Acquire));
+
+    // 2. Scoped @provides(sched_lock) @forbid(blocking) block with linear guard + defer
+    let mut sum2: u64 = 0;
+    @provides(sched_lock) @forbid(blocking) {
+        let g = SchedGuard::acquire(&SCHED_LOCK);
+        defer g.release();
+        let locked_fp: @requires(sched_lock) @forbid(blocking) fn(u64) -> u64 = enqueue_task;
+        sum2 = run_op(locked_fp, 17);
+        privileged_write_csr(sum2);
+    }
+    assert_eq(sum2, 42);
+    assert_eq(RUN_SUM.load(Order::Acquire), 42);
+    assert_eq(RING0_WRITES.load(Order::Acquire), 42);
+    assert(!SCHED_LOCK.load(Order::Acquire));
+
+    // 3. Blocking helper allowed outside @forbid(blocking)
+    let slept = simulate_sleep(21);
+    assert_eq(slept, 42);
+}
+"#;
+    fs::write(&src_path, src).unwrap();
+
+    let opts = CompileOptions {
+        board: BoardProfile::riscv64_qemu_virt(),
+        opt: OptLevel::O2,
+        build_dir: dir.join("test_build"),
+        ..CompileOptions::default()
+    };
+    let report = mantle::driver::test_file(&src_path, &opts)
+        .expect("QEMU test failed for user-defined custom static effects");
+    assert_eq!(report.passed, 1, "stdout:\n{}", report.raw_stdout);
+    assert_eq!(report.failed, 0, "stdout:\n{}", report.raw_stdout);
+
+    // Zero-overhead ELF + .stack_sizes verification: identical .text size and max stack usage
+    let plain_path = dir.join("plain.mantle");
+    let eff_path = dir.join("annotated.mantle");
+    fs::write(
+        &plain_path,
+        r#"
+static COUNT: AtomicU64 = 0;
+fn bump(n: u64) -> u64 { return COUNT.add(n, Order::AcqRel); }
+@entry
+fn kmain() -> ! {
+    let _ = bump(1);
+    loop { cpu_wait(); }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &eff_path,
+        r#"
+static COUNT: AtomicU64 = 0;
+@requires(sched_lock, ring0)
+@forbid(blocking)
+fn bump(n: u64) -> u64 { return COUNT.add(n, Order::AcqRel); }
+@entry
+@provides(ring0)
+@forbid(blocking)
+fn kmain() -> ! {
+    @provides(sched_lock) {
+        let _ = bump(1);
+    }
+    loop { cpu_wait(); }
+}
+"#,
+    )
+    .unwrap();
+    let plain_built = build_file(
+        &plain_path,
+        &CompileOptions {
+            board: BoardProfile::riscv64_qemu_virt(),
+            opt: OptLevel::O2,
+            build_dir: dir.join("plain_build"),
+            ..CompileOptions::default()
+        },
+    )
+    .expect("plain build failed");
+    let eff_built = build_file(
+        &eff_path,
+        &CompileOptions {
+            board: BoardProfile::riscv64_qemu_virt(),
+            opt: OptLevel::O2,
+            build_dir: dir.join("eff_build"),
+            ..CompileOptions::default()
+        },
+    )
+    .expect("annotated build failed");
+    assert_eq!(
+        plain_built.audit.text_bytes, eff_built.audit.text_bytes,
+        "custom static effects must add zero .text bytes"
+    );
+    match (&plain_built.audit.stack, &eff_built.audit.stack) {
+        (
+            mantle::stack_audit::StackUsage::Bounded { max_bytes: a, .. },
+            mantle::stack_audit::StackUsage::Bounded { max_bytes: b, .. },
+        ) => {
+            assert_eq!(a, b, "custom static effects must add zero stack bytes");
+        }
+        other => panic!("expected bounded stacks, got {other:?}"),
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -455,6 +455,26 @@ impl<'a> Parser<'a> {
             "irq_safe" => AttrKind::IrqSafe,
             "no_alloc" => AttrKind::NoAlloc,
             "alloc" => AttrKind::Alloc,
+            "effect" => {
+                let (tags, end_span) = self.parse_effect_tag_list("effect")?;
+                span = span.merge(end_span);
+                AttrKind::Effect(tags)
+            }
+            "forbid" => {
+                let (tags, end_span) = self.parse_effect_tag_list("forbid")?;
+                span = span.merge(end_span);
+                AttrKind::Forbid(tags)
+            }
+            "requires" => {
+                let (tags, end_span) = self.parse_effect_tag_list("requires")?;
+                span = span.merge(end_span);
+                AttrKind::Requires(tags)
+            }
+            "provides" => {
+                let (tags, end_span) = self.parse_effect_tag_list("provides")?;
+                span = span.merge(end_span);
+                AttrKind::Provides(tags)
+            }
             "per_core" => AttrKind::PerCore,
             "no_mangle" => AttrKind::NoMangle,
             "packed" => AttrKind::Packed,
@@ -515,6 +535,41 @@ impl<'a> Parser<'a> {
             }
         };
         Some(Attr { kind, span })
+    }
+
+    fn parse_effect_tag_list(&mut self, attr_name: &str) -> Option<(Vec<(String, Span)>, Span)> {
+        let lp = self.expect(TokenKind::LParen, "'('")?;
+        let mut tags = Vec::new();
+        let mut saw_any = false;
+        while !self.at(TokenKind::RParen) && !self.at_eof() {
+            saw_any = true;
+            let tok = self.expect(TokenKind::Ident, "effect name identifier")?;
+            let tag = self.slice(tok).to_owned();
+            if is_reserved_builtin_effect(&tag) {
+                self.diags.error(
+                    "E0710",
+                    tok.span,
+                    format!(
+                        "cannot use built-in effect name '{tag}' in '@{attr_name}(...)'; use '@{tag}' directly instead"
+                    ),
+                );
+            } else {
+                tags.push((tag, tok.span));
+            }
+            if self.eat(TokenKind::Comma).is_none() {
+                break;
+            }
+        }
+        let rp = self.expect(TokenKind::RParen, "')'")?;
+        if !saw_any {
+            self.diags.error(
+                "E0710",
+                lp.span.merge(rp.span),
+                format!("'@{attr_name}(...)' requires at least one effect name"),
+            );
+            return None;
+        }
+        Some((tags, rp.span))
     }
 
     fn parse_irq_args(&mut self) -> Option<(u32, Option<u32>, Span)> {
@@ -1674,12 +1729,24 @@ impl<'a> Parser<'a> {
                     self.expect(TokenKind::RParen, "')'")?;
                     max_stack = Some(cap);
                 }
+                "forbid" => {
+                    let (tags, _) = self.parse_effect_tag_list("forbid")?;
+                    for (t, _) in tags {
+                        effects.forbids.insert(t);
+                    }
+                }
+                "requires" => {
+                    let (tags, _) = self.parse_effect_tag_list("requires")?;
+                    for (t, _) in tags {
+                        effects.requires.insert(t);
+                    }
+                }
                 other => {
                     self.diags.error(
                         "E0017",
                         name_tok.span,
                         format!(
-                            "unknown function pointer attribute '@{other}' (supported: '@irq_safe', '@no_fp', '@no_alloc', '@stack(N)')"
+                            "unknown function pointer attribute '@{other}' (supported: '@irq_safe', '@no_fp', '@no_alloc', '@stack(N)', '@forbid(...)', '@requires(...)')"
                         ),
                     );
                     return None;
@@ -1753,6 +1820,7 @@ impl<'a> Parser<'a> {
             TokenKind::KwReturn => self.parse_return_stmt(),
             TokenKind::KwWait => self.parse_wait_stmt(),
             TokenKind::KwCritical => self.parse_critical_stmt(),
+            TokenKind::At => self.parse_effect_scope_stmt(),
             TokenKind::KwDefer => self.parse_defer_stmt(),
             TokenKind::KwIf => self.parse_if_stmt(),
             TokenKind::KwMatch => self.parse_match_stmt(),
@@ -1948,6 +2016,47 @@ impl<'a> Parser<'a> {
             self.ast
                 .alloc_stmt(StmtKind::Critical { body }, kw.span.merge(end_span)),
         )
+    }
+
+    fn parse_effect_scope_stmt(&mut self) -> Option<StmtId> {
+        let start_span = self.cur().span;
+        let mut provides = Vec::new();
+        let mut forbids = Vec::new();
+        while self.eat(TokenKind::At).is_some() {
+            let name_tok = self.expect(
+                TokenKind::Ident,
+                "effect scope attribute ('provides' or 'forbid')",
+            )?;
+            match self.slice(name_tok) {
+                "provides" => {
+                    let (tags, _) = self.parse_effect_tag_list("provides")?;
+                    provides.extend(tags);
+                }
+                "forbid" => {
+                    let (tags, _) = self.parse_effect_tag_list("forbid")?;
+                    forbids.extend(tags);
+                }
+                other => {
+                    self.diags.error(
+                        "E0017",
+                        name_tok.span,
+                        format!(
+                            "unsupported statement attribute '@{other}' (only '@provides(...)' and '@forbid(...)' can guard a block)"
+                        ),
+                    );
+                    return None;
+                }
+            }
+        }
+        let (body, end_span) = self.parse_block()?;
+        Some(self.ast.alloc_stmt(
+            StmtKind::EffectScope {
+                provides,
+                forbids,
+                body,
+            },
+            start_span.merge(end_span),
+        ))
     }
 
     fn parse_defer_stmt(&mut self) -> Option<StmtId> {
@@ -2205,6 +2314,7 @@ impl<'a> Parser<'a> {
                 | TokenKind::KwReturn
                 | TokenKind::KwWait
                 | TokenKind::KwCritical
+                | TokenKind::At
                 | TokenKind::KwDefer
                 | TokenKind::KwStaticAssert
                 | TokenKind::KwWhile
@@ -3438,4 +3548,8 @@ fn infix_bp(kind: TokenKind) -> Option<(BinaryOp, u8, u8)> {
         TokenKind::Percent => (BinaryOp::Rem, 19, 20),
         _ => return None,
     })
+}
+
+fn is_reserved_builtin_effect(name: &str) -> bool {
+    matches!(name, "irq_safe" | "no_fp" | "no_alloc" | "alloc")
 }
