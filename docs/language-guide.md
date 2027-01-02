@@ -632,6 +632,46 @@ stack = "64K"
 # perms = "rw"
 # noload = true
 # sections = [".dma"]
+
+# Optional per-package `[test]` target override (used strictly by `mantle test`; ignored by
+# `check`, `build`, `run`, `size`, and `disasm`):
+# [test]
+# entry = "tests/tests.mantle"       # defaults to `[package].entry`
+# board = "x86_64-pvh"               # when different from `[target].board`, starts from that board's
+#                                    # default BoardProfile and clears base `linker_script`/`extra_objects`
+# opt = "2"                          # "0" | "2" | "z"
+# ram = { origin = 0x0010_0000, length = "64M" }
+# # flash = { origin = ..., length = "..." }
+# stack = "64K"
+# # linker_script = "test.ld"        # set to "" to clear base linker_script on same board
+# # extra_objects = ["test_stub.o"]  # or `libs = [...]`
+# # runner = ["qemu-system-x86_64", ...]
+# # privilege = "supervisor"
+# # smp = false
+# # clang_flags = ["-mno-red-zone"]
+#
+# [test.dependencies]
+# # Inherits `[dependencies]` and merges test-only deps on top (locked with POSIX-relative paths):
+# # testkit = { path = "../../testkit" }
 ```
 
-Memory sizes accept hex (`0x8000_0000`), plain bytes, or suffixes (`K`/`KiB`, `M`/`MiB`, `G`/`GiB`). Any CLI flag (`--board`, `--host`, `--privilege`, `--opt`, `--format`, `--linker-script`, `--link-obj`, `--filter`, `-o`) overrides or extends the manifest value.
+Test builds write artifacts and caches under `.mantle/build/test/` so `mantle test` never clobbers the package's normal `.mantle/build/<stem>.elf`. Memory sizes accept hex (`0x8000_0000`), plain bytes, or suffixes (`K`/`KiB`, `M`/`MiB`, `G`/`GiB`). Any CLI flag (`--board`, `--host`, `--privilege`, `--opt`, `--format`, `--linker-script`, `--link-obj`, `--filter`, `-o`) takes highest precedence over both `[target]`/`[memory]` and `[test]`.
+
+### Multi-Package Workspaces (`[workspace]`)
+
+A root `mantle.toml` can group multiple packages into a workspace:
+
+```toml
+[workspace]
+members = [
+    "abi",
+    "kernel",
+    "user/*",       # trailing `/*` expands sorted immediate subdirectories containing `mantle.toml`
+]
+# exclude = ["user/experimental"]
+```
+
+- `members` accepts explicit relative paths (`"abi"`, `"user/netd"`) and simple trailing `/*` globs (`"user/*"`, `"*"`), deduplicated in declaration order (glob matches sorted lexicographically). Optional `exclude` filters out matching paths.
+- Running `mantle check`, `mantle build`, `mantle test`, `mantle size [--json]`, or `mantle clean` against a workspace directory or workspace `mantle.toml` (or passing `--workspace` / `-p <name-or-path>` / `--member <name-or-path>` from any subdirectory inside a workspace) operates across the selected members in parallel using pure-Rust `std::thread` workers (`-j <N>` / `--jobs <N>`, defaulting to CPU count) with deterministic, non-interleaved member-ordered output.
+- **`mantle test` on a workspace** runs each member using its `[test]` override (if any), respects `--filter <substr>` across all members, and cleanly skips library-only/no-test members without failing (an unmatched `--filter` across the whole workspace still exits non-zero).
+- **`mantle size --json` on a workspace** emits a single valid JSON object `{ "members": [ { "name": "...", "path": "...", "size": { ... } }, ... ] }`.

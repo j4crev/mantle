@@ -760,6 +760,14 @@ pub struct TestRunReport {
     pub raw_stdout: String,
 }
 
+/// Outcome of running a package's tests when zero matching `@test` functions may be allowed
+/// (e.g. across workspace members containing library-only packages).
+#[derive(Debug, Clone)]
+pub enum TestRunOutcome {
+    Ran(TestRunReport),
+    NoTests,
+}
+
 /// Compiles all `@test` functions in `path` into a freestanding QEMU test runner, executes them
 /// headlessly, and returns per-test pass/fail results.
 pub fn test_file(path: &Path, opts: &CompileOptions) -> Result<TestRunReport, String> {
@@ -773,8 +781,33 @@ pub fn test_file_filtered(
     opts: &CompileOptions,
     filter: Option<&str>,
 ) -> Result<TestRunReport, String> {
+    match test_file_filtered_allow_empty(path, opts, filter)? {
+        TestRunOutcome::Ran(report) => Ok(report),
+        TestRunOutcome::NoTests => {
+            if let Some(flt) = filter {
+                Err(format!(
+                    "no '@test' functions matching '{flt}' found in '{}'",
+                    path.display()
+                ))
+            } else {
+                Err(format!(
+                    "no '@test' functions found in '{}'",
+                    path.display()
+                ))
+            }
+        }
+    }
+}
+
+/// Like `test_file_filtered`, but returns `Ok(TestRunOutcome::NoTests)` instead of an error
+/// when the target compiles cleanly and contains zero matching `@test` functions.
+pub fn test_file_filtered_allow_empty(
+    path: &Path,
+    opts: &CompileOptions,
+    filter: Option<&str>,
+) -> Result<TestRunOutcome, String> {
     if opts.host {
-        return test_file_host_filtered(path, opts, filter);
+        return test_file_host_filtered_allow_empty(path, opts, filter);
     }
     let mut files = FileMap::new();
     let mut diags = Diagnostics::new();
@@ -823,16 +856,7 @@ pub fn test_file_filtered(
         .map(|f| f.name.clone())
         .collect();
     if test_names.is_empty() {
-        if let Some(flt) = filter {
-            return Err(format!(
-                "no '@test' functions matching '{flt}' found in '{}'",
-                path.display()
-            ));
-        }
-        return Err(format!(
-            "no '@test' functions found in '{}'",
-            path.display()
-        ));
+        return Ok(TestRunOutcome::NoTests);
     }
 
     let llvm_ir = emit_test_llvm_ir_with_options(
@@ -979,7 +1003,7 @@ pub fn test_file_filtered(
     )?;
 
     let res = qemu::run_captured_test(&opts.board, &elf_path, Duration::from_secs(10))?;
-    Ok(parse_test_report(res.stdout))
+    Ok(TestRunOutcome::Ran(parse_test_report(res.stdout)))
 }
 
 /// Compiles all `@test` and `@test(should_trap)` functions in `path` into a native host
@@ -990,6 +1014,29 @@ pub fn test_file_host_filtered(
     opts: &CompileOptions,
     filter: Option<&str>,
 ) -> Result<TestRunReport, String> {
+    match test_file_host_filtered_allow_empty(path, opts, filter)? {
+        TestRunOutcome::Ran(report) => Ok(report),
+        TestRunOutcome::NoTests => {
+            if let Some(flt) = filter {
+                Err(format!(
+                    "no '@test' functions matching '{flt}' found in '{}'",
+                    path.display()
+                ))
+            } else {
+                Err(format!(
+                    "no '@test' functions found in '{}'",
+                    path.display()
+                ))
+            }
+        }
+    }
+}
+
+fn test_file_host_filtered_allow_empty(
+    path: &Path,
+    opts: &CompileOptions,
+    filter: Option<&str>,
+) -> Result<TestRunOutcome, String> {
     let mut host_opts = opts.clone();
     host_opts.host = true;
     let board = effective_board(&host_opts);
@@ -1037,16 +1084,7 @@ pub fn test_file_host_filtered(
         .map(|f| (f.name.clone(), f.meta.test_should_trap))
         .collect();
     if tests.is_empty() {
-        if let Some(flt) = filter {
-            return Err(format!(
-                "no '@test' functions matching '{flt}' found in '{}'",
-                path.display()
-            ));
-        }
-        return Err(format!(
-            "no '@test' functions found in '{}'",
-            path.display()
-        ));
+        return Ok(TestRunOutcome::NoTests);
     }
 
     validate_host_mir(&mir, true, filter, &mut diags);
@@ -1188,7 +1226,7 @@ pub fn test_file_host_filtered(
             bin_path.display()
         ));
     }
-    Ok(report)
+    Ok(TestRunOutcome::Ran(report))
 }
 
 fn generate_host_test_harness_c(tests: &[(String, bool)]) -> String {
