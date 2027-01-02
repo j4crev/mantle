@@ -8,8 +8,8 @@
   A bare-metal systems programming language built for direct-to-hardware work—from MCUs and drivers to microkernels and cloud unikernels.
 </p>
 
-- **Static safety, no borrow checker:** Enforces MMIO access modes, interrupt and SMP safety, no-FP/no-alloc boundaries, worst-case stack budgets, and zero hidden runtime calls at compile and link time.
-- **Hardware-first ergonomics:** Native register/bitfield blocks, volatile polling, explicit atomics, cache/TLB/wait intrinsics, pinned-register inline `asm`, predictable C-ordered layouts, and lightweight generics without trait-solver bloat.
+- **Static safety, no borrow checker:** Enforces MMIO access modes, `@linear` move-only handles (must-consume-once resource handles with zero runtime drop glue), interrupt and SMP safety, built-in (`no-FP`/`no-alloc`) and user-defined (`@effect`/`@forbid`/`@requires`/`@provides`) static call-graph effects, worst-case stack budgets, and zero hidden runtime calls at compile and link time.
+- **Hardware-first ergonomics:** Native register/bitfield blocks, volatile polling, explicit atomics, cache/TLB/wait intrinsics, pinned-register inline `asm`, predictable C-ordered layouts with `let Struct { ... } = val;` destructuring, lexical effect scope blocks, effect-typed function pointers, and lightweight generics without trait-solver bloat.
 - **Zero-boilerplate workflow:** Built-in RISC-V (`machine`/`supervisor`), ARM, AArch64 (`el1`/`el2`), and x86_64 unikernel profiles auto-generate linker scripts and boot directly into QEMU in under 100ms via `mantle run` and `mantle test`.
 - **Pure-Rust, zero-dependency compiler:** Emits readable LLVM IR compiled with `clang` and `ld.lld`—no C++ `libLLVM` build step.
 
@@ -205,8 +205,8 @@ Point your coding agent at [`skills/mantle/SKILL.md`](skills/mantle/SKILL.md) (s
 
 ## Documentation
 
-- [Language Guide](docs/language-guide.md) — types, `mmio` blocks, `wait`, structs, enums, fixed arrays, inline `asm`, imports, and `mantle.toml`
-- [Bare-Metal Safety & Audits](docs/bare-metal-safety.md) — MMIO rules, volatile polling, effect tracking, `@allow(...)`, `.stack_sizes` budget enforcement, and zero-hidden-runtime-call auditing
+- [Language Guide](docs/language-guide.md) — types, `mmio` blocks, `wait`, structs & `let Struct { ... } = val;` destructuring, `@linear` move-only handles, enums, fixed arrays, user-defined static effects (`@effect`/`@forbid`/`@requires`/`@provides`, scoped blocks, effect-typed `fn` pointers), inline `asm`, imports, and `mantle.toml`
+- [Bare-Metal Safety & Audits](docs/bare-metal-safety.md) — MMIO rules, volatile polling, `@linear` must-consume-once resource handle checking, built-in & user-defined static call-graph effects, `@allow(...)`, `--host` guardrails, `.stack_sizes` budget enforcement, and zero-hidden-runtime-call auditing
 - [Architecture & Design](DESIGN.md) — compiler pipeline, MIR/LLVM IR lowering, linker generation, and roadmap
 - [Roadmap & Gap Tracker](docs/roadmap.md) — Tier 1/2/3 safety hardening, language expansions, and tooling progress
 - [Examples](examples/README.md) — flagship programs (`hello_uart`, `timer_scheduler`, `uart_shell`, `cortex_m4_blinky`, `aarch64_uart`, `hello_unikernel`, `virtio_unikernel`, `virtio_net`, `bootloader`) and inspection recipes
