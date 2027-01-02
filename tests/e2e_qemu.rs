@@ -7665,3 +7665,172 @@ members = [
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_cli_test_timeout_validation_precedence_and_qemu_enforcement() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_mantle");
+    let dir = temp_build_dir("e2e_test_timeout");
+
+    let fast_pkg = dir.join("fast_pkg");
+    fs::create_dir_all(&fast_pkg).unwrap();
+    fs::write(
+        fast_pkg.join("mantle.toml"),
+        "[package]\nname = \"fast-pkg\"\nentry = \"main.mantle\"\n[target]\nboard = \"riscv64-qemu-virt\"\n",
+    )
+    .unwrap();
+    let fast_src = fast_pkg.join("main.mantle");
+    fs::write(
+        &fast_src,
+        "@test\nfn test_ok() { assert_eq(3 + 4, 7); }\n@entry\nfn kmain() -> ! { loop { cpu_wait(); } }\n",
+    )
+    .unwrap();
+    let fast_pkg_str = fast_pkg.to_str().unwrap();
+    let fast_src_str = fast_src.to_str().unwrap();
+
+    // 1. CLI `--timeout` validation (missing, zero, negative, non-integer, overflow, non-`test` cmds) -> exit 2
+    for bad_args in [
+        vec!["test", fast_src_str, "--timeout"],
+        vec!["test", fast_src_str, "--timeout", "0"],
+        vec!["test", fast_src_str, "--timeout=0"],
+        vec!["test", fast_src_str, "--timeout", "-5"],
+        vec!["test", fast_src_str, "--timeout", "abc"],
+        vec!["test", fast_src_str, "--timeout=18446744073709551616"],
+        vec!["check", fast_src_str, "--timeout", "10"],
+        vec!["build", fast_src_str, "--timeout", "10"],
+        vec!["size", fast_src_str, "--timeout=10"],
+    ] {
+        let out = Command::new(bin)
+            .args(&bad_args)
+            .output()
+            .expect("run invalid --timeout");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit code 2 for {:?}, got {:?}\nstderr:\n{}",
+            bad_args,
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 2. Passing QEMU test with `--timeout` and `--timeout=`, and build cache invariance
+    let ok1 = Command::new(bin)
+        .args(["test", fast_pkg_str, "--timeout", "15"])
+        .output()
+        .expect("run mantle test --timeout 15");
+    assert!(
+        ok1.status.success(),
+        "mantle test --timeout 15 failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&ok1.stdout),
+        String::from_utf8_lossy(&ok1.stderr)
+    );
+    let hash_path = fast_pkg.join(".mantle/build/test/main_test.mantle.hash");
+    let hash_before = fs::read_to_string(&hash_path).expect("test hash exists");
+
+    let ok2 = Command::new(bin)
+        .args(["test", fast_pkg_str, "--timeout=45"])
+        .output()
+        .expect("run mantle test --timeout=45");
+    assert!(
+        ok2.status.success(),
+        "mantle test --timeout=45 failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&ok2.stdout),
+        String::from_utf8_lossy(&ok2.stderr)
+    );
+    let hash_after = fs::read_to_string(&hash_path).expect("test hash still exists");
+    assert_eq!(
+        hash_before, hash_after,
+        "changing --timeout must not invalidate QEMU test build cache"
+    );
+
+    // 3. `[test].timeout = 1` enforced in QEMU on a looping `@test`
+    let hang_pkg = dir.join("hang_pkg");
+    fs::create_dir_all(&hang_pkg).unwrap();
+    fs::write(
+        hang_pkg.join("main.mantle"),
+        "@test\nfn test_hang_qemu() { loop { cpu_wait(); } }\n@entry\nfn kmain() -> ! { loop { cpu_wait(); } }\n",
+    )
+    .unwrap();
+    fs::write(
+        hang_pkg.join("mantle.toml"),
+        "[package]\nname = \"hang-pkg\"\nentry = \"main.mantle\"\n[target]\nboard = \"riscv64-qemu-virt\"\n[test]\ntimeout = 1\n",
+    )
+    .unwrap();
+    let hang_pkg_str = hang_pkg.to_str().unwrap();
+
+    let to_manifest = Command::new(bin)
+        .args(["test", hang_pkg_str])
+        .output()
+        .expect("run mantle test with [test].timeout = 1");
+    assert_eq!(to_manifest.status.code(), Some(1));
+    let to_manifest_err = String::from_utf8_lossy(&to_manifest.stderr);
+    assert!(
+        to_manifest_err.contains("QEMU timed out after 1.0s"),
+        "expected QEMU 1.0s timeout from [test].timeout, got:\n{to_manifest_err}"
+    );
+
+    // 4. Precedence: CLI `--timeout 1` overrides `[test].timeout = 60`
+    fs::write(
+        hang_pkg.join("mantle.toml"),
+        "[package]\nname = \"hang-pkg\"\nentry = \"main.mantle\"\n[target]\nboard = \"riscv64-qemu-virt\"\n[test]\ntimeout = 60\n",
+    )
+    .unwrap();
+    let to_cli = Command::new(bin)
+        .args(["test", hang_pkg_str, "--timeout", "1"])
+        .output()
+        .expect("run mantle test --timeout 1 overriding [test].timeout");
+    assert_eq!(to_cli.status.code(), Some(1));
+    let to_cli_err = String::from_utf8_lossy(&to_cli.stderr);
+    assert!(
+        to_cli_err.contains("QEMU timed out after 1.0s"),
+        "expected CLI --timeout 1 to override [test].timeout = 60, got:\n{to_cli_err}"
+    );
+
+    // 5. Workspace run: per-member `[test].timeout` without CLI flag, and CLI `--timeout` override
+    fs::write(
+        dir.join("mantle.toml"),
+        "[workspace]\nmembers = [\"fast_pkg\", \"hang_pkg\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        hang_pkg.join("mantle.toml"),
+        "[package]\nname = \"hang-pkg\"\nentry = \"main.mantle\"\n[target]\nboard = \"riscv64-qemu-virt\"\n[test]\ntimeout = 1\n",
+    )
+    .unwrap();
+    let ws_str = dir.to_str().unwrap();
+
+    let ws_manifest_to = Command::new(bin)
+        .args(["test", ws_str, "-j", "2"])
+        .output()
+        .expect("workspace test with member [test].timeout = 1");
+    assert_eq!(ws_manifest_to.status.code(), Some(1));
+    let ws_out = String::from_utf8_lossy(&ws_manifest_to.stdout);
+    let ws_err = String::from_utf8_lossy(&ws_manifest_to.stderr);
+    assert!(
+        ws_out.contains("test test_ok ... ok") && ws_err.contains("QEMU timed out after 1.0s"),
+        "unexpected workspace timeout output:\nstdout:\n{ws_out}\nstderr:\n{ws_err}"
+    );
+
+    // Workspace CLI `--timeout=1` overrides member `[test].timeout = 60`
+    fs::write(
+        hang_pkg.join("mantle.toml"),
+        "[package]\nname = \"hang-pkg\"\nentry = \"main.mantle\"\n[target]\nboard = \"riscv64-qemu-virt\"\n[test]\ntimeout = 60\n",
+    )
+    .unwrap();
+    let ws_cli_to = Command::new(bin)
+        .args(["test", ws_str, "--timeout=1", "-j", "2"])
+        .output()
+        .expect("workspace test --timeout=1 overriding member [test].timeout = 60");
+    assert_eq!(ws_cli_to.status.code(), Some(1));
+    let ws_cli_out = String::from_utf8_lossy(&ws_cli_to.stdout);
+    let ws_cli_err = String::from_utf8_lossy(&ws_cli_to.stderr);
+    assert!(
+        ws_cli_out.contains("test test_ok ... ok")
+            && ws_cli_err.contains("QEMU timed out after 1.0s"),
+        "unexpected workspace CLI --timeout override output:\nstdout:\n{ws_cli_out}\nstderr:\n{ws_cli_err}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

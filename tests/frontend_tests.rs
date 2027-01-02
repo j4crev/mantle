@@ -9281,3 +9281,150 @@ exclude = [
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_timeout_manifest_parsing_defaults_isolation_and_errors() {
+    use std::time::Duration;
+
+    use mantle::driver::{CompileOptions, DEFAULT_TEST_TIMEOUT_SECS};
+    use mantle::project::{load_manifest, load_workspace};
+
+    assert_eq!(DEFAULT_TEST_TIMEOUT_SECS, 30);
+    assert_eq!(
+        CompileOptions::default().test_timeout,
+        Duration::from_secs(30)
+    );
+
+    let tmp = std::env::temp_dir().join(format!("mantle_test_timeout_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let pkg_a = tmp.join("pkg_a");
+    let pkg_b = tmp.join("pkg_b");
+    std::fs::create_dir_all(&pkg_a).unwrap();
+    std::fs::create_dir_all(&pkg_b).unwrap();
+    std::fs::write(
+        pkg_a.join("main.mantle"),
+        "@entry\nfn kmain() -> ! { loop {} }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pkg_b.join("main.mantle"),
+        "@entry\nfn kmain() -> ! { loop {} }\n",
+    )
+    .unwrap();
+
+    // 1. Omitted `[test]` defaults to 30s for both normal and test options
+    let manifest_b = pkg_b.join("mantle.toml");
+    std::fs::write(
+        &manifest_b,
+        "[package]\nname = \"pkg-b\"\nentry = \"main.mantle\"\n",
+    )
+    .unwrap();
+    let mb = load_manifest(&manifest_b).expect("load pkg_b");
+    assert!(mb.test.is_none());
+    assert_eq!(
+        mb.to_compile_options().test_timeout,
+        Duration::from_secs(30)
+    );
+    assert_eq!(
+        mb.try_to_test_compile_options().unwrap().test_timeout,
+        Duration::from_secs(30)
+    );
+
+    // 2. `[test]` without `timeout` also defaults to 30s
+    let manifest_a = pkg_a.join("mantle.toml");
+    std::fs::write(
+        &manifest_a,
+        "[package]\nname = \"pkg-a\"\nentry = \"main.mantle\"\n\n[test]\nopt = \"0\"\n",
+    )
+    .unwrap();
+    let ma_default = load_manifest(&manifest_a).expect("load pkg_a default timeout");
+    assert_eq!(ma_default.test.as_ref().unwrap().timeout_secs, None);
+    assert_eq!(
+        ma_default
+            .try_to_test_compile_options()
+            .unwrap()
+            .test_timeout,
+        Duration::from_secs(30)
+    );
+
+    // 3. `[test].timeout` applies only to test compile options, leaving `to_compile_options` untouched
+    std::fs::write(
+        &manifest_a,
+        "[package]\nname = \"pkg-a\"\nentry = \"main.mantle\"\n\n[test]\ntimeout = 120\n",
+    )
+    .unwrap();
+    let ma = load_manifest(&manifest_a).expect("load pkg_a with timeout = 120");
+    assert_eq!(ma.test.as_ref().unwrap().timeout_secs, Some(120));
+    assert_eq!(
+        ma.to_compile_options().test_timeout,
+        Duration::from_secs(30)
+    );
+    assert_eq!(
+        ma.try_to_test_compile_options().unwrap().test_timeout,
+        Duration::from_secs(120)
+    );
+
+    // Numeric underscore separators are accepted in TOML integers
+    std::fs::write(
+        &manifest_a,
+        "[package]\nname = \"pkg-a\"\nentry = \"main.mantle\"\n\n[test]\ntimeout = 1_200\n",
+    )
+    .unwrap();
+    let ma_us = load_manifest(&manifest_a).expect("load pkg_a with timeout = 1_200");
+    assert_eq!(ma_us.test.as_ref().unwrap().timeout_secs, Some(1200));
+    assert_eq!(
+        ma_us.try_to_test_compile_options().unwrap().test_timeout,
+        Duration::from_secs(1200)
+    );
+
+    // 4. Workspace members resolve their own independent `[test].timeout`
+    let ws_manifest = tmp.join("mantle.toml");
+    std::fs::write(
+        &ws_manifest,
+        "[workspace]\nmembers = [\"pkg_a\", \"pkg_b\"]\n",
+    )
+    .unwrap();
+    let ws = load_workspace(&ws_manifest).expect("load workspace");
+    assert_eq!(ws.members.len(), 2);
+    let m0 = load_manifest(&ws.members[0].manifest_path).unwrap();
+    let m1 = load_manifest(&ws.members[1].manifest_path).unwrap();
+    assert_eq!(
+        m0.try_to_test_compile_options().unwrap().test_timeout,
+        Duration::from_secs(1200)
+    );
+    assert_eq!(
+        m1.try_to_test_compile_options().unwrap().test_timeout,
+        Duration::from_secs(30)
+    );
+
+    // 5. Invalid `[test].timeout` values report `<path>:<line>:` errors
+    for (label, raw_val, expected_substr) in [
+        ("zero", "0", "must be greater than 0"),
+        ("negative", "-5", "invalid [test].timeout"),
+        ("quoted string", "\"30\"", "invalid [test].timeout"),
+        ("unit suffix", "30s", "invalid [test].timeout"),
+        ("float", "30.5", "invalid [test].timeout"),
+        ("size suffix", "1K", "invalid [test].timeout"),
+        ("overflow", "18446744073709551616", "overflows u64"),
+        ("leading underscore", "_10", "invalid [test].timeout"),
+        ("trailing underscore", "10_", "invalid [test].timeout"),
+        ("double underscore", "1__0", "invalid [test].timeout"),
+    ] {
+        std::fs::write(
+            &manifest_a,
+            format!(
+                "[package]\nname = \"pkg-a\"\nentry = \"main.mantle\"\n\n[test]\ntimeout = {raw_val}\n"
+            ),
+        )
+        .unwrap();
+        let err = load_manifest(&manifest_a)
+            .expect_err(&format!("expected error for [test].timeout case '{label}'"));
+        let expected_prefix = format!("{}:6:", manifest_a.display());
+        assert!(
+            err.contains(&expected_prefix) && err.contains(expected_substr),
+            "case '{label}' produced unexpected error: {err}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

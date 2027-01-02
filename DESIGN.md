@@ -264,6 +264,7 @@ stack = "64K"
 # board = "x86_64-pvh"
 # ram = { origin = 0x0010_0000, length = "64M" }
 # stack = "64K"
+# timeout = 60              # runner timeout in seconds (default: 30; CLI `--timeout` overrides)
 # [test.dependencies]
 # testkit = { path = "../testkit" }
 ```
@@ -370,6 +371,8 @@ mantle build <file.mantle> [options]            # Emit ELF binary
   --format <elf|bin|hex|obj>                # Output format (`obj` with `--host`)
   --emit-ll                                 # Keep/print generated LLVM IR
   --emit-ld                                 # Keep/print generated link.ld
+  --filter <substr>                         # For `test`: filter `@test` functions by substring
+  --timeout <secs>                          # For `test`: runner timeout in seconds (default: 30)
   --workspace                               # Run across all members of enclosing `[workspace]`
   -p, --member <name-or-path>               # Select workspace member(s) (repeatable)
   -j, --jobs <N>                            # Parallel worker threads for workspace commands

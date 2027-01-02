@@ -584,3 +584,86 @@ fn cli_host_flags_and_errors() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn host_test_configurable_timeout_and_cache_invariance() {
+    use std::time::Duration;
+
+    let dir = temp_dir("timeout");
+    let bin = env!("CARGO_BIN_EXE_mantle");
+
+    // 1. Passing host test with `--timeout` and `--timeout=` + cache key invariance
+    let fast_path = dir.join("fast.mantle");
+    fs::write(
+        &fast_path,
+        "@test\nfn test_fast() { assert_eq(2 + 2, 4); }\n",
+    )
+    .unwrap();
+
+    let mut opts = host_opts(dir.join("build"));
+    opts.test_timeout = Duration::from_secs(5);
+    let r1 = test_file_filtered(&fast_path, &opts, None).expect("fast host test run 1");
+    assert_eq!(r1.passed, 1);
+    let hash_path = dir.join("build/fast_host_test.mantle.hash");
+    let hash_before = fs::read_to_string(&hash_path).expect("host test hash exists");
+
+    opts.test_timeout = Duration::from_secs(60);
+    let r2 = test_file_filtered(&fast_path, &opts, None).expect("fast host test run 2");
+    assert_eq!(r2.passed, 1);
+    let hash_after = fs::read_to_string(&hash_path).expect("host test hash still exists");
+    assert_eq!(
+        hash_before, hash_after,
+        "changing test_timeout must not invalidate host test build cache"
+    );
+
+    let cli_ok = Command::new(bin)
+        .args([
+            "test",
+            "--host",
+            "--timeout=10",
+            fast_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run mantle test --host --timeout=10");
+    assert!(
+        cli_ok.status.success(),
+        "mantle test --host --timeout=10 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cli_ok.stdout),
+        String::from_utf8_lossy(&cli_ok.stderr)
+    );
+
+    // 2. Looping host test cleanly times out at 1.0s with `--timeout 1`
+    let hang_path = dir.join("hang.mantle");
+    fs::write(
+        &hang_path,
+        r#"
+static STOP: AtomicU32 = 0;
+
+@test
+fn test_hang_forever() {
+    while STOP.load(Order::Relaxed) == 0 {
+        cpu_relax();
+    }
+}
+"#,
+    )
+    .unwrap();
+    let cli_to = Command::new(bin)
+        .args([
+            "test",
+            "--host",
+            "--timeout",
+            "1",
+            hang_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run mantle test --host --timeout 1");
+    assert_eq!(cli_to.status.code(), Some(1));
+    let to_stderr = String::from_utf8_lossy(&cli_to.stderr);
+    assert!(
+        to_stderr.contains("host test runner timed out after 1.0s"),
+        "expected host timeout message, got:\n{to_stderr}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
